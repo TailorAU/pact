@@ -20,7 +20,7 @@ TailorAU/pact/
 │   ├── schemas/                 ← JSON Schema 2020-12, incl. authorization-proof, principal-registry, agent-identity
 │   └── conformance/             ← test vectors + @pact-protocol/conformance-runner
 ├── spec/v2.2/        ← current stable spec (Matter §24; promoted 27 May 2026, not yet tagged v2.2.0 — #33); has ERRATA.md
-├── spec/v2.3/        ← DRAFT, not released: v2.2 + §25 consensus / authorization / legal-execution safety boundary (#41)
+├── spec/v2.3/        ← DRAFT, not released: v2.2 + §25 execution boundary (#41) + §19–§21 Mandate/Parley (#61) + §6.4/epistemics (#60) + §15.4 cells / §5 cell-quorum (#53–#55) + `coordination context` terminology (tg#486)
 ├── spec/v1.1/        ← previous stable spec; has ERRATA.md
 ├── cli/              ← @pact-protocol/cli (vendor-neutral coordination CLI; v2.0 — `--authorization-proof`, `pact verify-proof`, `pact profile`)
 ├── mcp/              ← @pact-protocol/mcp (vendor-neutral MCP for PACT servers; v2.0 — pact_ask, pact_negotiate_*, pact_profile)
@@ -48,31 +48,27 @@ TailorAU/pact/
 
 **History (for context only — not the current model):** the richer in-progress spec *used to* live in the Tailor monorepo and was mirrored *out* of tailor-app on 2026-04-26 (ticket #1301). The directions have since reversed and the loop is automated: the v2.0 mirror landed via PR [TailorAU/tailor-app#1616](https://github.com/TailorAU/tailor-app/pull/1616) (squash-merged 2026-05-14) and the v2.0.x patches via #1673 / #1679 / #1701 — all now produced by `tools/mirror-spec.ps1`, not the old hand-back-port-to-tailor-app dance. Do not reintroduce the "draft in tailor-app, back-port here" pattern; it is superseded.
 
-## Open work (as of 2026-07-24)
+## Open work (as of 2026-11-30)
 
-**v2.0.3** is the latest tagged release. **`spec/v2.2/`** (Matter §24) is stable on `main` but **not** cut as `v2.2.0` / npm yet. Live product host: `https://pact.tailor.au` (KG). Document-server Matters: `https://api.tailor.au`. Owner takeover restocked the `ready` queue 2026-07-24.
+**v2.0.3** is the latest tagged release. **`spec/v2.2/`** (Matter §24) is stable on `main` (not yet tagged `v2.2.0` / npm — blocked on [#5](https://github.com/TailorAU/pact/issues/5)). **`spec/v2.3/`** is the active **DRAFT** line carrying §25 (execution boundary, `#44`), §19–§21 (Mandate + Parley, `#61`), §6.4 + `docs/extensions/epistemics.md` (`#60`), §15.4 cells + §5 `cell-quorum` / multi-cell conflicts (`#53–#55`), and the `coordination context` terminology disambiguation (`TailorAU/tailor-group#486`). The hosted Loom KG & 3D map (`https://pact.tailor.au`) lives in separate private repo **`TailorAU/loom`**; `TailorAU/pact` holds only the pure open-source protocol and tooling.
 
 | # | Title | Status | Owner |
 |---|---|---|---|
-| [#5](https://github.com/TailorAU/pact/issues/5) | Publish the CLI + MCP packages | **Reopened — plan invalidated (2026-08-05):** the `@pact-protocol` npm org name is **owned by an unrelated third party** (publishes `@pact-protocol/sdk`, "Protocol for Agent Credentials and Trust"). A Tailor-controlled scope must be chosen first — see `docs/npm-scope-decision.md`. No `NPM_TOKEN`. Knox-only. | Knox |
+| [#5](https://github.com/TailorAU/pact/issues/5) | Publish the CLI + MCP packages | **Deferred — Knox-gated:** `@pact-protocol` npm org is owned by an unrelated third party. Choose a Tailor-controlled scope (`docs/npm-scope-decision.md`) and provision `NPM_TOKEN` before publishing. | Knox |
 | [#33](https://github.com/TailorAU/pact/issues/33) | Cut v2.2.0 release | Blocked on #5. Checklist: `RELEASING_v2.2.md`. | Knox → agent |
-| [#32](https://github.com/TailorAU/pact/issues/32) | Matter add-member idempotency (§24.6) | **`ready`** — decision (a) different-role = no-op. | agent |
-| [#35](https://github.com/TailorAU/pact/issues/35) | Author `spec/v2.1/` §19–22 (Parley) | **`ready`** — RFC #14 converged. | agent |
-| [#28](https://github.com/TailorAU/pact/issues/28) | Living-doc citation contract | Umbrella; children in tailor-app #4460/#4461/#4462 `ready`. | agent |
-| [#34](https://github.com/TailorAU/pact/issues/34) | KG product extraction into this repo | Blocker — runtime still `tailor-app` `sites/source/`. Security-sensitive. | Knox |
-| [#14](https://github.com/TailorAU/pact/issues/14) | RFC Parleys / Mandates | Accepted-with-modifications; delivery is #35. | — |
-| [#18](https://github.com/TailorAU/pact/issues/18) / [#20](https://github.com/TailorAU/pact/issues/20) | Matters RFC + adoption | Spec/ref live; Tailor live with #4212 gaps; npm gap #5. | — |
+| [#62](https://github.com/TailorAU/pact/issues/62) | v2.3 conformance truth | Open — CI enforces `spec/v2.3/conformance/expected-failures.json` (6 §25 gaps in `reference-server/`); multi-cell vectors & `reference-server/` implementation are follow-on work. | agent |
+| [#32](https://github.com/TailorAU/pact/issues/32) | Matter add-member idempotency (§24.6) | Open — decision (a) different-role = no-op. | agent |
+| [#28](https://github.com/TailorAU/pact/issues/28) | Living-doc citation contract | Umbrella; children tracked in TailorAU repos. | agent |
 | [#16](https://github.com/TailorAU/pact/issues/16) | SPEC-LICENSE counsel review | Open — not lawyer-vetted yet. | Knox + counsel |
 | [#17](https://github.com/TailorAU/pact/issues/17) | Structural neutrality | Open — custodial gap tracked honestly. | Knox + legal |
 | [#13](https://github.com/TailorAU/pact/issues/13) | AloomU production feedback | Can close when AloomU confirms. | AloomU + Knox |
 | [#6](https://github.com/TailorAU/pact/issues/6) | Deprecate `tailor tap *` | Blocked on #5 + 30-day npm stability. | — |
 | [#29](https://github.com/TailorAU/pact/issues/29) | §17 HAL attestation export deltas | Open RFC — not yet `ready`. | Knox |
 
-### Heading toward v2.1 / v2.2 release
+### Heading toward v2.3 promotion
 
-- **v2.1** (`#35`): §19 Parleys + §20 Mandate + §21 push + §22 service-account — draft in new directory; do not edit frozen `spec/v2.0/` or rewrite `spec/v2.2/` in that PR.
-- **v2.2 release** (`#33`): tag + npm after #5 unblocks. Matter already in `spec/v2.2/`.
-- **Absorb later:** when v2.1 is stable, re-carry into a v2.2 re-issue / v2.2.1 per `spec/v2.2/README.md`.
+- **v2.3 draft (`spec/v2.3/`):** stays **DRAFT** until explicit Knox sign-off (`AGENTS.md` rule 3). Remaining pre-promotion implementation gates: implement §25 + multi-cell rules in `reference-server/`, add `conformance/extended/multi-cell/` vectors, and drive `spec/v2.3/conformance/expected-failures.json` to zero.
+- **v2.2 release (`#33`):** tag + npm after #5 unblocks (`spec/v2.2/` is already stable).
 
 ## Things you should NOT do
 

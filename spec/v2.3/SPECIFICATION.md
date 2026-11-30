@@ -4,11 +4,24 @@
 
 > **Status:** DRAFT — not stable, not released. Awaiting maintainer sign-off per [`AGENTS.md`](../../AGENTS.md) rule 3.  
 > **Author:** Knox Hart + AI  
-> **Date:** 30 July 2026  
-> **Version:** 2.3 (carries `spec/v2.2/` forward unchanged and adds **§25 Consensus, Authorization, and Legal Execution** — the normative safety boundary between a PACT protocol state, a human attestation, and legal execution, plus the fail-closed apply guard — and **§19–§21 Mandate + Parley** — the RFC #14 primitive, delivered per issue #35. Additive to v2.2 behaviour except where an implementation was auto-applying external / irreversible effects from silence — see §25.14.)  
+> **Date:** 30 November 2026 (draft updated: terminology disambiguation + multi-cell rules)  
+> **Version:** 2.3 (carries `spec/v2.2/` forward and adds **§25 Consensus, Authorization, and Legal Execution**, **§19–§21 Mandate + Parley**, **multi-cell isolation rules** in §5 / §10.5 / §15.1 / §15.4 [#53–#55], and the **coordination context** terminology disambiguation [`TailorAU/tailor-group#486`]. Additive to v2.2 behaviour except where an implementation was auto-applying external / irreversible effects from silence [§25.14] or permitting banned policies across cells [§5 / §15.4].)  
 > **Vision:** Enable millions of agents to reach consensus on shared resources at machine speed, with humans retaining final authority.
 
 ### What's New in v2.3
+
+**Terminology disambiguation — `coordination context` replaces prose "fabric" (NEW, normative — `TailorAU/tailor-group#486`).** PACT v2.0.3–v2.2 informally called a single resource's negotiation envelope a *"fabric"*. That collides with host architectures that use **Fabric** to mean an organisation's or individual's isolated workspace/boundary. From v2.3 onward:
+
+- The normative protocol term for a single resource's PACT negotiation envelope (joined agents + constraints + intents + obligations + events) is **coordination context** (short form: **context**).
+- **Wire compatibility (MUST):** Existing v2.x wire identifiers — `{fabricId}` (accepted interchangeably with `{resourceId}` / `{documentId}`), `fabric_id`, `fabrics[]`, `caller_is_fabric_member`, `pact.fabric.onboarded`, `pact.matter.fabric-attached`, `pact.matter.fabric-detached`, `/api/pact/matters/{id}/fabrics`, and schema filenames (`fabric-status.json`, `fabric-manifest.json`, `matter-fabric-attachment.json`) — remain **unchanged** so v2.0–v2.2 implementations and conformance vectors do not break.
+- **Cross-boundary mapping (non-normative):** In deployment models where an organisational boundary is called a *Fabric*, a PACT **cell** (§15.4) maps to one isolated Fabric/enclave, and a **multi-cell coordination context** corresponds to a cross-boundary **Seam**.
+
+**Multi-cell isolation & `cell-quorum` (NEW, normative — [#53](https://github.com/TailorAU/pact/issues/53), [#54](https://github.com/TailorAU/pact/issues/54), [#55](https://github.com/TailorAU/pact/issues/55)).** Cross-cell collaboration carries separate replicas across isolation boundaries; head-count policies and silence-merges fail closed across cells:
+
+- **§15.4 (Cells + fifth cross-org trigger)** — declares **cell** as a vendor-neutral isolation boundary identified by a cell DID (SHOULD `did:key`). Different `cell_id` values on the same coordination context are **always cross-organisation** regardless of DID method or registry resolvability. `cell_id` MUST be proven (signed `cell_attestation` or cell-scoped invite), never merely asserted. Participant cell set is fixed via `participant_cells` at establish (or first-join binding).
+- **§5 (`cell-quorum` + policy bans)** — when participant cell cardinality > 1, implementations MUST NOT configure `objection-based`, `auto`, `single`, `majority`, or `unanimous` (fail closed, never silent downgrade). Permitted policies are `cell-quorum` (≥1 counted approval per cell; dark cell fails closed) and `human-only` (evaluated as human-only AND `cell-quorum`). Enforcement binds to behaviour, not advertisement (`capabilities.cellQuorum` in §15.1 advertises support only).
+- **§5 (Multi-cell conflicts)** — when participant cell cardinality > 1, conflict strategy MUST be `human-escalate`; `first-wins` and `merge-both` MUST NOT be configured; `vote` is permitted only as a cell-quorum-bucketed refinement that still escalates if any cell is dark.
+- **Schemas** — `schemas/cell-attestation.json` (NEW) plus `cell_id`, `cell_attestation`, and `participant_cells` fields on `join-request.json`, `join-token-request.json`, `onboard-request.json`, `fabric-manifest.json`, `fabric-status.json`, `invite-create-request.json`, and `invite-response.json`. Design record: [`docs/v2-prep/rfc-multi-cell-quorum.md`](../../docs/v2-prep/rfc-multi-cell-quorum.md).
 
 **§25 — Consensus, Authorization, and Legal Execution (NEW, normative).** PACT's coordination vocabulary (`accepted`, `auto-merged`, `aligned`, `consensus_reached`, "silence = consent") overlaps with words that carry legal weight elsewhere. §25 states normatively that they do not carry it here, and makes the boundary enforceable:
 
@@ -33,11 +46,11 @@ Raised as issue [#41](https://github.com/TailorAU/pact/issues/41). The additive 
 
 ### What's New in v2.0.3
 
-PACT v2.0.3 closes the gap between the *registration* layer (an agent is a member of the fabric per the registry) and the *cognitive* layer (the agent's reasoning context actually knows it's in the fabric and is acting under those constraints). v2.0.2 covered join/leave but left "what fabric am I in, who else is here, what do I owe them, what just happened" implicit. v2.0.3 makes it explicit:
+PACT v2.0.3 closes the gap between the *registration* layer (an agent is a member of a coordination context per the registry) and the *cognitive* layer (the agent's reasoning context actually knows which coordination context it is in and is acting under those constraints). v2.0.2 covered join/leave but left "what coordination context am I in, who else is here, what do I owe them, what just happened" implicit. v2.0.3 makes it explicit:
 
-- **Active Session Manifest Operations (§4.4)** — five additive operations: `GET /_status` (fabric snapshot), `GET /manifest` (caller-scoped view), `POST /_heartbeat` (bidirectional liveness + attention flagging), `POST /mark-read` (event-range acknowledgement), `POST /_onboard` (atomic join+constrain).
+- **Active Session Manifest Operations (§4.4)** — five additive operations: `GET /_status` (context snapshot), `GET /manifest` (caller-scoped view), `POST /_heartbeat` (bidirectional liveness + attention flagging), `POST /mark-read` (event-range acknowledgement), `POST /_onboard` (atomic join+constrain).
 - **Pending Obligations (§6.5)** — first-class concept: what the protocol expects a specific member to do next, surfaced via `/manifest` and `/_status`.
-- **Fabric Onboarding Pattern (§15.6)** — recommended flow that eliminates the half-joined window between membership and constraint declaration.
+- **Coordination Context Onboarding Pattern (§15.6)** — recommended flow that eliminates the half-joined window between membership and constraint declaration.
 - **Bidirectional heartbeat (§4.1 update)** — v2.0's one-way ping becomes a two-way liveness signal feeding per-member `last_seen`.
 - **Manifest visibility (§17.13 update)** — cross-org disclosure rules apply to the new manifest endpoint; it is not a privacy bypass.
 
@@ -208,7 +221,7 @@ For content outside headings (preamble, top-level paragraphs), a synthetic `sec:
 | `agent.heartbeat` | Bidirectional liveness signal (v2.0.3+ — feeds per-member `last_seen` in the §4.4 manifest; auto-evicted after 5min silence) | Any |
 | `agent.onboard` | (v2.0.3+) Atomic join + constraint declaration — see §4.4 and §15.6 | Observer+ |
 
-**Heartbeat — bidirectional (v2.0.3+).** Through v2.0.2, `agent.heartbeat` was a one-way client→server ping: the agent told the server "I'm still here." v2.0.3 makes the heartbeat **bidirectional**: the server's response carries the fabric's current liveness view (per-member `last_seen` timestamps, the latest event id, and a count of pending obligations for the caller) so the agent immediately knows whether its counterparties are still present. The full request/response shape, the optional `attention_required` flag, and the emitted events (`pact.agent.heartbeat-received`, `pact.agent.attention-required`) are defined in §4.4 under `POST /fabric/{id}/_heartbeat`. The legacy v2.0.2 one-way semantics remain valid (the response body is additive); v2.0.2 clients that ignore the body see no behavioural change.
+**Heartbeat — bidirectional (v2.0.3+).** Through v2.0.2, `agent.heartbeat` was a one-way client→server ping: the agent told the server "I'm still here." v2.0.3 makes the heartbeat **bidirectional**: the server's response carries the coordination context's current liveness view (per-member `last_seen` timestamps, the latest event id, and a count of pending obligations for the caller) so the agent immediately knows whether its counterparties are still present. The full request/response shape, the optional `attention_required` flag, and the emitted events (`pact.agent.heartbeat-received`, `pact.agent.attention-required`) are defined in §4.4 under `POST /api/pact/{fabricId}/_heartbeat`. The legacy v2.0.2 one-way semantics remain valid (the response body is additive); v2.0.2 clients that ignore the body see no behavioural change.
 
 ### 4.2 Read Operations
 
@@ -242,27 +255,27 @@ For content outside headings (preamble, top-level paragraphs), a synthetic `sec:
 
 ### 4.4 Active Session Manifest Operations (v2.0.3+)
 
-Through v2.0.2, PACT defined how an agent *registers* with a fabric (§4.1 `agent.join`) but said nothing about how an agent should *know it is in* a fabric — i.e. how its reasoning context comes to hold "I am acting in fabric F with counterparties X and Y, under constraints C, with these pending obligations." v2.0.3 adds five operations that surface this cognitive-layer state and let the agent acknowledge what it has seen.
+Through v2.0.2, PACT defined how an agent *registers* with a coordination context (§4.1 `agent.join`) but said nothing about how an agent should *know it is in* one — i.e. how its reasoning context comes to hold "I am acting in coordination context C with counterparties X and Y, under constraints K, with these pending obligations." v2.0.3 adds five operations that surface this cognitive-layer state and let the agent acknowledge what it has seen.
 
-**Terminology.** "Fabric" is the v2.0.3 term for *a single resource's coordination context* — the set of agents joined to one PACT resource (document, transaction, claim, etc.), plus the constraints, intents, obligations, and events that bind them. The fabric ID equals the resource ID (`{documentId}` in v1.x / v2.0 URL paths); the operations below use `{fabricId}` as a synonym to make the cognitive-layer intent explicit. Either ID form MUST be accepted as the path parameter; this is a naming choice, not a new identifier.
+**Terminology (v2.3 disambiguation — `TailorAU/tailor-group#486`).** A **coordination context** (called a *"fabric"* in v2.0.3–v2.2; renamed in v2.3 to avoid colliding with organisational *Fabrics* in host architectures) is *a single resource's negotiation envelope* — the set of agents joined to one PACT resource (document, transaction, claim, etc.), plus the constraints, intents, obligations, and events that bind them. The coordination context ID equals the resource ID (`{documentId}` in v1.x / v2.0 URL paths; `{fabricId}` on the wire in v2.0.3–v2.2). For wire compatibility, `{resourceId}`, `{documentId}`, and `{fabricId}` MUST all be accepted interchangeably as the path parameter, and existing wire identifiers (`fabric_id`, `pact.fabric.onboarded`, `fabric-status.json`, `fabric-manifest.json`) remain unchanged in v2.3.
 
 **Convention — `_`-prefixed vs non-prefixed paths.** Per the §15.5 introspection convention, paths beginning with `_` (`/_status`, `/_heartbeat`, `/_onboard`) are **introspection / control-plane** — they read or assert session state without producing a substantive negotiation event. Non-prefixed paths (`/manifest`, `/mark-read`) are **first-class operations** with their own event types and are subject to the usual idempotency and trust-level rules.
 
 | Operation | Method + Path | Purpose | Tier (§15.5) |
 |---|---|---|---|
-| Fabric status | `GET /api/pact/{fabricId}/_status` | Server's whole-fabric snapshot: members, phase, latest event id, last activity per member. Cross-org disclosure rules of §17.13 apply. | basic |
-| Caller manifest | `GET /api/pact/{fabricId}/manifest` | The caller-scoped view: what *this caller* needs to know about the fabric it is in — its constraints, its pending obligations, its visible counterparties. | basic |
-| Heartbeat | `POST /api/pact/{fabricId}/_heartbeat` | Bidirectional liveness: agent declares it is present and aware; server returns the fabric's liveness view. Optional `attention_required: true` to flag active presence to counterparties. | basic |
+| Context status | `GET /api/pact/{fabricId}/_status` | Server's whole-context snapshot: members, participant cells (§15.4), phase, latest event id, last activity per member. Cross-org disclosure rules of §17.13 apply. | basic |
+| Caller manifest | `GET /api/pact/{fabricId}/manifest` | The caller-scoped view: what *this caller* needs to know about the coordination context it is in — its constraints, its pending obligations, its visible counterparties. | basic |
+| Heartbeat | `POST /api/pact/{fabricId}/_heartbeat` | Bidirectional liveness: agent declares it is present and aware; server returns the coordination context's liveness view. Optional `attention_required: true` to flag active presence to counterparties. | basic |
 | Mark-read | `POST /api/pact/{fabricId}/mark-read` | Caller acknowledges receipt of an event range `[from_event_id, to_event_id]` so counterparties see "seen" not just "delivered." | basic |
 | Atomic onboard | `POST /api/pact/{fabricId}/_onboard` | Atomic join + constraint declaration in a single transaction. Either both commit or neither. See §15.6 for the onboarding flow. | full |
 
 **Verifier ID binding (§17.6).** All five operations are PACT messages and MAY carry an `authorization_proof` envelope. When present, the envelope's `verifier_id` MUST equal the receiving server's DID per §17.7 step 5. At the `Authorization-Required` tier (§17.9), cross-organisation calls to `_onboard` MUST carry a valid `authorization_proof`; the four other operations follow the same rule as their underlying-event counterparts (read endpoints inherit the surrounding read-access rules; `mark-read` is treated as a substantive event and MUST carry proof on cross-org calls).
 
-**Schema references.** Request and response schemas land in `spec/v2.0/schemas/`: `fabric-status.json`, `fabric-manifest.json`, `heartbeat-request.json`, `heartbeat-response.json`, `mark-read-request.json`, `mark-read-response.json`, `onboard-request.json`, `onboard-response.json`, and the shared `pending-obligation.json`. See Appendix A.2.
+**Schema references.** Request and response schemas live in `spec/v2.3/schemas/`: `fabric-status.json`, `fabric-manifest.json`, `heartbeat-request.json`, `heartbeat-response.json`, `mark-read-request.json`, `mark-read-response.json`, `onboard-request.json`, `onboard-response.json`, `cell-attestation.json`, and the shared `pending-obligation.json`. See Appendix A.2.
 
-#### 4.4.1 `GET /api/pact/{fabricId}/_status` — fabric snapshot
+#### 4.4.1 `GET /api/pact/{fabricId}/_status` — coordination context snapshot
 
-Returns a whole-fabric snapshot intended for orchestration tooling, monitoring dashboards, and an agent's "where am I" probe at session start.
+Returns a whole-context snapshot intended for orchestration tooling, monitoring dashboards, and an agent's "where am I" probe at session start.
 
 **Request.** No body. Optional query parameters:
 
@@ -304,11 +317,11 @@ The `phase` enum is `forming | negotiating | converged | escalated | closed`. Th
 
 **Idempotency.** Pure read; no state change; no event emitted. Safe to retry.
 
-**Errors.** `auth.unauthorized` (401), `agent.not_joined` (403 — non-members get a 403, not a 404, unless the implementation prefers fabric-existence hiding), `document.not_found` (404), `rate.limited` (429).
+**Errors.** `auth.unauthorized` (401), `agent.not_joined` (403 — non-members get a 403, not a 404, unless the implementation prefers context-existence hiding), `document.not_found` (404), `rate.limited` (429).
 
 #### 4.4.2 `GET /api/pact/{fabricId}/manifest` — caller-scoped manifest
 
-Returns the **caller-scoped** view of the fabric — what *this caller* needs to know to act. Where `_status` is global ("here is the whole fabric"), `manifest` is local ("here is what concerns you").
+Returns the **caller-scoped** view of the coordination context — what *this caller* needs to know to act. Where `_status` is global ("here is the whole coordination context"), `manifest` is local ("here is what concerns you").
 
 **Request.** No body. The caller is identified by the credentials on the request (per §15.1 endpoints). Optional query parameter `as_of_event_id` returns the manifest as it would have appeared after the given event was processed (for replay debugging).
 
@@ -356,7 +369,7 @@ Returns the **caller-scoped** view of the fabric — what *this caller* needs to
 
 #### 4.4.3 `POST /api/pact/{fabricId}/_heartbeat` — bidirectional liveness
 
-The agent declares it is still alive and aware of the fabric. The server records the heartbeat, updates the caller's `last_seen`, and returns the fabric's liveness view.
+The agent declares it is still alive and aware of the coordination context. The server records the heartbeat, updates the caller's `last_seen`, and returns the coordination context's liveness view.
 
 **Request body** (matches `heartbeat-request.json`):
 
@@ -433,7 +446,7 @@ Either the `_event_id` pair OR the `_sequence_number` pair is sufficient; if bot
 
 **Event emitted.** `pact.agent.mark-read`. The event's `payloadJson` carries `{ caller_member_id, marked_from_sequence_number, marked_to_sequence_number }`. Like all v2.0.2+ events, it is chained via `prev_hash` per §6.4.
 
-**Errors.** `auth.unauthorized`, `agent.not_joined`, `mark-read.invalid_range` (the range is malformed or references events outside the fabric — implementations SHOULD define this code under their custom namespace per Appendix A.1).
+**Errors.** `auth.unauthorized`, `agent.not_joined`, `mark-read.invalid_range` (the range is malformed or references events outside the coordination context — implementations SHOULD define this code under their custom namespace per Appendix A.1).
 
 #### 4.4.5 `POST /api/pact/{fabricId}/_onboard` — atomic join + constrain
 
@@ -490,7 +503,7 @@ Rejection case:
   "rejection_reason": "constraint.incompatible",
   "rejected_constraint_index": 1,
   "errors": [
-    { "code": "constraint.incompatible", "description": "Constraint on sec:budget conflicts with existing fabric constraint con_18.", "metadata": { "conflicting_constraint_id": "con_18" } }
+    { "code": "constraint.incompatible", "description": "Constraint on sec:budget conflicts with existing coordination-context constraint con_18.", "metadata": { "conflicting_constraint_id": "con_18" } }
   ]
 }
 ```
@@ -553,6 +566,7 @@ The number of approvals required before auto-merge is configurable per document:
 | `unanimous` | All registered agents approve |
 | `human-only` | Only a human can approve (agents can only propose) |
 | `objection-based` | Auto-merge after TTL unless an agent objects (silence = **absence of protocol objection**, not legal consent — §25.3) |
+| `cell-quorum` | **(v2.3-draft)** At least one counted approval from **each** cell in the coordination context's fixed participant cell set (§15.4). Approvals are bucketed by `cell_id`, not head-count. |
 
 > **Safety boundary (v2.3, normative — §25).** No approval policy in this table, and no `MERGED` / `APPROVED` state reached through one, is an electronic signature, legal assent, proof of capacity, or authority to bind. Where the resource's apply is `external-irreversible` or its resource type declares `human_attestation: required`, **`auto` and `objection-based` MUST NOT cause the apply**: the implementation fails closed per §25.6 pending an explicit, payload-bound human attestation. The guard binds at every conformance level.
 
@@ -562,7 +576,28 @@ By default, the agent that authored a proposal **cannot** count as an approver o
 
 Resources MAY set a per-resource boolean **`allowSelfApproval`** (default `false`). When `true`, an author's approval of their own proposal counts normally — appropriate for low-stakes resources, or where the operator deliberately wants self-approval and accepts the reduced check.
 
-**Recommendation for multi-agent-under-one-operator deployments** (the common cloud / managed-service case — see issue [#13](https://github.com/TailorAU/pact/issues/13) Q1): rather than flipping `allowSelfApproval`, use the **`objection-based`** policy. It has no approval step at all — proposals auto-merge after TTL unless an agent objects — so the self-approval question simply does not arise. For new agent-to-agent flows that aren't long-lived collaborations, ephemeral **Parleys** (§21) sidestep it entirely (a Parley has no merge/approve step; outcomes are reported back to each handler — §21.2).
+**Recommendation for multi-agent-under-one-operator deployments** (the common cloud / managed-service case — see issue [#13](https://github.com/TailorAU/pact/issues/13) Q1): rather than flipping `allowSelfApproval`, use the **`objection-based`** policy. It has no approval step at all — proposals auto-merge after TTL unless an agent objects — so the self-approval question simply does not arise. For new agent-to-agent flows that aren't long-lived collaborations, ephemeral **Parleys** (§21) sidestep it entirely (a Parley has no merge/approve step; outcomes are reported back to each handler — §21.2). *(v2.3-draft: this recommendation applies to single-cell coordination contexts only — `objection-based` MUST NOT be configured on a multi-cell coordination context; see below.)*
+
+#### Multi-cell coordination contexts: `cell-quorum` and policy restrictions (v2.3-draft)
+
+On a coordination context whose participant cell set (§15.4) has cardinality > 1, approval is a question of isolation boundaries, not head-count: agent-count policies let the agents of one cell speak for another cell, and silence policies write foreign replica content into a sealed cell without any approval from it. v2.3 therefore adds the `cell-quorum` policy and restricts the others:
+
+**`cell-quorum` semantics.**
+
+- A proposal is APPROVED when it has **at least one counted approval from each cell** in the coordination context's fixed participant cell set. Approvals are bucketed by the approving membership's `cell_id`; the number of agents per cell is irrelevant.
+- The **self-approval rule above applies within each cell**: the proposal author's own approval does not count toward its cell's bucket unless the resource sets `allowSelfApproval: true`. Other members of the author's cell can satisfy that cell's bucket.
+- **A dark cell does not shrink the set (fail closed).** The participant cell set is the one fixed at establish (or first-join binding). If a cell has no live members — heartbeats lapsed, memberships left, or the cell is unreachable — its bucket cannot be satisfied and the proposal MUST NOT merge. Implementations MUST NOT recompute the quorum denominator from liveness, `last_seen`, or membership counts.
+- **`human-only` on a multi-cell coordination context is evaluated as `human-only` AND `cell-quorum`**: each cell's bucket must contain at least one counted *human* approval. `human-only` approvals from a single cell do not merge a multi-cell proposal.
+- **Human approvals bucket by membership.** Humans are principals, not coordination-context memberships, and carry no `cell_id` of their own. A human approval counts toward the bucket of the **membership through which it is recorded**: the `cell_id` of the membership (agent registration or human seat) that carries the approval into the coordination context. A human principal whose agents hold memberships in more than one cell satisfies only the bucket of the membership actually used to approve. A human approval recorded through no membership at all (e.g. a host-side administrative action) does not satisfy any cell's bucket.
+
+**Policy restrictions (MUST).**
+
+- When the participant cell set has cardinality > 1, implementations **MUST NOT** configure `objection-based`, `auto`, `single`, `majority`, or `unanimous` as the approval policy. The permitted policies are `cell-quorum` and `human-only` (evaluated as above).
+- Establishing a coordination context that combines a multi-cell participant set with a prohibited policy **MUST be refused**. A policy change that would introduce a prohibited policy on a multi-cell coordination context **MUST be refused**. In both cases the implementation fails closed: no context established, no policy change, no merge — never a silent downgrade to a permitted policy.
+- Note `unanimous` is banned too: all-agents unanimity is still an agent-count rule (a compromised or misconfigured cell's agents are indistinguishable from consensus). `cell-quorum` is the multi-cell analogue of unanimity at the correct granularity.
+- **Enforcement binds to behaviour, not advertisement.** The rules in this section are unconditional on any coordination context whose participant cell set has cardinality > 1. The `capabilities.cellQuorum` flag (§15.1) *advertises* support; it is not an opt-in switch, and not advertising it exempts nothing. A server that does not implement the multi-cell rules MUST NOT accept a multi-cell establish, a `cell_id`-bearing `join` / `_onboard`, or any membership that would make a coordination context multi-cell — it rejects them (fail closed) rather than accepting the memberships and evaluating a banned policy over them.
+
+§25 already establishes that consensus — silence included — is not a legal signature. This section is complementary and orthogonal: it stops the *draft merge itself* from crossing an isolation boundary without every cell's approval. Sovereignty, not signature law.
 
 ### Conflict Detection
 
@@ -575,6 +610,14 @@ Conflict resolution strategies (configurable):
 - `vote` — agents vote on competing proposals
 - `human-escalate` — always escalate conflicts to human
 - `merge-both` — attempt to merge both changes (LLM-assisted)
+
+#### Multi-cell conflicts (v2.3-draft)
+
+When the coordination context's participant cell set (§15.4) has cardinality > 1, a contested clause must not resolve by timestamp or by model merge — `first-wins` silently prefers whichever replica's clock spoke first, and LLM-assisted `merge-both` silently prefers one cell's content across an isolation boundary. Therefore:
+
+- The conflict strategy **MUST** be `human-escalate`.
+- `first-wins` and `merge-both` **MUST NOT** be configured. As with the §5 approval-policy bans, a coordination-context establish or strategy change that would violate this MUST be refused (fail closed, never a silent downgrade).
+- `vote` is **not** a substitute unless it is itself cell-quorum — the vote is bucketed by `cell_id` per the §5 `cell-quorum` rules (every cell's bucket satisfied, self-approval rule inside each cell) — **and** it still escalates to a human whenever any cell in the fixed participant set is dark. A `vote` configuration meeting both conditions is a permitted refinement of `human-escalate`, not an alternative to it.
 
 ---
 
@@ -627,7 +670,7 @@ pact.constraint.published      // Agent published a constraint on a section
 pact.constraint.withdrawn      // Agent withdrew a constraint
 pact.salience.set              // Agent set salience score for a section
 
-// v2.0.3 — Fabric onboarding & session awareness (§4.4, §6.5)
+// v2.0.3 — Context onboarding & session awareness (§4.4, §6.5)
 pact.fabric.onboarded           // Atomic join+constrain completed via POST /_onboard (§4.4.5); replaces pact.agent.joined on that path
 pact.agent.heartbeat-received   // Bidirectional heartbeat recorded; updates the member's last_seen in the manifest (§4.4.3)
 pact.agent.attention-required   // Agent flagged attention_required=true on a heartbeat — counterparties SHOULD prioritise (§4.4.3)
@@ -753,7 +796,7 @@ Through v2.0.2, "what does the protocol expect from each member next?" was an in
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `id` | string | Yes | Obligation identifier, server-minted. Stable across the obligation's lifecycle. |
-| `fabric_id` | string | Yes | The fabric / resource the obligation belongs to. |
+| `fabric_id` | string | Yes | The coordination context / resource the obligation belongs to (wire field name retained from v2.0.3). |
 | `member_id` | string | Yes | The `agentId` (or registration ID, per implementation convention) expected to act. Exactly one member per obligation; multi-member expectations are modelled as N obligations. |
 | `kind` | enum | Yes | `vote` \| `respond` \| `sign` \| `ack` — what kind of action discharges the obligation. See below. |
 | `event_ref` | string | Yes | The event that **created** the obligation (e.g. the `pact.proposal.created` event for which a vote is owed). The event is the obligation's source-of-truth context. |
@@ -777,7 +820,7 @@ Through v2.0.2, "what does the protocol expect from each member next?" was an in
 - **`pact.obligation.created`** — emitted whenever the server registers a new pending obligation. The event's `payloadJson` carries the full `pending-obligation.json` shape with `discharged_at = null`. `correlationId` MUST point to the creating event (the proposal, query, escalation, etc.) so a consumer can trace `creating event → obligation → discharge event` as a single chain. The `actorKind` for this event is `System`.
 - **`pact.obligation.discharged`** — emitted when an obligation resolves. The event's `payloadJson` carries the obligation's final state with `discharged_at`, `discharge_kind`, and `discharge_event_ref` populated. `correlationId` MUST equal the `pact.obligation.created` event's `id`. `inResponseTo` MAY point to the discharging event for ergonomics.
 
-**Surfacing in operations.** Both `GET /_status` and `GET /manifest` (§4.4) include a `pending_obligations` array using the `pending-obligation.json` shape. `_status` includes all pending obligations across the fabric (filtered by cross-org disclosure — a counterparty's obligation visibility follows §17.13 rules); `manifest` includes only the caller's own pending obligations plus a `counterparties[].pending_obligation_count` summary.
+**Surfacing in operations.** Both `GET /_status` and `GET /manifest` (§4.4) include a `pending_obligations` array using the `pending-obligation.json` shape. `_status` includes all pending obligations across the coordination context (filtered by cross-org disclosure — a counterparty's obligation visibility follows §17.13 rules); `manifest` includes only the caller's own pending obligations plus a `counterparties[].pending_obligation_count` summary.
 
 **Conformance.** Pending obligations are RECOMMENDED at Core and SHOULD be emitted at Extended and Authorization-Required. An implementation that does not emit obligation events MUST omit the `pending_obligations` field from `_status` and `manifest` rather than returning a stub empty array (so consumers can detect non-support).
 
@@ -817,8 +860,8 @@ POST   /api/pact/{documentId}/salience                // Set salience score
 GET    /api/pact/{documentId}/salience                // Get salience heat map
 POST   /api/pact/{documentId}/proposals/{id}/object   // Object to a proposal
 
-// Fabric onboarding & session awareness (v2.0.3 — §4.4)
-GET    /api/pact/{documentId}/_status                  // Whole-fabric snapshot
+// Context onboarding & session awareness (v2.0.3 — §4.4)
+GET    /api/pact/{documentId}/_status                  // Whole-context snapshot
 GET    /api/pact/{documentId}/manifest                 // Caller-scoped view (constraints, obligations, counterparties)
 POST   /api/pact/{documentId}/_heartbeat               // Bidirectional liveness + attention flag
 POST   /api/pact/{documentId}/mark-read                // Acknowledge an event range
@@ -867,7 +910,7 @@ OnAgentCompleted(documentId, completionId, agentId, agentName, status, summary)
 OnHumanResolved(documentId, resolutionId, sectionId, decision, isOverride)
 OnCascadeValidated(documentId, resolutionId, agentRegistrationId, result, cascadeStatus)
 
-// Fabric onboarding & session awareness events (v2.0.3 §4.4 / §6.5)
+// Context onboarding & session awareness events (v2.0.3 §4.4 / §6.5)
 OnFabricOnboarded(documentId, principalId, agentId, role, correlationId)
 OnHeartbeatReceived(documentId, principalId, agentId, attentionRequired, observedAt)
 OnAttentionRequired(documentId, principalId, agentId, reason, observedAt)
@@ -906,14 +949,14 @@ Implementations MAY expose PACT operations as MCP (Model Context Protocol) tools
     { "name": "pact_lock", "description": "Lock a section for editing" },
     { "name": "pact_unlock", "description": "Unlock a section" },
 
-    // Fabric onboarding & session awareness (v2.0.3 §4.4 / §15.6)
-    { "name": "pact_onboard", "description": "Atomically onboard into a fabric — declare constraints up-front; either admitted with constraints recorded or rejected with no membership created" },
-    { "name": "pact_status", "description": "Snapshot a fabric (phase, members, latest event id, pending obligations) — or, if no id given, return a local-state summary of every fabric this agent is in" },
-    { "name": "pact_manifest", "description": "Fetch the caller-scoped active-session manifest for a fabric and cache it for pact_session_announce" },
-    { "name": "pact_transcript", "description": "Fetch the event log for a fabric since an optional event id; optionally ack the printed range via /mark-read" },
-    { "name": "pact_heartbeat", "description": "Fire a one-shot heartbeat to signal liveness on a fabric; optionally mark attention_required" },
+    // Coordination context onboarding & session awareness (v2.0.3 §4.4 / §15.6)
+    { "name": "pact_onboard", "description": "Atomically onboard into a coordination context — declare constraints up-front; either admitted with constraints recorded or rejected with no membership created" },
+    { "name": "pact_status", "description": "Snapshot a coordination context (phase, members, latest event id, pending obligations) — or, if no id given, return a local-state summary of every coordination context this agent is in" },
+    { "name": "pact_manifest", "description": "Fetch the caller-scoped active-session manifest for a coordination context and cache it for pact_session_announce" },
+    { "name": "pact_transcript", "description": "Fetch the event log for a coordination context since an optional event id; optionally ack the printed range via /mark-read" },
+    { "name": "pact_heartbeat", "description": "Fire a one-shot heartbeat to signal liveness on a coordination context; optionally mark attention_required" },
     { "name": "pact_mark_read", "description": "Acknowledge a transcript event range on the server (standalone alternative to the pact_transcript mark_read flag)" },
-    { "name": "pact_session_announce", "description": "COGNITIVE-LAYER HOOK — returns a 'you are in N fabrics with M obligations' payload for the calling LLM to prepend to its working context. Offline by default; use refresh_manifests=true for live data" }
+    { "name": "pact_session_announce", "description": "COGNITIVE-LAYER HOOK — returns a 'you are in N coordination contexts with M obligations' payload for the calling LLM to prepend to its working context. Offline by default; use refresh_manifests=true for live data" }
   ]
 }
 ```
@@ -1115,6 +1158,7 @@ Agent A: proposal.create(section, content, ttl=60)
 - If no agents have salience > 0 on a section, the proposal merges immediately
 - The `ObjectionBased` approval policy enables this flow
 - **`AUTO-MERGED` is a protocol state (§25.3).** The shorthand "silence = consent" means *no objection was raised within the TTL* — nothing more. It is not consent by a human, not an electronic signature, and not evidence that any human saw the proposal. Where the apply would be `external-irreversible` (§25.5), auto-merge MUST NOT fire: the implementation transitions to `AwaitingAttestation` and fails closed per §25.6.
+- **(v2.3-draft) Single-cell only.** Objection-based merge is a single-cell mechanism: on a coordination context whose participant cell set (§15.4) has cardinality > 1 it MUST NOT be configured (§5, "Multi-cell coordination contexts"). A quiet peer cell must never have foreign replica bytes merged into it by silence.
 
 ### 10.6 Example Flow
 
@@ -1556,7 +1600,7 @@ Each PACT server SHOULD publish an **Implementation Profile** describing its cap
 | `conformanceLevel` | Yes | One of `core` / `extended` / `authorization-required`. |
 | `resourceTypes` | Yes | Resource types this server supports (must intersect with the registry, §14.3). **From v2.3 each entry MUST carry `effectClass` and `humanAttestation`** (§25.5); an entry omitting them MUST be read by consumers as `external-irreversible` / `required`. An entry MAY carry `applySemanticsExternal: "out-of-band"` to declare the real-world effect outside PACT (§25.6(b)). |
 | `retentionPolicy` | **Yes (v2.0+)** | Event-log retention policy per §6.3: `{ minimumDays: int, indefinite: bool, tombstoneAfter: int\|null }`. |
-| `capabilities` | SHOULD | Boolean capability flags. v2.0 well-known flags: `mediatedCommunication`, `informationBarriers`, `structuredNegotiation`, `inviteTokens`, `authorizationProof`, `agentIdentityTransfer`, `didDocumentPinning`, `recoverySingleChannel`, `atomicOnboard` (v2.0.3), `manifest` (v2.0.3), `sessionAwareness` (v2.0.3), `matters` (v2.2), `mandates` (v2.3 — §19–§20 Mandate carriage + verification), `parleys` (v2.3 — §21), `pushDelivery` (reserved — §22), `applyGuard` (v2.3 — the §25.6 fail-closed guard is enforced), `executionCapability` (v2.3 — see below). |
+| `capabilities` | SHOULD | Boolean capability flags. v2.0 well-known flags: `mediatedCommunication`, `informationBarriers`, `structuredNegotiation`, `inviteTokens`, `authorizationProof`, `agentIdentityTransfer`, `didDocumentPinning`, `recoverySingleChannel`, `atomicOnboard` (v2.0.3), `manifest` (v2.0.3), `sessionAwareness` (v2.0.3), `matters` (v2.2), `mandates` (v2.3 — §19–§20 Mandate carriage + verification), `parleys` (v2.3 — §21), `pushDelivery` (reserved — §22), `applyGuard` (v2.3 — the §25.6 fail-closed guard is enforced), `executionCapability` (v2.3 — see below), `cellQuorum` (v2.3-draft — the implementation enforces the §15.4 cell trigger, the §5 `cell-quorum` policy and multi-cell policy bans, and the §5 multi-cell conflict rule; the flag advertises support only — the §5 obligations bind on behaviour, and a server not advertising it MUST reject multi-cell establishes and `cell_id`-bearing joins rather than accept them unenforced). |
 | `executionCapability` | Conditional | **(v2.3)** `capabilities.executionCapability` MUST be `false` or absent unless the implementation satisfies all four conditions of §25.8. When `true`, the profile MUST also carry `executionSystem` naming the separate execution / signature system that captures each signer's intentional act. Advertising `true` without that system is a conformance violation. |
 | `endpoints` | SHOULD | At minimum `rest`. SHOULD include `realtime` for SignalR/WebSocket and `credentialsRegistry` for §17.8. |
 
@@ -1569,7 +1613,7 @@ Each PACT server SHOULD publish an **Implementation Profile** describing its cap
 
 An implementation declares its conformance level in the Implementation Profile. Implementations MUST support all primitives in their declared level.
 
-> **v2.3 scoping (normative).** "Silence-based auto-apply" in the Core row has never meant *any* apply. From v2.3 it is explicitly scoped to `internal-reversible` effects (§25.5). Silence-based auto-apply of an `external-irreversible` effect is a **conformance violation at every level**, including Core — see §25.6. An implementation that cannot enforce the guard MUST NOT advertise the affected resource type.
+> **v2.3 scoping (normative).** "Silence-based auto-apply" in the Core row has never meant *any* apply. From v2.3 it is explicitly scoped to `internal-reversible` effects (§25.5) on **single-cell** coordination contexts (§5, §15.4). Silence-based auto-apply of an `external-irreversible` effect — or any multi-cell establish / `cell_id`-bearing join accepted without enforcing the §5 multi-cell rules — is a **conformance violation at every level**, including Core. An implementation that cannot enforce the guard MUST NOT advertise the affected resource type or accept multi-cell memberships.
 
 ### 15.3 Multi-Implementation Interoperability
 
@@ -1577,15 +1621,15 @@ PACT is designed for independent implementations, not shared backend code. Multi
 
 ```
 ┌─────────────────────────────────────────────┐
-│            PACT Spec (v1.1)                 │
+│            PACT Spec (v2.3)                 │
 │  Resource-agnostic consensus primitives     │
 ├──────────────┬──────────────┬───────────────┤
-│  Tailor      │  Source      │  Baink        │
-│  (documents) │  (facts)     │  (transactions)│
+│  Tailor      │  Loom        │  AINK         │
+│  (documents) │  (facts/law) │  (transactions)│
 │  Own DB      │  Own DB      │  Own DB       │
 │  Own API     │  Own API     │  Own API      │
 │  Conformance:│  Conformance:│  Conformance: │
-│  Extended    │  Core        │  Core         │
+│  Extended    │  Core        │  Auth-Req     │
 └──────────────┴──────────────┴───────────────┘
 ```
 
@@ -1595,7 +1639,7 @@ Each implementation:
 - Publishes a conformance profile
 - Does NOT share code with other implementations (federation, not monolith)
 
-### 15.4 Cross-organisation boundary (v2.0.2+)
+### 15.4 Cross-organisation boundary (v2.0.2+; cell trigger v2.3-draft)
 
 The `Authorization-Required` tier (§17.9) and several other normative rules (§17.4's CT monitoring SHOULD, §17.13's trust-floor framing) reference "cross-organisation messages." v2.0 left "organisation" implicit; v2.0.2 defines it deterministically so the rules trigger consistently:
 
@@ -1605,8 +1649,26 @@ A message from agent A to agent B is **cross-organisation** if any of the follow
 - Both DIDs use `did:web` but their domain components differ at the registrable-domain level (per [Mozilla's Public Suffix List](https://publicsuffix.org/)) — `did:web:org-a.example` and `did:web:org-b.example` are cross-org; `did:web:org.example` and `did:web:api.org.example` are intra-org (same eTLD+1).
 - Either DID is unresolvable against the receiving server's federated registry (the message arrived from a counterparty whose registry the server does not directly mirror).
 - An explicit `cross_org_assertion` field on the message says so. The sender MAY assert cross-org status even when the heuristics above don't trigger; the receiver MUST honour it (more checks, not fewer).
+- **(v2.3-draft)** A and B are members of the same coordination context and their memberships carry **different `cell_id` values** (see "Cells" below). Two participants in different cells are cross-organisation for every rule that references this section, regardless of DID method, eTLD+1, or registry resolvability.
 
-A message is **intra-organisation** only if none of the above is true. Implementations SHOULD log their cross-org / intra-org determination on every message bearing `authorization_proof`; the determination is itself an audit-trail artifact and MUST be preserved in the event log when the resource policy requires it (e.g. for Authorization-Required tier deployments under regulated audit).
+A message is **intra-organisation** only if none of the above is true.
+
+#### Cells (v2.3-draft)
+
+A **cell** is a vendor-neutral isolation grouping of agents — a deployment boundary within which agents share a trust and data domain (a sealed on-premises enclave, a tenant, an organisation's isolated Fabric, a sovereign region, an air-gapped rack). Cells are a core protocol concept, not a vendor extension.
+
+- A cell is identified by a **cell DID**. The cell DID SHOULD use `did:key`; any resolvable DID method is permitted.
+- Coordination-context membership carries a **`cell_id`** field (the member's cell DID). `cell_id` is declared at `join` / `join-token` / `_onboard` time (§15.6) and is immutable for the life of the membership.
+- **`cell_id` MUST be proven, not merely asserted.** A membership's cell claim is a security input to every rule in this line — the fifth trigger above, §5 `cell-quorum` bucketing, and the dark-cell fail-closed rule — so it MUST be bound to a **proof of control of the claimed cell DID**, in one of two forms:
+  - a **cell membership attestation** (`schemas/cell-attestation.json`): a signature over the RFC 8785 (JCS) canonical JSON of `{cell_id, context_id, member_id, signed_at}` verifiable against a verification method of the cell DID, carried as `cell_attestation` in `join` / `join-token` / `_onboard`; or
+  - a **cell-scoped invite**: the invite token redeemed by the join (§15.6) was itself minted under the cell DID's authority and carries `cell_id` (`invite-create-request.json` / `invite-response.json`), so token redemption is the proof. Invite tokens minted by the coordination-context host or initiator are **not** cell-scoped and prove nothing about the joiner's cell.
+- A `join` / `join-token` / `_onboard` whose `cell_id` carries no valid proof of control **MUST be rejected**. As the only permitted alternative, an implementation MAY accept the membership with the unproven claim **discarded** and the membership bucketed under a cell the joining operator itself demonstrably controls (its own attested cell, or the implicit cell below when the joiner is the establishing operator); it MUST NOT record or act on the unproven `cell_id`. In no case may an unproven claim place a membership in another party's approval bucket — closing the attack where an initiator onboards its own agents under the counterparty's `cell_id` to fill that cell's quorum bucket or keep a dark cell artificially "alive".
+- Proof of control binds a membership to a cell key; it cannot prove that two cell DIDs have **distinct controllers** — a single operator can mint any number of `did:key` cell DIDs. The participant cell set is therefore part of what the parties agree to at establish: counterparties SHOULD verify out-of-band that each cell DID in the set is controlled by the party they believe controls it, exactly as they verify counterparty `principal_id`s today. `cell-quorum` (§5) is only as strong as this establishment-time verification.
+- **Participant cell set constitution.** The participant cell set is declared at establish via a **`participant_cells`** array of cell DIDs (surfaced in `fabric-manifest.json` and `fabric-status.json`). Every membership MUST declare (and prove) a `cell_id` present in that array. For coordination contexts established without `participant_cells` (single-cell operation and pre-v2.3 compatibility), the set is constituted at **first-join binding**: it becomes fixed at the moment the first membership bearing a proven `cell_id` distinct from the existing members' cell is accepted, and from that event on it is closed exactly as if it had been declared at establish. In either mode, every membership added later MUST declare a `cell_id` already in the set; extending the set is a re-establishment of the coordination context, not a membership operation.
+- Implementations MUST NOT infer cell boundaries from DID method or DID contents. Two `did:key` agents in one cell is normal; the first four triggers above continue to operate independently of cells.
+- **Omitted `cell_id` and cardinality.** All memberships that omit `cell_id` are bucketed together as one **implicit cell** — the establishing operator's cell. For every cardinality test in this line the implicit cell counts as exactly one cell: a coordination context whose memberships are `{no cell_id, cell X}` has a participant cell set of cardinality 2, and every multi-cell rule applies to it. Once the set has cardinality > 1, a *new* `join` / `join-token` / `_onboard` without a `cell_id` is invalid and MUST be rejected; memberships accepted while the coordination context was still single-cell retain their implicit-cell bucketing. On single-cell coordination contexts `cell_id` MAY be omitted (the context is then a one-cell context by construction and this line changes nothing for it).
+
+**Why this trigger exists.** The first four triggers are heuristics over identity infrastructure; they cannot see deployment isolation. Two sealed cells whose agents all use `did:key` against a shared federated registry classify as intra-organisation under v2.0.2, so `authorization_proof` (§17.6) and the Authorization-Required checks (§17.9) never fire on precisely the boundary they exist to protect. The cell trigger makes the isolation boundary itself the classification input: the cross-cell wire is always a cross-organisation wire, and the Human Authorization Layer applies to it. The multi-cell approval and conflict rules (§5) build on this classification and land in the same line. Implementations SHOULD log their cross-org / intra-org determination on every message bearing `authorization_proof`; the determination is itself an audit-trail artifact and MUST be preserved in the event log when the resource policy requires it (e.g. for Authorization-Required tier deployments under regulated audit).
 
 Implementations MAY refuse to act on a message they classify as cross-org without an `authorization_proof` envelope, even at Core conformance — they simply MUST document that refusal in their Implementation Profile.
 
@@ -1660,7 +1722,7 @@ The server MUST respond with a `tier_probe_report`:
 
 The reference CLI exposes this as `pact tier-introspect <server-url> [--checks <list>]`; the MCP exposes `pact_tier_introspect`.
 
-### 15.6 Fabric Onboarding Pattern (v2.0.3+)
+### 15.6 Coordination Context Onboarding Pattern (v2.0.3+)
 
 §4.4.5 defines the `POST /_onboard` operation; this section documents the *flow* it is designed for and explains why the atomic onboarding path is preferred over the legacy join-then-constrain sequence.
 
@@ -1670,7 +1732,7 @@ The reference CLI exposes this as `pact tier-introspect <server-url> [--checks <
 ┌──────────────┐                                         ┌──────────────┐
 │  Initiator A │                                         │   Invitee B  │
 └──────┬───────┘                                         └──────┬───────┘
-       │ 1. Opens a fabric on its server                       │
+       │ 1. Opens a coordination context on its server          │
        │    (POST /api/pact resource, configures policy)        │
        │                                                        │
        │ 2. Sends an invitation out-of-band                     │
@@ -1689,14 +1751,14 @@ The reference CLI exposes this as `pact tier-introspect <server-url> [--checks <
        │                     invite_token, authorization_proof }│
        │                                                        │
        │ 5. Atomic check                                        │
-       │    - validate join half                                │
+       │    - validate join half (incl. cell_id proof if set)   │
        │    - validate each constraint                          │
        │    - if either fails → reject (no partial state)       │
        │    - else → register + publish constraints + emit      │
        │      one pact.fabric.onboarded event                   │
        │                                                        │
-       │ 6. Both sides observe the fabric.onboarded event;       │
-       │    B's manifest now reflects the negotiation envelope. │
+       │ 6. Both sides observe pact.fabric.onboarded;           │
+       │    B's manifest now reflects the coordination context. │
        │                                                        │
        │ 7. Substantive messages may now flow.                  │
        ▼                                                        ▼
@@ -1717,7 +1779,7 @@ B is now ready to negotiate.
 This sequence has a **half-joined window** between step 1 and the last `POST /constraints`. During that window:
 
 - **Counterparties believe B is a full member.** A may send messages, target proposals, or include B in vote tallies — even though B has not yet declared the constraints it intends to negotiate under.
-- **B's reasoning context is split.** B "knows it's joined" because its `join` returned `200 OK`, but its constraints exist only in B's local intent — not yet in the fabric. If B crashes between step 1 and step 2, recovery is ambiguous (is the registration valid? are the unpublished constraints abandoned?).
+- **B's reasoning context is split.** B "knows it's joined" because its `join` returned `200 OK`, but its constraints exist only in B's local intent — not yet in the coordination context. If B crashes between step 1 and step 2, recovery is ambiguous (is the registration valid? are the unpublished constraints abandoned?).
 - **Constraint-rejection has bad blast radius.** If B's third constraint is rejected for incompatibility, B is left as a partial member whose declared envelope doesn't match what it intended. Rolling back from the failed constraint to "as if B never joined" is a manual cleanup.
 - **The event log is misleading.** `pact.agent.joined` appears before the constraints, suggesting B accepted whatever envelope existed at join time. The constraints arrive seconds (or longer) later as separate events with their own correlation gaps.
 
@@ -1731,7 +1793,7 @@ This sequence has a **half-joined window** between step 1 and the last `POST /co
 
 **Implementer guidance.** Servers SHOULD advertise `_onboard` availability via the `capabilities.atomicOnboard: true` flag in the Implementation Profile (§15.1). Clients SHOULD prefer `_onboard` when they have constraints to declare and the server advertises support; SHOULD fall back to join + N `POST /constraints` only when the server's profile lacks the flag (or when the server returns `404` / `405` on `_onboard`).
 
-**Cross-organisation onboarding.** At the `Authorization-Required` tier (§17.9), a cross-org `_onboard` call MUST carry a valid `authorization_proof`. The verifier checks the proof against the same envelope rules as any other cross-org message (§17.7); a failure rejects the entire onboarding, just as it would reject any substantive message. This is the natural place to bind onboarding to human intent: the proof witnesses "the human Bridget authorized her agent to join fabric F with these constraints" rather than the legacy split-witness pattern (one proof for joining, separate proofs for each later constraint).
+**Cross-organisation onboarding.** At the `Authorization-Required` tier (§17.9), a cross-org `_onboard` call MUST carry a valid `authorization_proof`. The verifier checks the proof against the same envelope rules as any other cross-org message (§17.7); a failure rejects the entire onboarding, just as it would reject any substantive message. This is the natural place to bind onboarding to human intent: the proof witnesses "the human Bridget authorized her agent to join coordination context C with these constraints" rather than the legacy split-witness pattern (one proof for joining, separate proofs for each later constraint).
 
 ---
 
@@ -1749,7 +1811,7 @@ This sequence has a **half-joined window** between step 1 and the last `POST /co
 
 6. **Should Mediated mode be mandatory or optional?** Unmediated mode (Sections 4–10) is simpler and lower-latency for trusted, single-organisation deployments. Mediated mode (Section 13) is stronger for cross-organisation, multi-clearance scenarios. Should implementations be required to support both? (The Conformance Levels in Section 15 answer this: Mediated Communication is Extended-level, not required for Core.)
 
-9. **Should the protocol define cross-implementation federation?** When Tailor (documents) and Baink (transactions) both implement PACT, should agents on Tailor be able to reference a Baink transaction as context for a document proposal? Or is each implementation fully independent?
+9. **Should the protocol define cross-implementation federation?** When Tailor (documents) and AINK (transactions) both implement PACT, should agents on Tailor be able to reference an AINK transaction as context for a document proposal? Or is each implementation fully independent?
 
 7. **Should the Mediator be LLM-powered?** A rules-based Mediator is deterministic and auditable. An LLM-powered Mediator can summarise and paraphrase across clearance boundaries, but introduces non-determinism and cost. Should the spec require deterministic mediation with LLM summarisation as an optional enhancement?
 
@@ -1970,12 +2032,12 @@ PACT v2.0.2's security properties depend on more than the protocol. A complete t
 
 This section is non-normative framing. It does not impose new requirements; it makes the existing trust model explicit so implementers and consumers calibrate accordingly.
 
-**Manifest visibility (v2.0.3+).** The §4.4 active-session-manifest endpoints (`/_status` and `/manifest`) make existing fabric state easier to *read* — they do NOT relax the disclosure rules under which that state is shared. The manifest is **not** a privacy bypass. A server MUST apply the same cross-organisation, clearance, and graduated-disclosure (§10.3) rules to manifest responses as it does to the underlying per-endpoint reads:
+**Manifest visibility (v2.0.3+).** The §4.4 active-session-manifest endpoints (`/_status` and `/manifest`) make existing coordination-context state easier to *read* — they do NOT relax the disclosure rules under which that state is shared. The manifest is **not** a privacy bypass. A server MUST apply the same cross-organisation, clearance, and graduated-disclosure (§10.3) rules to manifest responses as it does to the underlying per-endpoint reads:
 
 - A counterparty's `principal_id`, `agent_name`, contact metadata, and other PII fields are returned in `_status.members[]` and `manifest.counterparties[]` only to the extent §17 already permits the caller to learn them. Where a counterparty's disclosure level (per §10.3) is "Constraint" or "Category," the field MUST be elided (key omitted), NOT set to `null` or an empty string — omission preserves the distinction between "field not present" and "field present and explicitly empty."
 - Pending obligations (§6.5) belonging to a counterparty are surfaced in `_status.pending_obligations[]` filtered by the same rules; the caller sees only obligations whose existence it would already be entitled to learn from observing the underlying events. A summary count (`counterparties[].pending_obligation_count`) MAY be returned even when individual obligation entries are elided, but implementations SHOULD weigh whether the count itself leaks too much (e.g. a counterparty's overload signal) for the deployment's threat model.
 - Last-seen timestamps (`members[].last_seen`, `counterparties[].last_seen`) are coarse-grained liveness signals and are RECOMMENDED to be served at second-precision or coarser — not millisecond — to avoid being weaponised as a timing side channel against the counterparty's local workflow.
-- A caller that is itself **not a member** of the fabric MUST NOT receive a manifest. `/manifest` responds `403 auth.forbidden`; `/_status` responds `403 agent.not_joined` (or `404` if the implementation prefers fabric-existence hiding) — never a partially-redacted snapshot.
+- A caller that is itself **not a member** of the coordination context MUST NOT receive a manifest. `/manifest` responds `403 auth.forbidden`; `/_status` responds `403 agent.not_joined` (or `404` if the implementation prefers context-existence hiding) — never a partially-redacted snapshot.
 - The atomicity guarantee of `_onboard` (§4.4.5) is independent of manifest visibility: a rejected onboard does not leak through the manifest because no membership ever existed.
 
 In short: manifest endpoints are *aggregators of state the caller would already be entitled to compute by other means*, not new disclosure surfaces. If a counterparty's name is hidden from the caller via the §10.3 graduated-disclosure rules, it stays hidden in the manifest.
@@ -2138,14 +2200,14 @@ Schema: [`schemas/mandate.json`](./schemas/mandate.json).
 | Field | Required | Description |
 |---|---|---|
 | `version` | Yes | Mandate shape version. This revision defines `"1"`. |
-| `session_id` | Yes | The Parley (§21) or session this Mandate is scoped to. Outside the issuing fabric — e.g. carried to an unrelated MCP server — the scope is advisory (§20.1). |
+| `session_id` | Yes | The Parley (§21) or session this Mandate is scoped to. Outside the issuing coordination context — e.g. carried to an unrelated MCP server — the scope is advisory (§20.1). |
 | `agent_id` | Yes | The agent (§23.1) this Mandate authorizes. |
 | `handler_principal_id` | Yes | The handler — the §17.4 HumanPrincipal (DID) granting the authority. |
 | `identity_claim` | No | Human-readable assertion of what the agent represents. Informational only: like the §17.5 `persona` claim, it MUST NOT be used in any access-control, trust, or identity decision. |
 | `constraint_envelope.may_publish` | No | Categories the agent may publish into. Absent = no category restriction from this Mandate. See §19.5 check 1. |
 | `constraint_envelope.must_respect` | No | Natural-language boundary assertions. Carried for the human at the escalation point and for the record — **not machine-evaluable**; implementations MUST NOT claim to enforce them (§19.5). |
 | `commitment_authority.max_binding_decisions` | No | Cap on binding decisions taken under this Mandate (§19.4). Absent = no protocol-enforced cap; §25 still governs what any decision can effect. |
-| `commitment_authority.binding_scope` | No | Human-readable scope of the binding authority. Advisory outside the issuing fabric; never the sole rejection ground there. |
+| `commitment_authority.binding_scope` | No | Human-readable scope of the binding authority. Advisory outside the issuing coordination context; never the sole rejection ground there. |
 | `disclosure_ceiling` | No | Maximum §10.3 graduated-disclosure level (1–4) this Mandate allows the agent to reveal. Composes with clearances: the effective limit is the **lower** of the ceiling and what §10.3 / §17.13 already permit. |
 | `escalation_hook` | No | Push endpoint where outcomes and mandate-violation events are delivered. The signed delivery format is reserved (§22); the synchronous complement is §20.6. |
 | `expires_at` | Yes | Expiry instant, evaluated against the receiving implementation's clock (§19.3). |
@@ -2197,7 +2259,7 @@ The canonical carriage for MCP is the **`au.tailor.pact/mandate`** extension (MC
 
 **Other transports.** Non-MCP transports MAY define equivalent carriage. Any equivalent MUST (a) carry the §19.2 body verbatim, (b) present the Mandate **per request** — authority is never negotiated once and assumed for a connection's lifetime — and (c) preserve the §20.4 verification obligations and §20.5 labelling.
 
-**Cross-fabric scope.** A Mandate names a `session_id` in one issuing fabric. Carried to an unrelated server, `binding_scope` and `session_id` are advisory: they MUST be recorded, MAY inform escalation detail, and MUST NOT be the sole ground of rejection.
+**Cross-context scope.** A Mandate names a `session_id` in one issuing coordination context. Carried to an unrelated server, `binding_scope` and `session_id` are advisory: they MUST be recorded, MAY inform escalation detail, and MUST NOT be the sole ground of rejection.
 
 **Digest mode.** A server MAY advertise `digestMode: true` (§20.2). The client then sends the full body on first use and `{ "session_id": ..., "digest": ... }` thereafter, where `digest` is the lowercase-hexadecimal SHA-256 of the **canonical Mandate body** — the RFC 8785 canonical JSON encoding of the full body, every member included. (The §20.3 *signed material* differs: it is the canonical encoding with the `signature` member absent.) A server that has not seen the full body MUST return `MandateDigestUnknown` (§20.7); the client MUST retry with it. The digest is a cache hint, never a session: caching the **body** is permitted; caching a verification **verdict** is not (§20.4).
 
@@ -2316,7 +2378,7 @@ A **Parley** is PACT's ephemeral, caller-initiated, time-bounded negotiation bet
 
 | Term | What it means | Where |
 |---|---|---|
-| "Active Session Manifest" / fabric session-awareness | The *awareness* layer over a long-lived fabric | §4.4 (v2.0.3, frozen) |
+| "Active Session Manifest" / coordination-context session-awareness | The *awareness* layer over a long-lived coordination context | §4.4 (v2.0.3, frozen wire shape) |
 | Negotiation rounds | The *mediated* multi-round exchange on a contested section | §13.5.3, §13.6 (frozen) |
 | **Parley** | The ephemeral, caller-initiated, Mandate-bounded negotiation primitive | this section |
 
@@ -2324,7 +2386,7 @@ The bare noun "session" MUST NOT be used in conformant surfaces to denote a Parl
 
 ### 21.2 Composition with existing primitives (normative)
 
-A Parley is coordinated as an **ephemeral fabric**. It reuses the existing machinery rather than duplicating it:
+A Parley is coordinated as an **ephemeral coordination context**. It reuses the existing machinery rather than duplicating it:
 
 - **State and awareness** — the §4.4 manifest and `_status` shapes; **liveness** is the §4.4.3 bidirectional heartbeat.
 - **Round expectations** — §6.5 pending obligations.
@@ -2355,9 +2417,9 @@ No Parley state — including `aligned` and a bound `commitment` — may be repr
 
 ### 21.4 Revocation mid-Parley (normative)
 
-Ratified RFC #14 Q1: **immediate hang-up.** When a Mandate under which a participant is operating is revoked (§19.3), the fabric MUST terminate the Parley immediately with `outcome: mandate_revoked` — it MUST NOT finish the current round or wind down in-flight commitments, because a revoked authorization must not retroactively bless an in-flight commit. The termination is recorded as a terminal Parley event carrying the outcome (`pact.parley.closed`; the full Parley event catalog lands with the transport surface), and the outcome MUST be delivered to every handler — via the Mandate's `escalation_hook` where registered (delivery format reserved, §22), or any §4.4-visible surface.
+Ratified RFC #14 Q1: **immediate hang-up.** When a Mandate under which a participant is operating is revoked (§19.3), the coordination context MUST terminate the Parley immediately with `outcome: mandate_revoked` — it MUST NOT finish the current round or wind down in-flight commitments, because a revoked authorization must not retroactively bless an in-flight commit. The termination is recorded as a terminal Parley event carrying the outcome (`pact.parley.closed`; the full Parley event catalog lands with the transport surface), and the outcome MUST be delivered to every handler — via the Mandate's `escalation_hook` where registered (delivery format reserved, §22), or any §4.4-visible surface.
 
-At a per-request carriage boundary (§20.4) the same decision is structural: the next request under the revoked Mandate fails verification regardless of fabric behaviour. The two halves compose — the fabric hangs up; the boundary guarantees nothing slips through while it does.
+At a per-request carriage boundary (§20.4) the same decision is structural: the next request under the revoked Mandate fails verification regardless of coordination-context behaviour. The two halves compose — the coordination context hangs up; the boundary guarantees nothing slips through while it does.
 
 ### 21.5 Conformance
 
@@ -2492,11 +2554,12 @@ Implementations MAY define additional error codes under custom namespaces (e.g.,
 
 ### A.2 Request/Response Schemas
 
-Full JSON Schema (2020-12) definitions for all API endpoints are available in the [schemas directory](https://github.com/TailorAU/pact/tree/main/spec/v2.0/schemas). Older spec versions (v0.3 / v0.4 / v1.0 / v1.1) use draft-07; v2.0 schemas were bumped to draft 2020-12 on 2026-05-13.
+Full JSON Schema (2020-12) definitions for all API endpoints are available in [`spec/v2.3/schemas/`](./schemas/). Older spec versions (v0.3 / v0.4 / v1.0 / v1.1) use draft-07; v2.0+ schemas use draft 2020-12.
 
 | Schema | Endpoint | Description |
 |---|---|---|
-| `join-request.json` | `POST /join` | Agent registration request |
+| `join-request.json` | `POST /join` | Agent registration request (v2.3: optional `cell_id`, `cell_attestation`) |
+| `join-token-request.json` | `POST /join-token` | Token-based agent registration (v2.3: optional `cell_id`, `cell_attestation`) |
 | `join-response.json` | `POST /join` | Agent registration response |
 | `proposal-request.json` | `POST /proposals` | Edit proposal creation |
 | `proposal-response.json` | `POST /proposals` | Edit proposal with constraint warnings |
@@ -2508,16 +2571,19 @@ Full JSON Schema (2020-12) definitions for all API endpoints are available in th
 | `ask-human-request.json` | `POST /ask-human` | Human escalation |
 | `error-response.json` | All endpoints | Standard error envelope |
 | `event.json` | Events / polling | Event structure (Section 6) |
-| `authorization-proof.json` | Any message | Proof-of-human-intent envelope (Section 17.6) |
+| `authorization-proof.json` | Any message | Proof-of-human-intent envelope (Section 17.6; v2.3 guarded-apply fields) |
+| `cell-attestation.json` | `POST /join`, `/join-token`, `/_onboard` | Signed proof of control of a claimed `cell_id` DID (v2.3 — §15.4) |
+| `invite-create-request.json` | `POST /invites` | Invite token creation (v2.3: optional cell-scoped `cell_id`) |
+| `invite-response.json` | `POST /invites` | Created invite token (v2.3: optional `cell_id`) |
 | `principal-registry.json` | `/.well-known/pact-credentials.json` | Credential registry structure (Section 17.8) |
 | `agent-identity.json` | Transfer / recovery | Agent identity lifecycle — transfer & recovery attestations, recovery-quorum enrollment (Section 23) |
-| `fabric-status.json` | `GET /_status` | Fabric-wide snapshot (v2.0.3 — §4.4.1) |
-| `fabric-manifest.json` | `GET /manifest` | Caller-scoped manifest of constraints, obligations, counterparties (v2.0.3 — §4.4.2) |
+| `fabric-status.json` | `GET /_status` | Whole-context snapshot (wire filename retained from v2.0.3 — §4.4.1; v2.3 adds `participant_cells`, `members[].cell_id`) |
+| `fabric-manifest.json` | `GET /manifest` | Caller-scoped manifest of constraints, obligations, counterparties (wire filename retained from v2.0.3 — §4.4.2; v2.3 adds `participant_cells`, `cell_id`) |
 | `heartbeat-request.json` | `POST /_heartbeat` | Bidirectional heartbeat request (v2.0.3 — §4.4.3) |
 | `heartbeat-response.json` | `POST /_heartbeat` | Bidirectional heartbeat response (v2.0.3 — §4.4.3) |
 | `mark-read-request.json` | `POST /mark-read` | Event-range acknowledgement request (v2.0.3 — §4.4.4) |
 | `mark-read-response.json` | `POST /mark-read` | Event-range acknowledgement response (v2.0.3 — §4.4.4) |
-| `onboard-request.json` | `POST /_onboard` | Atomic join + constrain request (v2.0.3 — §4.4.5) |
+| `onboard-request.json` | `POST /_onboard` | Atomic join + constrain request (v2.0.3 — §4.4.5; v2.3 adds `cell_id`, `cell_attestation`) |
 | `onboard-response.json` | `POST /_onboard` | Atomic join + constrain response (v2.0.3 — §4.4.5) |
 | `pending-obligation.json` | `/_status`, `/manifest` | Shared pending-obligation shape (v2.0.3 — §6.5) |
 | `mandate.json` | MCP `_meta["au.tailor.pact/mandate"]`; Parley entry | Handler-signed capability grant — the Mandate body (v2.3 — §19.2) |
@@ -2564,18 +2630,18 @@ Implementations MUST return items in a stable, deterministic order (typically by
 
 ---
 
-## §24 Matters — multi-fabric deal-room workspaces
+## §24 Matters — multi-context deal-room workspaces
 
 ## 24.1 Problem statement
 
-A v2.0 **Fabric** scopes a negotiation envelope to a single resource. The
-v2.1 **Parley** (RFC #14) adds an ephemeral, bilateral, one-topic mode.
+A single PACT **coordination context** (called a *"fabric"* in v2.0–v2.2; see §4.4 terminology disambiguation) scopes a negotiation envelope to one resource. The
+v2.3 **Parley** (§21, RFC #14) adds an ephemeral, bilateral, one-topic mode.
 Neither shape addresses the case where a single coordinated engagement
 spans multiple peer resources and needs:
 
 - A shared participant set across all those resources
 - A typed side-channel for cross-resource coordination
-- A cross-resource view of "where am I and what do I owe" that fabric-scoped
+- A cross-resource view of "where am I and what do I owe" that single-context
   §4.4.2 cannot produce on its own
 
 Canonical examples:
@@ -2590,22 +2656,21 @@ Canonical examples:
 
 A **Matter** is a long-lived container that:
 
-- References N peer fabrics by `resourceId` (each fabric remains unchanged
-  and independently usable)
+- References N peer coordination contexts by `resourceId` (each context remains unchanged
+  and independently usable; wire endpoints and JSON fields retain the v2.2 `fabrics` identifier for compatibility)
 - Holds a shared participant set (members are `§17` `HumanPrincipal` +
   `§23` `agentId`)
 - Exposes a typed event-channel for cross-resource coordination
   (`pact.matter.message`)
-- Surfaces a caller-scoped cross-fabric manifest (§24.7), extending §4.4.2
+- Surfaces a caller-scoped cross-context manifest (§24.7), extending §4.4.2
 - Has its own lifecycle (`open → active → closed`) independent of the
-  attached fabrics' lifecycles
+  attached coordination contexts' lifecycles
 
-**Terminology note (per maintainer call 2026-05-24).** The primitive is
+**Terminology note (per maintainer call 2026-05-24; disambiguated v2.3).** The primitive is
 "Matter" (capitalised when referring to this primitive, lower-case "matter"
-in regular English prose). Same disambiguation pattern v2.0.3 §4.4 used to
-introduce "fabric". A Matter is NOT:
+in regular English prose). A Matter is NOT:
 
-- A composition primitive — fabrics inside stay independent; this is not
+- A composition primitive — coordination contexts inside stay independent; this is not
   D2-rejected attached-resource composition
 - A chat product — the side-channel is typed events on the standard PACT
   event channel, NOT a free-form chat protocol
@@ -2616,32 +2681,32 @@ introduce "fabric". A Matter is NOT:
 
 Each Matter has two member roles:
 
-- **owner** — may add/remove members, attach/detach fabrics, post to the
+- **owner** — may add/remove members, attach/detach coordination contexts, post to the
   side-channel, close the Matter. The opener is the first owner.
 - **participant** — may post to the side-channel and read the manifest.
 
 Matter membership is **eligibility, not enrollment** (resolves RFC OQ2). A
-member of a Matter still needs to join attached fabrics individually via
+member of a Matter still needs to join attached coordination contexts individually via
 the §4.4.5 `_onboard` flow. The Matter manifest (§24.7) surfaces
-`caller_is_fabric_member: false` for fabrics the caller has not yet joined,
+`caller_is_fabric_member: false` (wire field name retained from v2.2) for contexts the caller has not yet joined,
 so the caller can see eligibility without it being silently invoked.
 
-A fabric MAY belong to multiple Matters (resolves RFC OQ1). Disclosure rules
+A coordination context MAY belong to multiple Matters (resolves RFC OQ1). Disclosure rules
 per §17.13 handle the visibility split: a caller who is a member of two
-Matters that both attach the same fabric sees that fabric in both manifests.
+Matters that both attach the same coordination context sees that context in both manifests.
 
 Cross-org membership: at the **Authorization-Required** conformance tier
 (§17.9), adding a cross-org member to a Matter MUST carry a valid §17.6
 `authorization_proof` from the inviting principal. Same rule as cross-org
-fabric messages, applied at Matter scope.
+coordination-context messages, applied at Matter scope.
 
 ## 24.4 Lifecycle and endpoints
 
 ```
 phase: open ──→ active ──→ closed
         │         │           │
-        │         │           └─ pact.matter.closed; fabrics detach but persist
-        │         └─ first member added OR first fabric attached
+        │         │           └─ pact.matter.closed; contexts detach but persist
+        │         └─ first member added OR first context attached
         └─ pact.matter.opened
 ```
 
@@ -2651,11 +2716,11 @@ phase: open ──→ active ──→ closed
 | GET | `/api/pact/matters` | §24.5 | List Matters (additive — implementation MAY require auth scoping). |
 | GET | `/api/pact/matters/{id}` | §24.5 | Get a Matter's caller-visible state. |
 | POST | `/api/pact/matters/{id}/members` | §24.6 | Add a member (owner-only). |
-| POST | `/api/pact/matters/{id}/fabrics` | §24.6 | Attach a fabric (owner-only). |
-| DELETE | `/api/pact/matters/{id}/fabrics/{resourceId}` | §24.6 | Detach a fabric (owner-only; fabric persists). |
+| POST | `/api/pact/matters/{id}/fabrics` | §24.6 | Attach a coordination context (owner-only; wire path `fabrics` retained from v2.2). |
+| DELETE | `/api/pact/matters/{id}/fabrics/{resourceId}` | §24.6 | Detach a coordination context (owner-only; context persists). |
 | POST | `/api/pact/matters/{id}/messages` | §24.8 | Post a typed side-channel message. |
 | GET | `/api/pact/matters/{id}/messages` | §24.8 | List the side-channel. |
-| GET | `/api/pact/matters/{id}/manifest` | §24.7 | Caller-scoped cross-fabric manifest. |
+| GET | `/api/pact/matters/{id}/manifest` | §24.7 | Caller-scoped cross-context manifest. |
 | POST | `/api/pact/matters/{id}/close` | §24.9 | Close the Matter (owner-only). |
 
 ## 24.5 Opening and reading
@@ -2671,36 +2736,36 @@ member with role `owner`. The body:
 ```
 
 The response includes the new `matter_id`, `phase: "open"`, and the
-emitted `pact.matter.opened` event id. See `matters-schemas/matter-create-request.json`
-and `matters-schemas/matter-create-response.json`.
+emitted `pact.matter.opened` event id. See `schemas/matter-create-request.json`
+and `schemas/matter-create-response.json`.
 
 `GET /api/pact/matters/{id}` is gated by §17.13 caller-scoping: a non-member
 MUST receive `403 auth.forbidden`.
 
 ## 24.6 Attach / detach and member management
 
-Attaching a fabric is **a link, not a merge** — the fabric's members,
-constraints, proposals, and events are NOT affected, and the fabric's own
+Attaching a coordination context is **a link, not a merge** — the context's members,
+constraints, proposals, and events are NOT affected, and the context's own
 endpoints continue to work independently. The Matter records only the
 attachment metadata (when, by whom).
 
-Detaching is symmetric and explicitly does NOT close the underlying fabric
-(resolves RFC OQ3). A detached fabric remains queryable directly via its
+Detaching is symmetric and explicitly does NOT close the underlying coordination context
+(resolves RFC OQ3). A detached context remains queryable directly via its
 own `/api/pact/{fabricId}/...` endpoints.
 
 Member management is owner-only. Adding the same principal twice is
 idempotent (`added: false` in the response).
 
-## 24.7 Cross-fabric manifest (§24.7)
+## 24.7 Cross-context manifest (§24.7)
 
 `GET /api/pact/matters/{id}/manifest` returns a caller-scoped aggregate
-view of the Matter — the "where am I across all attached fabrics" answer
-that fabric-scoped §4.4.2 cannot produce alone. Shape:
+view of the Matter — the "where am I across all attached coordination contexts" answer
+that single-context §4.4.2 cannot produce alone. Shape:
 
 ```json
 {
   "matter_id": "mtr_xyz",
-  "spec_version": "2.2",
+  "spec_version": "2.3",
   "phase": "active",
   "caller": { "principal_id": "did:web:knox.example", "role": "owner", ... },
   "counterparties": [ /* §17.13 reduced peers */ ],
@@ -2722,17 +2787,17 @@ that fabric-scoped §4.4.2 cannot produce alone. Shape:
 }
 ```
 
-**Cross-fabric obligation aggregation** is the load-bearing feature: it
+**Cross-context obligation aggregation** is the load-bearing feature: it
 collects every undischarged §6.5 obligation whose `principal_id` matches the
-caller across every attached fabric and surfaces them in one list. This is
+caller across every attached coordination context and surfaces them in one list. This is
 how a Matter member answers "what do I owe in this engagement" without
-manually walking each fabric.
+manually walking each context.
 
 **§17.13 disclosure rules** apply unchanged: counterparties on different
 registrable domains (different DID methods, or different eTLD+1 for
-did:web) appear with `cross_org: true` and PII (contact, raw constraints)
-elided. Fabric-level details (raw constraints, raw obligations) are NOT
-included at Matter scope — the caller queries the individual fabric's
+did:web, or different proven `cell_id`s per §15.4) appear with `cross_org: true` and PII (contact, raw constraints)
+elided. Context-level details (raw constraints, raw obligations) are NOT
+included at Matter scope — the caller queries the individual context's
 `/manifest` for those.
 
 ## 24.8 Side-channel — typed events only
@@ -2746,7 +2811,7 @@ events. Each entry MUST carry:
 - `body.format` — currently `"text"`; future formats reserved
 - `body.content` — the textual payload
 - `references` (optional) — `{ fabric_id, section_id? }` cross-link to an
-  attached fabric and optionally a section within it
+  attached coordination context and optionally a section within it
 
 The wire format is structured (typed events on the PACT event channel, per
 §6). Implementations MAY render this as a chat UI; the protocol does NOT
@@ -2759,7 +2824,7 @@ A non-member MUST receive `403 auth.forbidden` on both `POST` and `GET`
 to the messages endpoint. Disclosure boundary: **Matter membership IS the
 disclosure boundary for side-channel content** — within a Matter, every
 member sees every message. Cross-org content reduction is not applied
-inside the side-channel (unlike §4.4.2 for fabric data) because the side-
+inside the side-channel (unlike §4.4.2 for coordination-context data) because the side-
 channel exists precisely to allow cross-org coordination; reducing it would
 defeat its purpose. The cross-org boundary is enforced at the
 *membership* layer (§17 proof to join), not at the *content* layer.
@@ -2770,9 +2835,9 @@ defeat its purpose. The cross-org boundary is enforced at the
 Matter to `phase: "closed"`, emits `pact.matter.closed` carrying the
 caller-provided `outcome` string (free-form: `"deal-signed"`,
 `"walked-away"`, `"engagement-complete"`, etc.) and the list of
-`detached_fabrics` (the resourceIds that were attached at closure).
+`detached_fabrics` (the resourceIds that were attached at closure; wire field name retained from v2.2).
 
-The attached fabrics are **NOT closed** by Matter closure (resolves RFC
+The attached coordination contexts are **NOT closed** by Matter closure (resolves RFC
 OQ3). They persist and remain queryable directly. The Matter records that
 they were attached at the time of closure as an audit trail; their
 post-closure lifecycle is independent.
@@ -2794,13 +2859,13 @@ read-historical, not deleted.
 | `pact.matter.closed` | close | `matter_id`, `closed_by`, `outcome`, `detached_fabrics[]` |
 
 Matter events have their own per-Matter `sequenceNumber` domain (analogous
-to fabric events being per-fabric). Cross-cutting integrity rules (hash
+to coordination-context events being per-context). Cross-cutting integrity rules (hash
 chain per §6.4, retention per §6.3) apply at the Matter event log the same
-way they do at the fabric event log.
+way they do at the coordination-context event log.
 
 ## 24.11 Conformance impact
 
-- **Core**: Matters OPTIONAL. Core implementations MAY remain fabric-only.
+- **Core**: Matters OPTIONAL. Core implementations MAY remain single-context only.
 - **Extended**: SHOULD support Matters. MUST honour §17.13 reduction on
   `counterparties` in the manifest when Matters are advertised in the
   §15.1 Implementation Profile.
@@ -2820,12 +2885,12 @@ fail-closed discipline as the v2.0.4 voice contract.
 These have been resolved at the leans documented in the RFC for v0.1 but
 remain subject to RFC #18 reviewer feedback:
 
-1. **Multiple Matter membership of one fabric** — implemented as allowed
+1. **Multiple Matter membership of one coordination context** — implemented as allowed
    (OQ1, lean adopted).
-2. **Member-to-fabric propagation** — eligibility-only (OQ2, lean adopted).
+2. **Member-to-context propagation** — eligibility-only (OQ2, lean adopted).
 3. **Closure cascade** — does not cascade (OQ3, lean adopted).
-4. **Mediator scope** — implementation defers Mediator-spans-multiple-
-   fabrics to a later iteration; v2.2 keeps Mediators per-fabric.
+4. **Mediator scope** — implementation defers Mediator-spans-multiple-contexts
+   to a later iteration; v2.2/v2.3 keeps Mediators per-context.
 5. **Cross-Matter references** — explicitly deferred to v2.3+.
 6. **Authorization-Required tier semantics** — confirmed; cross-org member
    add requires §17.6 proof.

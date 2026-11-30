@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/join-token-request.json",
+  "$id": "https://pact-spec.dev/schemas/v2.3/join-token-request.json",
   "title": "PACT Join with Token Request",
-  "description": "Request body for POST /api/pact/{documentId}/join-token (BYOK flow)",
+  "description": "Request body for POST /api/pact/{resourceId}/join-token (BYOK flow; wire alias {documentId} / {fabricId}).",
   "type": "object",
   "required": ["agentName", "token"],
   "properties": {
@@ -21,6 +21,15 @@
       "type": "string",
       "maxLength": 100,
       "description": "Optional role descriptor."
+    },
+    "cell_id": {
+      "type": "string",
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Optional cell DID (§15.4, v2.3-draft). MUST match a cell-scoped invite or be proven via cell_attestation."
+    },
+    "cell_attestation": {
+      "description": "Proof of control of cell_id signed by the cell DID controller (§15.4, v2.3-draft), required unless token is a cell-scoped invite minted under cell_id.",
+      "$ref": "https://pact-spec.dev/schemas/v2.3/cell-attestation.json"
     }
   },
   "additionalProperties": false

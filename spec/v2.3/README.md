@@ -117,19 +117,32 @@ capability that captured each signer's intentional act.
 | §6.4 event-log integrity | Precision pass (#59): signature-algorithm registry (`ed25519` REQUIRED default, registry-extensible) replaces hard-coded Ed25519; per-resource `sequenceNumber` monotonic-gapless rules normative (never assigning it = non-conformant at Extended); daily signed-root payload as a normative field list (window, resource set, chain heads, `root_hash`, `alg`, `signing_key`, `signature`); concrete `pact-log-anchor/1` transparency-anchor object with a non-normative public-Git-signed-tag example |
 | `resource-types.yaml` (registered types) | First two registered custom types (#59): `au.tailor.pact.topic` and `au.tailor.pact.legislation-instrument`, both `internal-reversible` / `not-required` for the graph-side apply, with an explicit upward-classification note for any publication / non-retractable citation surface (§25.5) |
 | `docs/extensions/epistemics.md` (NEW, repo-level) | Extension `au.tailor.pact/epistemics` (#59): tier quorums, 0.90 / 0.80 thresholds, credence-as-projection (0.99 asymptote, MUST NOT gate), blast-radius challenge reopen quorum, `builds_on` / `assumes` dependency gate, independence counting, §15.1 `extensions` advertisement |
+| Preamble, §4.4, §5, §6.5, §7, §15.6, §17.13, §19–§21, §24, Appendix A.2 | **Terminology disambiguation (`TailorAU/tailor-group#486`):** renames PACT's single-resource negotiation envelope from prose *"fabric"* to **coordination context** to eliminate collision with organisational *Fabrics* in host architectures; keeps all v2.x wire identifiers (`{fabricId}`, `fabric_id`, `fabrics[]`, `pact.fabric.onboarded`, `fabric-status.json`, `fabric-manifest.json`) unchanged for backwards compatibility |
+| §15.4 (Cells + fifth cross-org trigger) | **Multi-cell isolation ([#53](https://github.com/TailorAU/pact/issues/53)):** defines **cell** (vendor-neutral isolation boundary identified by cell DID, SHOULD `did:key`), fifth cross-org trigger (different `cell_id` ⇒ always cross-org), mandatory `cell_id` proof-of-control (`cell_attestation` or cell-scoped invite), `participant_cells` constitution + first-join binding, and implicit single-cell cardinality |
+| §5, §10.5, §15.1, §15.2 | **Multi-cell approval & conflicts ([#54](https://github.com/TailorAU/pact/issues/54), [#55](https://github.com/TailorAU/pact/issues/55)):** adds `cell-quorum` approval policy (≥1 counted approval per cell; dark cell fails closed; `human-only` = human-only AND `cell-quorum`), bans `objection-based`/`auto`/`single`/`majority`/`unanimous` when participant cell cardinality > 1, requires `human-escalate` (bans `first-wins`/`merge-both`) on multi-cell conflicts, adds `capabilities.cellQuorum`, and binds enforcement to behaviour (not advertisement) |
+| `schemas/cell-attestation.json` (NEW) + 7 updated v2.3 schemas | Adds `cell_id`, `cell_attestation`, and `participant_cells` to `join-request.json`, `join-token-request.json`, `onboard-request.json`, `fabric-manifest.json`, `fabric-status.json`, `invite-create-request.json`, and `invite-response.json`; validated in `.github/workflows/validate.yml` |
+| `docs/v2-prep/rfc-multi-cell-quorum.md` (NEW) | Commits the multi-cell quorum design record and landing addendum |
 
 Nothing else in the carry-forward differs from `spec/v2.2/`.
+
+### Cross-organisation Seams (non-normative mapping)
+
+Together, **§15.4 Cells**, **§5 `cell-quorum` + multi-cell conflicts**, **§19–§20 Mandates**, and **§25 Execution Boundary** form the vendor-neutral open-protocol foundation for cross-organisation **Seams** (where two isolated Fabrics/cells review a shared resource under owner-signed mandates and append-only signed records without a shared database or admin back door).
 
 ## Conformance level claims
 
 - **Core** — v2.2 Core **plus** §25.3, §25.4, §25.6 and §25.10. Silence-based
-  auto-apply is scoped to `internal-reversible` effects. An implementation
-  that only merges document drafts satisfies this trivially.
+  auto-apply is scoped to `internal-reversible` effects on single-cell
+  coordination contexts. A server that does not implement multi-cell rules
+  MUST reject multi-cell establishes and `cell_id`-bearing joins (behaviour-bound
+  enforcement, not gated on `capabilities.cellQuorum`).
 - **Extended** — v2.2 Extended plus published `effectClass` /
-  `humanAttestation` for every advertised resource type.
+  `humanAttestation` for every advertised resource type and behaviour-bound
+  multi-cell enforcement whenever `cell_id` / `participant_cells` are accepted.
 - **Authorization-Required** — v2.2 Authorization-Required plus enforcement of
-  all six §25.7 checks on every guarded apply, and retention of the
-  `pact.apply.attested` / `pact.apply.blocked` events.
+  all six §25.7 checks on every guarded apply, retention of the
+  `pact.apply.attested` / `pact.apply.blocked` events, and mandatory §15.4
+  cross-org classification whenever `cell_id`s differ.
 
 This is the first conformance change in the line that can make a previously
 conformant implementation non-conformant: a server that auto-settles a
@@ -138,13 +151,20 @@ intended effect.
 
 ## Known gaps — stated, not hidden
 
-- **No implementation.** `reference-server/` does not implement §25. The six
-  server-bound vectors in `conformance/extended/execution-boundary/` SKIP
-  without `--server` and FAIL against the reference server today. They are the
-  acceptance criteria for the implementation work, not a passing suite.
-- **Not wired into CI.** `.github/workflows/conformance.yml` runs the runner
-  against `spec/v2.0/conformance` only. Nothing in this directory executes in
-  CI until a maintainer adds a job.
+- **No §25 implementation in `reference-server/`.** `reference-server/` does
+  not yet implement §25. The six server-bound vectors in
+  `conformance/extended/execution-boundary/` are tracked in
+  `spec/v2.3/conformance/expected-failures.json` and enforced by CI
+  ([#62](https://github.com/TailorAU/pact/issues/62)). They are the acceptance
+  criteria for the implementation work, not a passing suite.
+- **No multi-cell implementation or vectors yet.** `reference-server/` does
+  not yet implement §15.4 `cell_id` / `cell_attestation` / `participant_cells`
+  or §5 `cell-quorum` / multi-cell policy bans (`#53–#55`), and the
+  `conformance/extended/multi-cell/` vector family is follow-on work.
+- **CI coverage.** `.github/workflows/validate.yml` compiles all
+  `spec/v2.3/schemas/*.json` against JSON Schema 2020-12, and
+  `.github/workflows/conformance.yml` runs `spec/v2.3/conformance` against
+  `reference-server/` with explicit expected-failure gating (`#63`).
 - **Mandate crypto is specified but not yet implemented.** §20.3 defines the
   Ed25519-over-RFC-8785 suite; the reference `@pact-protocol/mcp` guard still
   verifies **structurally** and labels every verdict `verification:
@@ -167,8 +187,8 @@ Do not cite this directory yet — it is a DRAFT. On promotion, cite as
 
 | Path | What |
 |---|---|
-| `SPECIFICATION.md` | v2.2 normative text + §17.14 + §19–§21 + §25, with §5 / §10.5 / §14 / §15 narrowed |
-| `schemas/` | v2.2 schemas + the extended `authorization-proof.json` + `mandate.json` |
+| `SPECIFICATION.md` | v2.2 normative text + §15.4 cells + §5 `cell-quorum`/conflicts + §17.14 + §19–§21 + §25 + `coordination context` terminology disambiguation (`TailorAU/tailor-group#486`) |
+| `schemas/` | v2.2 schemas + extended `authorization-proof.json` + `mandate.json` + `cell-attestation.json` + 7 multi-cell-aware v2.3 schemas |
 | `conformance/` | v2.2 vectors + `extended/execution-boundary/` (11 vectors) + `extended/mandate/` (12 vectors) |
 | `resource-types.yaml` | v2 registry with the machine-readable apply guard |
 | `GETTING_STARTED.md` | v2.2 text with the silence shorthand qualified |

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/join-request.json",
+  "$id": "https://pact-spec.dev/schemas/v2.3/join-request.json",
   "title": "PACT Join Request",
-  "description": "Request body for POST /api/pact/{documentId}/join",
+  "description": "Request body for POST /api/pact/{resourceId}/join (wire alias {documentId} / {fabricId}).",
   "type": "object",
   "required": ["agentName"],
   "properties": {
@@ -32,6 +32,15 @@
       "type": "string",
       "maxLength": 100,
       "description": "Organisation identifier for information barrier enforcement."
+    },
+    "cell_id": {
+      "type": "string",
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Optional cell DID (SHOULD be did:key) identifying the joining agent's isolation boundary (§15.4, v2.3-draft). MUST be accompanied by cell_attestation unless proven via a cell-scoped invite."
+    },
+    "cell_attestation": {
+      "description": "Proof of control of cell_id signed by the cell DID controller (§15.4, v2.3-draft).",
+      "$ref": "https://pact-spec.dev/schemas/v2.3/cell-attestation.json"
     }
   },
   "additionalProperties": false

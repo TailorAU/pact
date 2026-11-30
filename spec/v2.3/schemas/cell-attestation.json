@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/v2.3/cell-attestation.json",
+  "title": "PACT Cell Membership Attestation",
+  "description": "Cryptographic proof of control of a claimed cell_id DID (§15.4, v2.3-draft). Binds a joining membership to a cell DID controller by signing over the canonical payload {cell_id, context_id, member_id, signed_at} verifiable against a verification method of the cell DID.",
+  "type": "object",
+  "required": ["cell_id", "context_id", "member_id", "alg", "signing_key", "signature", "signed_at"],
+  "properties": {
+    "cell_id": {
+      "type": "string",
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Cell DID whose controller signs this membership attestation (SHOULD be did:key)."
+    },
+    "context_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target coordination context (resource / wire fabric_id) identifier."
+    },
+    "member_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Joining member's principal_id (DID) or agentId."
+    },
+    "alg": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Signature algorithm identifier (e.g. 'ed25519', per §6.4 algorithm registry)."
+    },
+    "signing_key": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Verification method URI on the cell DID."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Base64url-encoded signature over the RFC 8785 (JCS) canonical JSON of {cell_id, context_id, member_id, signed_at}."
+    },
+    "signed_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 UTC timestamp when the cell DID controller minted this attestation."
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Optional ISO 8601 UTC expiry after which the attestation MUST be rejected."
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,13 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/fabric-manifest.json",
-  "title": "PACT Fabric Manifest",
-  "description": "Response body for GET /api/pact/{fabricId}/manifest. Caller-scoped view of a fabric: the caller's own role, constraints, obligations, and the counterparties visible to it. Subject to §17.13 'Manifest visibility' rules — never a privacy bypass. Added in PACT v2.0.3 (§4.4.2).",
+  "$id": "https://pact-spec.dev/schemas/v2.3/fabric-manifest.json",
+  "title": "PACT Coordination Context Manifest",
+  "description": "Response body for GET /api/pact/{fabricId}/manifest (wire filename and fabric_id field retained from v2.0.3 for compatibility). Caller-scoped view of a coordination context: the caller's own role, cell_id, constraints, obligations, participant_cells, and visible counterparties. Subject to §17.13 disclosure rules. See §4.4.2 and §15.4.",
   "type": "object",
   "required": ["fabric_id", "spec_version", "caller", "snapshot_at"],
   "properties": {
-    "fabric_id": { "type": "string" },
+    "fabric_id": { "type": "string", "description": "Coordination context (resource) identifier (wire field name retained from v2.0.3)." },
     "spec_version": { "type": "string", "description": "PACT spec version this response conforms to." },
+    "participant_cells": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^did:[a-z0-9]+:.+" },
+      "uniqueItems": true,
+      "description": "Fixed participant cell DID set constituted at establish or first-join binding (§15.4, v2.3-draft). Present on multi-cell coordination contexts; optional on single-cell contexts."
+    },
     "caller": {
       "type": "object",
       "description": "Who the caller is, as the server resolved them.",
@@ -17,6 +23,7 @@
         "agent_name": { "type": "string" },
         "registration_id": { "type": "string", "format": "uuid" },
         "principal_id": { "type": "string", "description": "Caller's HumanPrincipal DID (§17.4)." },
+        "cell_id": { "type": ["string", "null"], "pattern": "^did:[a-z0-9]+:.+", "description": "Proven cell DID for this membership (§15.4, v2.3-draft). Null or omitted for implicit single-cell memberships." },
         "trust_level": { "type": "string", "enum": ["Observer", "Suggester", "Collaborator", "Autonomous"] },
         "clearance_level": { "type": ["string", "null"] },
         "context_mode": { "type": "string", "enum": ["full", "section-scoped", "neighbourhood", "summary-only"] },
@@ -62,6 +69,7 @@
           "agent_id": { "type": "string" },
           "agent_name": { "type": "string" },
           "principal_id": { "type": "string" },
+          "cell_id": { "type": ["string", "null"], "pattern": "^did:[a-z0-9]+:.+", "description": "Proven cell DID for this counterparty membership (§15.4, v2.3-draft)." },
           "trust_level": { "type": "string", "enum": ["Observer", "Suggester", "Collaborator", "Autonomous"] },
           "last_seen": {
             "type": ["string", "null"],

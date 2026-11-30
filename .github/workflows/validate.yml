@@ -79,6 +79,23 @@ jobs:
             echo "All v2.0 schemas valid."
           fi
 
+      - name: Validate v2.3 schemas (JSON Schema 2020-12)
+        run: |
+          if [ -d spec/v2.3/schemas ]; then
+            echo "Validating v2.3 JSON schemas (draft 2020-12)..."
+            for schema in spec/v2.3/schemas/*.json; do
+              echo "  Checking $schema"
+              refs=""
+              for other in spec/v2.3/schemas/*.json; do
+                if [ "$other" != "$schema" ]; then
+                  refs="$refs -r $other"
+                fi
+              done
+              ajv compile -s "$schema" $refs --spec=draft2020 -c ajv-formats || exit 1
+            done
+            echo "All v2.3 schemas valid."
+          fi
+
   check-links:
     name: Check Markdown Links
     runs-on: ubuntu-latest

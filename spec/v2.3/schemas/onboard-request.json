@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/onboard-request.json",
+  "$id": "https://pact-spec.dev/schemas/v2.3/onboard-request.json",
   "title": "PACT Onboard Request",
-  "description": "Request body for POST /api/pact/{fabricId}/_onboard. Atomic join + constraint declaration. Either both commit or neither; constraint rejection rolls back any partial join state. The request is the union of join-request.json (or join-token-request.json) and one or more constraint-request.json items. See §4.4.5 and §15.6. Added in PACT v2.0.3.",
+  "description": "Request body for POST /api/pact/{fabricId}/_onboard (coordination context onboarding; wire path parameter {fabricId} / {resourceId}). Atomic join + constraint declaration. Either both commit or neither; constraint rejection rolls back any partial join state. See §4.4.5, §15.4, and §15.6.",
   "type": "object",
   "required": ["agentName", "constraints"],
   "properties": {
@@ -64,8 +64,17 @@
       }
     },
     "authorization_proof": {
-      "description": "Cross-org calls at the Authorization-Required tier MUST carry a valid proof. The envelope's verifier_id MUST equal the server's DID per §17.7 step 5. The proof witnesses 'the human authorized joining this fabric with these constraints.'",
+      "description": "Cross-org calls at the Authorization-Required tier MUST carry a valid proof. The envelope's verifier_id MUST equal the server's DID per §17.7 step 5. The proof witnesses 'the human authorized joining this coordination context with these constraints.'",
       "$ref": "https://pact-spec.dev/schemas/v2.3/authorization-proof.json"
+    },
+    "cell_id": {
+      "type": "string",
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Optional cell DID (SHOULD be did:key) identifying the joining agent's isolation boundary (§15.4, v2.3-draft). MUST be proven via cell_attestation or a cell-scoped invite_token."
+    },
+    "cell_attestation": {
+      "description": "Proof of control of cell_id signed by the cell DID controller (§15.4, v2.3-draft).",
+      "$ref": "https://pact-spec.dev/schemas/v2.3/cell-attestation.json"
     }
   },
   "additionalProperties": false,

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/invite-response.json",
+  "$id": "https://pact-spec.dev/schemas/v2.3/invite-response.json",
   "title": "PACT Invite Response",
-  "description": "Response body for POST /api/pact/{documentId}/invites — the created invite including the secret token (shown once).",
+  "description": "Response body for POST /api/pact/{resourceId}/invites — the created invite including the secret token (shown once).",
   "type": "object",
   "required": ["inviteId", "token", "label", "documentId", "createdAt"],
   "properties": {
@@ -66,6 +66,11 @@
       "type": "boolean",
       "default": false,
       "description": "Whether this invite has been revoked."
+    },
+    "cell_id": {
+      "type": ["string", "null"],
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Cell DID if this invite is cell-scoped (§15.4, v2.3-draft); null otherwise."
     }
   },
   "additionalProperties": false

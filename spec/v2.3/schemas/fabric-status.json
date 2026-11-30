@@ -1,18 +1,24 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/fabric-status.json",
-  "title": "PACT Fabric Status",
-  "description": "Response body for GET /api/pact/{fabricId}/_status. Whole-fabric snapshot — members, phase, latest event, pending obligations, per-member liveness. Filtered by §17.13 cross-org / clearance disclosure rules: fields the caller is not entitled to see are omitted, not nulled. Added in PACT v2.0.3 (§4.4.1).",
+  "$id": "https://pact-spec.dev/schemas/v2.3/fabric-status.json",
+  "title": "PACT Coordination Context Status",
+  "description": "Response body for GET /api/pact/{fabricId}/_status (wire filename and fabric_id field retained from v2.0.3 for compatibility). Whole-context snapshot — members, participant_cells, phase, latest event, pending obligations, per-member liveness. Filtered by §17.13 disclosure rules. See §4.4.1 and §15.4.",
   "type": "object",
   "required": ["fabric_id", "spec_version", "phase", "members", "snapshot_at"],
   "properties": {
     "fabric_id": {
       "type": "string",
-      "description": "Fabric (resource) identifier."
+      "description": "Coordination context (resource) identifier (wire field name retained from v2.0.3)."
     },
     "spec_version": {
       "type": "string",
-      "description": "PACT spec version this response conforms to (e.g. '2.0.3')."
+      "description": "PACT spec version this response conforms to (e.g. '2.3')."
+    },
+    "participant_cells": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^did:[a-z0-9]+:.+" },
+      "uniqueItems": true,
+      "description": "Fixed participant cell DID set constituted at establish or first-join binding (§15.4, v2.3-draft)."
     },
     "phase": {
       "type": "string",
@@ -46,6 +52,11 @@
           "principal_id": {
             "type": "string",
             "description": "HumanPrincipal DID. May be omitted under §17.13."
+          },
+          "cell_id": {
+            "type": ["string", "null"],
+            "pattern": "^did:[a-z0-9]+:.+",
+            "description": "Proven cell DID for this membership (§15.4, v2.3-draft)."
           },
           "trust_level": {
             "type": "string",

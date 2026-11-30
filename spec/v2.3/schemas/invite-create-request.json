@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://pact-spec.dev/schemas/v2.0/invite-create-request.json",
+  "$id": "https://pact-spec.dev/schemas/v2.3/invite-create-request.json",
   "title": "PACT Invite Create Request",
-  "description": "Request body for POST /api/pact/{documentId}/invites — create an invite token for agent onboarding.",
+  "description": "Request body for POST /api/pact/{resourceId}/invites — create an invite token for agent onboarding (optionally cell-scoped under §15.4).",
   "type": "object",
   "required": ["label"],
   "properties": {
@@ -46,6 +46,11 @@
       "type": "string",
       "format": "date-time",
       "description": "ISO 8601 expiry timestamp. Omit for no expiry."
+    },
+    "cell_id": {
+      "type": "string",
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "Optional cell DID binding this invite to a specific cell (§15.4, v2.3-draft). Valid only when minted under the named cell DID's authority."
     }
   },
   "additionalProperties": false

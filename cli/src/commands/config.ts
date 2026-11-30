@@ -26,7 +26,7 @@ export function registerConfigCommand(program: Command): void {
         const values = getConfigValues();
         console.log('PACT CLI Configuration:');
         console.log(`  Server:  ${values.baseUrl ?? '(not set)'}`);
-        console.log(`  API Key: ${values.apiKey ?? '(not set)'}`);
+        console.log(`  API Key: ${values.apiKey ? '(set)' : '(not set)'}`);
         console.log(`  Token:   ${values.hasToken ? '(set)' : '(not set)'}`);
       }
     });

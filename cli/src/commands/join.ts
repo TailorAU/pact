@@ -40,7 +40,7 @@ export function registerJoinCommand(program: Command): void {
           console.log(`Joined document ${docId} as "${opts.as}"`);
           console.log(`  Registration ID: ${result.registrationId}`);
           if ('apiKey' in result && result.apiKey) {
-            console.log(`  Scoped API Key:  ${result.apiKey}`);
+            console.log('  Scoped API Key:  (issued — pass --json to capture)');
           }
         }
 

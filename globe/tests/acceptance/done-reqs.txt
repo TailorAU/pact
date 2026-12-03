@@ -1,0 +1,3 @@
+# PACT Globe Finish Line — Implemented Requirements (one REQ-PG-* ID per line)
+# Stage 3 starts at 0/40 done: every unlisted requirement MUST fail red in acceptance.test.ts.
+# Move a REQ-PG-* ID here ONLY in the same PR that binds and passes its real implementation.

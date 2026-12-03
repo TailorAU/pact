@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/public-truth-response.schema.json",
+  "title": "PACT Globe Public Truth Query Response",
+  "description": "Paginated response envelope for GET /api/v1/pact/truth.",
+  "type": "object",
+  "required": ["items", "nextCursor", "total"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "https://pact-spec.dev/schemas/globe/v1/public-truth-item.schema.json"
+      }
+    },
+    "nextCursor": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1 }
+      ]
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false
+}

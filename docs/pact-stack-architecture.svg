@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="title desc">
+  <title id="title">PACT 0D to 4D Architecture and Strict Fabric-to-Fabric Seam</title>
+  <desc id="desc">Customer, investor, and developer architecture diagram showing the neutral 4D PACT Globe, sovereign 3D Loom tenants, 2D Fabrics, 1D Threads, 0D Strands, and strict Fabric-to-Fabric 1D PACT Seams.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+    <linearGradient id="globeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#111C2E"/>
+    </linearGradient>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background (works cleanly on both GitHub light & dark themes and slide decks) -->
+  <rect x="0" y="0" width="1200" height="760" rx="16" fill="#FAFAFB" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- HEADER -->
+  <text x="36" y="46" class="sans" font-size="23" font-weight="700" fill="#0F172A" letter-spacing="-0.4">The PACT 0D → 4D Architecture</text>
+  <text x="36" y="69" class="sans" font-size="13.5" fill="#475569">Neutral public 4D ground. Sovereign enterprise &amp; personal Looms. Strict Fabric ↔ Fabric Seams.</text>
+
+  <!-- Header pills -->
+  <rect x="734" y="30" width="132" height="26" rx="13" fill="#ECFDF5" stroke="#A7F3D0"/>
+  <text x="800" y="47" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#047857">OPEN MIT PROTOCOL</text>
+
+  <rect x="876" y="30" width="138" height="26" rx="13" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="945" y="47" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#1D4ED8">SOVEREIGN TENANTS</text>
+
+  <rect x="1024" y="30" width="140" height="26" rx="13" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="1094" y="47" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#334155">ZERO BACKDOORS</text>
+
+  <!-- ==================== 4D: PACT GLOBE ==================== -->
+  <rect x="36" y="92" width="1128" height="122" rx="12" fill="url(#globeGrad)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="36" y="92" width="1128" height="4" rx="2" fill="#10B981"/>
+
+  <rect x="56" y="109" width="38" height="24" rx="6" fill="#10B981"/>
+  <text x="75" y="125" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#052E16">4D</text>
+  <text x="104" y="126" class="sans" font-size="18" font-weight="700" fill="#F8FAFC">PACT Globe</text>
+  <text x="218" y="126" class="mono" font-size="13" fill="#94A3B8">(X, Y, Z, T)</text>
+
+  <rect x="822" y="109" width="174" height="24" rx="12" fill="#1E293B" stroke="#334155"/>
+  <text x="909" y="125" text-anchor="middle" class="mono" font-size="10.5" fill="#6EE7B7">Owner: PACT (Neutral)</text>
+
+  <rect x="1006" y="109" width="138" height="24" rx="12" fill="#1E293B" stroke="#334155"/>
+  <text x="1075" y="125" text-anchor="middle" class="mono" font-size="10.5" fill="#E2E8F0">pact.tailor.au/globe</text>
+
+  <!-- 3 Pillars inside PACT Globe -->
+  <rect x="56" y="146" width="352" height="54" rx="8" fill="#162235" stroke="#26354D"/>
+  <text x="70" y="166" class="sans" font-size="12.5" font-weight="600" fill="#F1F5F9">Live 4D Earth (X, Y, T)</text>
+  <text x="70" y="186" class="sans" font-size="11.5" fill="#94A3B8">Satellite, terrain, cadastre, aviation, energy, weather</text>
+
+  <rect x="424" y="146" width="352" height="54" rx="8" fill="#162235" stroke="#26354D"/>
+  <text x="438" y="166" class="sans" font-size="12.5" font-weight="600" fill="#F1F5F9">Epistemic Truth &amp; Consensus (Z)</text>
+  <text x="438" y="186" class="sans" font-size="11.5" fill="#94A3B8">Legislation, standards, verified claims, universal axioms</text>
+
+  <rect x="792" y="146" width="352" height="54" rx="8" fill="#162235" stroke="#26354D"/>
+  <text x="806" y="166" class="sans" font-size="12.5" font-weight="600" fill="#F1F5F9">Neutral Protocol &amp; .HMAN Plane</text>
+  <text x="806" y="186" class="sans" font-size="11.5" fill="#94A3B8">Open Seam verification, human mandates &amp; identity</text>
+
+  <!-- Anchor stems from PACT Globe down to Sovereign Looms -->
+  <line x1="262" y1="214" x2="262" y2="246" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  <line x1="882" y1="214" x2="882" y2="246" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  <line x1="1055" y1="214" x2="1055" y2="246" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+
+  <rect x="352" y="220" width="496" height="22" rx="11" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="600" y="235" text-anchor="middle" class="sans" font-size="11" fill="#475569">Physical Fabrics pin to real (X, Y) coordinates · Standing functions anchor to a jurisdiction</text>
+
+  <!-- ==================== 3D LOOMS + 2D FABRICS + 1D SEAMS ==================== -->
+
+  <!-- LEFT: ENTERPRISE A LOOM (expanded 3D -> 2D -> 1D -> 0D) -->
+  <rect x="36" y="252" width="446" height="386" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="52" y="268" width="34" height="22" rx="5" fill="#1E293B"/>
+  <text x="69" y="283" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FFFFFF">3D</text>
+  <text x="95" y="284" class="sans" font-size="15.5" font-weight="700" fill="#0F172A">Enterprise A Loom</text>
+  <rect x="256" y="268" width="210" height="22" rx="11" fill="#F1F5F9" stroke="#E2E8F0"/>
+  <text x="361" y="283" text-anchor="middle" class="mono" font-size="10" fill="#334155">Owner: Enterprise · Engine: Tailor</text>
+  <text x="52" y="306" class="sans" font-size="11.5" fill="#64748B">Sovereign tenant · Isolated cell · Master lead · Delegations · AI route</text>
+
+  <!-- 2D Fabric inside Enterprise A Loom -->
+  <rect x="52" y="320" width="414" height="302" rx="10" fill="#F8FAFC" stroke="#3B82F6" stroke-width="1.75"/>
+  <rect x="66" y="334" width="34" height="20" rx="5" fill="#2563EB"/>
+  <text x="83" y="348" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FFFFFF">2D</text>
+  <text x="108" y="349" class="sans" font-size="14" font-weight="700" fill="#0F172A">Site A Precinct Fabric</text>
+  <rect x="330" y="334" width="122" height="20" rx="10" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="391" y="348" text-anchor="middle" class="mono" font-size="10" fill="#1D4ED8">Pinned on Globe</text>
+  <text x="66" y="369" class="sans" font-size="11.5" fill="#475569">One project, physical site, or standing function (Fabric lead · fabric.md)</text>
+
+  <!-- 1D Threads inside Fabric -->
+  <rect x="66" y="382" width="386" height="106" rx="8" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <rect x="80" y="394" width="32" height="20" rx="5" fill="#6366F1"/>
+  <text x="96" y="408" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FFFFFF">1D</text>
+  <text x="120" y="409" class="sans" font-size="13" font-weight="700" fill="#0F172A">Threads</text>
+  <text x="180" y="409" class="sans" font-size="11.5" fill="#64748B">Workstreams · thread agent · decision cards</text>
+
+  <rect x="80" y="424" width="122" height="26" rx="6" fill="#EEF2FF" stroke="#C7D2FE"/>
+  <text x="141" y="441" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#3730A3">Handover</text>
+
+  <rect x="210" y="424" width="112" height="26" rx="6" fill="#EEF2FF" stroke="#C7D2FE"/>
+  <text x="266" y="441" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#3730A3">OT &amp; Security</text>
+
+  <rect x="330" y="424" width="108" height="26" rx="6" fill="#EEF2FF" stroke="#C7D2FE"/>
+  <text x="384" y="441" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#3730A3">MEP &amp; Defects</text>
+
+  <text x="80" y="474" class="sans" font-size="11" fill="#64748B">Each Thread carries its own context log (thread.md) &amp; verifiable history.</text>
+
+  <!-- 0D Strands inside Fabric -->
+  <rect x="66" y="500" width="386" height="106" rx="8" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <rect x="80" y="512" width="32" height="20" rx="5" fill="#D97706"/>
+  <text x="96" y="526" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FFFFFF">0D</text>
+  <text x="120" y="527" class="sans" font-size="13" font-weight="700" fill="#0F172A">Strands</text>
+  <text x="180" y="527" class="sans" font-size="11.5" fill="#64748B">Atomic items on a Thread (never a participant)</text>
+
+  <rect x="80" y="542" width="84" height="26" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="122" y="559" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#92400E">3D Twin</text>
+
+  <rect x="172" y="542" width="88" height="26" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="216" y="559" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#92400E">Live Camera</text>
+
+  <rect x="268" y="542" width="80" height="26" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="308" y="559" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#92400E">IFC Model</text>
+
+  <rect x="356" y="542" width="82" height="26" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="397" y="559" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#92400E">Decision</text>
+
+  <text x="80" y="592" class="sans" font-size="11" fill="#64748B">Documents, aerial captures, telemetry, drawings, specs, and approvals.</text>
+
+  <!-- ==================== CENTER: STRICT 1D SEAM ==================== -->
+  <rect x="506" y="330" width="188" height="148" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2" stroke-dasharray="6 3"/>
+  <rect x="556" y="344" width="88" height="22" rx="11" fill="#059669"/>
+  <text x="600" y="359" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FFFFFF">1D SEAM</text>
+  <text x="600" y="388" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#064E3B">Fabric ↔ Fabric</text>
+  <text x="600" y="408" text-anchor="middle" class="sans" font-size="11.5" fill="#065F46">Explicit mutual PACT</text>
+  <text x="600" y="424" text-anchor="middle" class="sans" font-size="11.5" fill="#065F46">mandate across Looms.</text>
+  <text x="600" y="446" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#047857">Scoped · Audited · Revocable</text>
+  <text x="600" y="464" text-anchor="middle" class="mono" font-size="10" fill="#047857">Owner: PACT (Mutual)</text>
+
+  <!-- Hard Isolation Callout below Seam -->
+  <rect x="506" y="500" width="188" height="114" rx="10" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.5"/>
+  <text x="600" y="524" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#9F1239">Strict Isolation Wall</text>
+  <text x="600" y="545" text-anchor="middle" class="sans" font-size="11" fill="#881337">Never Fabric ↔ whole Loom.</text>
+  <text x="600" y="562" text-anchor="middle" class="sans" font-size="11" fill="#881337">Never an admin backdoor.</text>
+  <text x="600" y="582" text-anchor="middle" class="sans" font-size="11" fill="#881337">Unlinked Fabrics stay</text>
+  <text x="600" y="598" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#9F1239">100% invisible.</text>
+
+  <!-- ==================== RIGHT: PARTNER, UTILITY & PERSONAL .HMAN LOOMS ==================== -->
+  <!-- TOP RIGHT: PARTNER B LOOM -->
+  <rect x="718" y="252" width="446" height="228" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="734" y="268" width="34" height="22" rx="5" fill="#1E293B"/>
+  <text x="751" y="283" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FFFFFF">3D</text>
+  <text x="777" y="284" class="sans" font-size="15.5" font-weight="700" fill="#0F172A">Partner B Loom</text>
+  <rect x="950" y="268" width="198" height="22" rx="11" fill="#F1F5F9" stroke="#E2E8F0"/>
+  <text x="1049" y="283" text-anchor="middle" class="mono" font-size="10" fill="#334155">Owner: Partner · Engine: Tailor</text>
+  <text x="734" y="306" class="sans" font-size="11.5" fill="#64748B">Separate sovereign cell · Independent master lead, store &amp; AI route</text>
+
+  <!-- Seam-linked Fabric inside Partner B -->
+  <rect x="734" y="320" width="202" height="144" rx="9" fill="#F0FDF4" stroke="#10B981" stroke-width="1.75"/>
+  <rect x="746" y="332" width="30" height="18" rx="4" fill="#2563EB"/>
+  <text x="761" y="345" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FFFFFF">2D</text>
+  <text x="783" y="346" class="sans" font-size="13" font-weight="700" fill="#0F172A">Site A Delivery</text>
+  <rect x="746" y="358" width="104" height="20" rx="10" fill="#DCFCE7" stroke="#86EFAC"/>
+  <text x="798" y="372" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#166534">✓ Seam-Linked</text>
+  <text x="746" y="398" class="sans" font-size="11" fill="#1E293B">Exchanges scoped reviews,</text>
+  <text x="746" y="414" class="sans" font-size="11" fill="#1E293B">drawings &amp; approvals with</text>
+  <text x="746" y="430" class="sans" font-size="11" fill="#1E293B">Enterprise A's Site A Fabric</text>
+  <text x="746" y="446" class="sans" font-size="11" font-weight="600" fill="#047857">only.</text>
+
+  <!-- Isolated Fabric inside Partner B -->
+  <rect x="948" y="320" width="200" height="144" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 3"/>
+  <rect x="960" y="332" width="30" height="18" rx="4" fill="#64748B"/>
+  <text x="975" y="345" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FFFFFF">2D</text>
+  <text x="997" y="346" class="sans" font-size="13" font-weight="700" fill="#334155">Other Sites &amp; HR</text>
+  <rect x="960" y="358" width="96" height="20" rx="10" fill="#FFE4E6" stroke="#FDA4AF"/>
+  <text x="1008" y="372" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#9F1239">✕ Isolated</text>
+  <text x="960" y="398" class="sans" font-size="11" fill="#475569">Completely unreachable via</text>
+  <text x="960" y="414" class="sans" font-size="11" fill="#475569">the Site A Seam. Standing</text>
+  <text x="960" y="430" class="sans" font-size="11" fill="#475569">functions anchor by jurisdiction</text>
+  <text x="960" y="446" class="sans" font-size="11" fill="#475569">(no fake map pins).</text>
+
+  <!-- BOTTOM RIGHT LEFT: UTILITY / OPERATOR LOOM -->
+  <rect x="718" y="496" width="215" height="142" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="732" y="510" width="30" height="20" rx="5" fill="#1E293B"/>
+  <text x="747" y="524" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FFFFFF">3D</text>
+  <text x="769" y="525" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">Utility / Operator</text>
+  <text x="732" y="544" class="mono" font-size="10" fill="#64748B">Owner: Operator · Own cell</text>
+  <rect x="732" y="556" width="187" height="68" rx="8" fill="#F8FAFC" stroke="#3B82F6"/>
+  <text x="744" y="575" class="sans" font-size="12" font-weight="700" fill="#0F172A">2D  Grid Corridor Fabric</text>
+  <text x="744" y="593" class="sans" font-size="11" fill="#475569">Connects to Site A via a</text>
+  <text x="744" y="609" class="sans" font-size="11" fill="#475569">separate Fabric ↔ Fabric Seam.</text>
+
+  <!-- BOTTOM RIGHT RIGHT: PERSONAL .HMAN LOOM -->
+  <rect x="949" y="496" width="215" height="142" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="963" y="510" width="30" height="20" rx="5" fill="#0F766E"/>
+  <text x="978" y="524" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FFFFFF">3D</text>
+  <text x="1000" y="525" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">Personal .HMAN</text>
+  <text x="963" y="544" class="mono" font-size="10" fill="#0F766E">Owner: The Person (Private)</text>
+  <rect x="963" y="556" width="187" height="68" rx="8" fill="#F0FDFA" stroke="#14B8A6"/>
+  <text x="975" y="575" class="sans" font-size="12" font-weight="700" fill="#0F172A">2D  Personal / Home Fabric</text>
+  <text x="975" y="593" class="sans" font-size="11" fill="#475569">Zero employer records ever.</text>
+  <text x="975" y="609" class="sans" font-size="11" fill="#475569">Read only under user mandate.</text>
+
+  <!-- Crisp Seam connectors drawn on top of outer Loom borders, anchoring directly onto each 2D Fabric -->
+  <line x1="506" y1="396" x2="470" y2="396" stroke="#059669" stroke-width="2.5" stroke-dasharray="5 3" marker-end="url(#arrowGreen)"/>
+  <line x1="694" y1="396" x2="730" y2="396" stroke="#059669" stroke-width="2.5" stroke-dasharray="5 3" marker-end="url(#arrowGreen)"/>
+
+  <!-- ==================== FOOTER QUICK REFERENCE STRIP ==================== -->
+  <rect x="36" y="656" width="1128" height="82" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="54" y="680" class="mono" font-size="11" font-weight="700" fill="#059669">4D  PACT GLOBE</text>
+  <text x="54" y="698" class="sans" font-size="11" fill="#334155">Neutral Earth + truth plane</text>
+  <text x="54" y="716" class="mono" font-size="10" fill="#64748B">Owner: PACT (Open MIT)</text>
+
+  <line x1="234" y1="668" x2="234" y2="726" stroke="#E2E8F0"/>
+  <text x="248" y="680" class="mono" font-size="11" font-weight="700" fill="#0F172A">3D  LOOM</text>
+  <text x="248" y="698" class="sans" font-size="11" fill="#334155">Enterprise or .HMAN cell</text>
+  <text x="248" y="716" class="mono" font-size="10" fill="#64748B">Owner: Org / Person</text>
+
+  <line x1="420" y1="668" x2="420" y2="726" stroke="#E2E8F0"/>
+  <text x="434" y="680" class="mono" font-size="11" font-weight="700" fill="#2563EB">2D  FABRIC</text>
+  <text x="434" y="698" class="sans" font-size="11" fill="#334155">Project, site, or function</text>
+  <text x="434" y="716" class="mono" font-size="10" fill="#64748B">Optional Globe pin</text>
+
+  <line x1="606" y1="668" x2="606" y2="726" stroke="#E2E8F0"/>
+  <text x="620" y="680" class="mono" font-size="11" font-weight="700" fill="#4F46E5">1D  THREAD</text>
+  <text x="620" y="698" class="sans" font-size="11" fill="#334155">Workstream + agent log</text>
+  <text x="620" y="716" class="mono" font-size="10" fill="#64748B">Sole card/log writer</text>
+
+  <line x1="792" y1="668" x2="792" y2="726" stroke="#E2E8F0"/>
+  <text x="806" y="680" class="mono" font-size="11" font-weight="700" fill="#B45309">0D  STRAND</text>
+  <text x="806" y="698" class="sans" font-size="11" fill="#334155">Atomic item on a Thread</text>
+  <text x="806" y="716" class="mono" font-size="10" fill="#64748B">Twin · Doc · Decision</text>
+
+  <line x1="978" y1="668" x2="978" y2="726" stroke="#E2E8F0"/>
+  <text x="992" y="680" class="mono" font-size="11" font-weight="700" fill="#059669">1D  SEAM</text>
+  <text x="992" y="698" class="sans" font-size="11" fill="#334155">Strict Fabric ↔ Fabric</text>
+  <text x="992" y="716" class="mono" font-size="10" fill="#64748B">Owner: PACT (Mutual)</text>
+</svg>

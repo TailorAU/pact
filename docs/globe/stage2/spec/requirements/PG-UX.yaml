@@ -1,0 +1,67 @@
+- id: REQ-PG-UX-001
+  title: Guarantee zero HUD bounding-box overlap across desktop, narrow desktop, and mobile viewports
+  kind: performance
+  statement: >-
+    Across 1440x900, 1040x900, and 390x844 viewports, the top mode pill fits within viewport width without clipping, the bottom 4D dock hides automatically while the Teleop Cockpit is open and maintains >= 24 px horizontal clearance from bottom corner controls when visible, the mobile bottom utility bar exposes the Universal Axioms trigger without overlapping the compact zoom badge, and the imagery date popover opens above the utility bar within viewport bounds.
+  measure: 0 px bounding-box overlap across all HUD controls and 0 horizontal overflow pixels measured via automated DOM getBoundingClientRect assertions at 1440x900, 1040x900, and 390x844.
+  source: [CAP-PG-029, DEF-PG-11, PG-UX-04, PG-PPI-08]
+  acceptance:
+    - given: /globe is rendered at 1440x900, 1040x900 (with 4D dock open and then with Teleop Cockpit open), and 390x844 (with imagery date popover open)
+      when: DOM bounding rectangles of header, mode pill, drawers, 4D dock, bottom utility bar, date popover, and zoom badge are measured
+      then: zero pairs overlap, top pill stays inside viewport width, and 4D dock hides whenever Teleop Cockpit is open
+  slice: slices/ux/responsive-hud
+  depends_on: [REQ-PG-GRAPH-003, REQ-PG-TELEOP-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-UX-002
+  title: Enforce modifier-key shortcut guards and accessible modal ARIA semantics
+  kind: prescriptive
+  statement: >-
+    Global single-key shortcuts ignore keydown events whenever Ctrl, Meta, or Alt is pressed, and modal dialogs expose role="dialog", aria-modal="true", keyboard focus trapping, Escape dismissal, and interactive touch targets >= 36 px.
+  measure: null
+  source: [CAP-PG-030, DEF-PG-11, PG-UX-01, PG-M6]
+  acceptance:
+    - given: a user presses Ctrl+C on /globe and opens the Search modal via keyboard
+      when: keydown and modal accessibility assertions run
+      then: Ctrl+C is not intercepted by single-key shortcuts and the Search modal exposes dialog ARIA attributes, focus trap, and >= 36 px touch targets
+  slice: slices/ux/a11y-and-shortcuts
+  depends_on: [REQ-PG-UX-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-UX-003
+  title: Halt POV 4.5 Hz refresh timer on image error and recover on Retry or URL change
+  kind: prescriptive
+  statement: >-
+    When a local POV camera thumbnail fires onError, the cockpit records povErrorUrl, immediately halts the 220 ms refresh interval for that URL, displays a fallback reticle with a Retry control, and resumes polling only when the operator clicks Retry, changes camera_url, or reconnects.
+  measure: null
+  source: [CAP-PG-030, DEF-PG-11, PG-M6]
+  acceptance:
+    - given: a local bridge advertises an unreachable loopback JPEG camera_url
+      when: the POV img element emits onError
+      then: the 220 ms interval stops sending requests for that URL until Retry is clicked or camera_url changes
+  slice: slices/ux/pov-error-halt
+  depends_on: [REQ-PG-TELEOP-005]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-UX-004
+  title: Sanitize URL hash state strictly for ICAO targets, UTC imagery dates, and private robot exclusion
+  kind: prescriptive
+  statement: >-
+    URL #gv hash parsing and serialization validate flight ICAO targets against a strict hex regex, format imagery dates strictly in UTC without local-midnight drift, hydrate explicit default parameters without overwriting them, and strip all private robot coordinates from serialized hashes.
+  measure: null
+  source: [CAP-PG-030, DEF-PG-02, PG-UX-01, PG-M6]
+  acceptance:
+    - given: a #gv hash containing a malformed flight target, an explicit gd date, and an active private-frame robot session
+      when: parseGlobeHash and serializeGlobeHash execute
+      then: the invalid flight target is rejected, the UTC gd date hydrates accurately, and serialized hashes contain zero private robot coordinates
+  slice: slices/ux/url-hash-state
+  depends_on: [REQ-PG-TELEOP-005]
+  open_question: null
+  evidence: null
+  status: draft

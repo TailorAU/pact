@@ -1,0 +1,135 @@
+- id: REQ-PG-TELEOP-001
+  title: Support pluggable embodiment profiles on a public sandbox anchor (top-level /globe only)
+  kind: prescriptive
+  statement: >-
+    The Teleop Cockpit loads robot kinematics, posture limits, and default velocity caps from an EmbodimentProfile registry (shipping unitree-h1 as the reference profile) anchored at a strictly public sandbox coordinate, and mounts exclusively on top-level /globe (never on /globe/embed).
+  measure: null
+  source: [CAP-PG-024, PG-UX-03, PG-M5, PG-HOOK-G5]
+  acceptance:
+    - given: a user opens the Teleop Cockpit on top-level /globe in sandbox mode and drives via keyboard, D-Pad, or gamepad
+      when: velocity commands are applied and released
+      then: robot pose integrates within the EmbodimentProfile speed and geofence caps, settles to zero velocity with zero idle drift, and never renders inside /globe/embed
+  slice: slices/teleop/embodiment-sandbox
+  depends_on: [REQ-PG-MAP-005]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-002
+  title: Enforce PACT v2.3 Section 25.7 fail-closed hardware authorization gate on client and bridge
+  kind: prescriptive
+  statement: >-
+    Hardware actuation (external-irreversible per PACT v2.3 §25.5) boots E-Stop latched, requires an application-layer structural mandate bound to the connected robot_id (plus optional constant-time CLI --mandate-id match) layered alongside a valid PACT v2.3 §17.6 authorization_proof for hardware unlock (never treating a §19 Mandate or client boolean alone as a substitute for §17.6 proof per §25.7), omits mandate credentials on the wire when invalid, revokes attestation when speed or geofence sliders change, and disables target-mode switcher buttons while connecting or connected.
+  measure: null
+  source: [CAP-PG-025, DEF-PG-03, PACT-v2.3, PG-M5, PG-PPI-05]
+  acceptance:
+    - given: a cockpit connected to a hardware-mode bridge with an unattested, expired, proof-missing, or robot_id-mismatched mandate
+      when: the operator attempts to release E-Stop, edits a speed slider after attesting, or clicks simulator mode while connected
+      then: unattested wire frames omit mandate_id, slider edits revoke attestation immediately, target-mode buttons stay disabled while connecting or connected, and the bridge rejects non-compliant commands fail-closed
+  slice: slices/teleop/pact25-gate
+  depends_on: [REQ-PG-TELEOP-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-003
+  title: Enforce Spacebar E-Stop priority and bounded monotonic-timestamp stale-bounce guard
+  kind: prescriptive
+  statement: >-
+    Spacebar triggers fail-closed E-Stop even when a range slider holds focus, every bridge E-Stop telemetry packet carries a monotonic cmd_ts, and incoming estop=true frames are ignored as stale only when isStalePreReleaseEstop returns true (releasePendingAtMs > 0 AND now - releasePendingAtMs < 450 AND typeof cmd_ts == number AND cmd_ts < releasePendingAtMs), failing closed whenever cmd_ts is absent or >= releasePendingAtMs.
+  measure: null
+  source: [CAP-PG-026, DEF-PG-04, PG-M5, PG-PPI-05]
+  acceptance:
+    - given: a range slider holds focus when Spacebar is pressed, and later an operator releases E-Stop at releaseTs=10000
+      when: Spacebar fires and telemetry arrives with cmd_ts=9950 (at t=10100 and t=10450), cmd_ts=10000 (at t=10020), or cmd_ts absent
+      then: Spacebar latches E-Stop immediately on the focused slider, stale cmd_ts=9950 is suppressed only before 450 ms, rejected releases snap back to E-Stop at 450 ms, and both post-release cmd_ts=10000 and absent cmd_ts latch E-Stop immediately
+  slice: slices/teleop/estop-guard
+  depends_on: [REQ-PG-TELEOP-002]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-004
+  title: Enforce <= 300 ms dead-man actuator zero callback on the local bridge
+  kind: performance
+  statement: >-
+    When no valid teleop.cmd heartbeat arrives on the local WebSocket bridge within 300 ms of the last accepted motion command, the dead-man watchdog zeroes all velocity commands and invokes on_command(0, 0, 0, stand, estop) immediately without waiting for another incoming packet.
+  measure: Dead-man watchdog invokes on_command(0, 0, 0, stand, estop) within <= 300 ms of heartbeat cessation, verified by deterministic monotonic clock tests.
+  source: [CAP-PG-027, DEF-PG-07, PG-M5, PG-PPI-05]
+  acceptance:
+    - given: an active local bridge pilot commanding non-zero velocity at t=10.00s
+      when: no further valid heartbeat arrives by t=10.35s
+      then: check_watchdog returns true, effective_cmd returns (0, 0, 0, stand, estop), and on_command receives the zero-velocity stop tuple within <= 300 ms of timeout
+  slice: slices/teleop/deadman-watchdog
+  depends_on: [REQ-PG-TELEOP-003]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-005
+  title: Isolate Private Local-Frame GPS and camera frames from all public surfaces
+  kind: prescriptive
+  statement: >-
+    Private Local-Frame Mode defaults to true on live bridge connections; while enabled, bridge msg.lat and msg.lon are discarded at ingress in favor of the public sandbox origin, Chase Cam, robot trail, URL #gv hash, map tiles, and public API calls never receive private coordinates, and both disconnectBridge and cockpit close reset state to the public sandbox origin.
+  measure: null
+  source: [CAP-PG-028, DEF-PG-02, PG-UX-03, PG-PPI-04]
+  acceptance:
+    - given: a local bridge broadcasts private coordinates (lat=-27.12345, lon=153.54321) while Private Local-Frame Mode is active
+      when: telemetry arrives, the user disconnects, an unexpected WS drop occurs, or the user closes the Teleop Cockpit
+      then: robotState.lat/lon stay pinned to the public sandbox origin, #gv omits robot coordinates, zero third-party tile or public API requests carry private coordinates, and POV camera URLs are restricted strictly to local loopback http(s)://127.0.0.1 or localhost
+  slice: slices/teleop/privacy-boundary
+  depends_on: [REQ-PG-TELEOP-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-006
+  title: Require explicit estop_release=true edge on the bridge to unlatch E-Stop
+  kind: prescriptive
+  statement: >-
+    When the local bridge is latched in E-Stop (by hardware boot, active pilot, secondary observer estop_edge, or interlock), apply_command rejects any incoming estop=false heartbeat that lacks explicit estop_release=true, keeping velocity zeroed and E-Stop latched.
+  measure: null
+  source: [CAP-PG-026, DEF-PG-05, PG-M5, PG-PPI-05]
+  acceptance:
+    - given: a bridge latched in E-Stop by a secondary observer estop_edge while the active pilot continues sending 20 Hz estop=false heartbeats
+      when: routine heartbeats arrive without estop_release=true and later an explicit estop_release=true frame arrives
+      then: every routine heartbeat is rejected with E-Stop remaining true and zero velocity, and only the explicit estop_release=true frame clears the latch
+  slice: slices/teleop/estop-release-edge
+  depends_on: [REQ-PG-TELEOP-003]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-007
+  title: Hold pre-telemetry driving commands and keep wsRef intact until onclose during cockpit close
+  kind: prescriptive
+  statement: >-
+    After WebSocket open, the cockpit holds 20 Hz driving heartbeats and blocks E-Stop release until the first teleop.state confirms mode and robot_id; when the user closes the cockpit via the top-bar toggle, wsRef remains intact across ws.close() while intentionalCloseRef suppresses ws.onopen, ws.onmessage, and ws.onerror so ws.onclose transitions bridgeStatus to disconnected.
+  measure: null
+  source: [CAP-PG-026, DEF-PG-06, PG-M5]
+  acceptance:
+    - given: a connected cockpit is closed via the top-bar toggle and immediately reopened
+      when: ws.close() triggers queued messages followed by ws.onclose
+      then: zero unconfirmed driving frames are emitted before first teleop.state, queued post-close messages are ignored, and bridgeStatus transitions to disconnected so target-mode buttons and Connect are re-enabled
+  slice: slices/teleop/ws-lifecycle
+  depends_on: [REQ-PG-TELEOP-006]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-TELEOP-008
+  title: Enforce CSWSH Origin/token lock, single pilot lease, payload validation, geofence, and Euclidean speed cap on bridge
+  kind: prescriptive
+  statement: >-
+    The local loopback bridge rejects any non-allow-listed, absent, or 'null' Origin header with WS code 1008, enforces optional constant-time token verification, restricts driving commands to one active pilot (allowing secondary observers estop_edge=true only), rejects NaN, Infinity, or boolean-as-float payloads without extending the watchdog, enforces lookahead geofence clamping with inward recovery inside effective_cmd(), and scales diagonal velocities so hypot(vx, vy) <= max_vx with max_vy <= 0.45 * max_vx.
+  measure: null
+  source: [CAP-PG-027, DEF-PG-07, PG-M5, PG-PPI-05]
+  acceptance:
+    - given: a local bridge configured with max_vx=0.3 and geofence_radius_m=50 receiving an unapproved Origin, a NaN velocity payload, a secondary observer drive command, and a diagonal command near the geofence edge
+      when: the bridge processes each event
+      then: the unapproved Origin closes with WS 1008, NaN fails closed without refreshing last_cmd_monotonic, observer drive commands are ignored, hypot(vx, vy) stays <= 0.3 with max_vy <= 0.135, and outward geofence motion clamps to 0 while inward recovery succeeds
+  slice: slices/teleop/bridge-guards
+  depends_on: [REQ-PG-TELEOP-004]
+  open_question: null
+  evidence: null
+  status: draft

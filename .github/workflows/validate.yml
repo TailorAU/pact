@@ -147,3 +147,21 @@ jobs:
           npm ci
           npm run build
           npm run typecheck
+
+  validate-globe-stage2:
+    name: Validate PACT Globe Stage 2 Spec & BDD Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install "pyyaml>=6.0,<7.0"
+
+      - name: Run PACT Globe Stage 2 validator & cheat-tests
+        run: |
+          python3 docs/globe/stage2/tools/validate.py --extra-scan docs/pact-stack-architecture.svg docs/PACT_FAMILY.md
+          python3 -m unittest discover -s docs/globe/stage2/tools -p "test_*.py" -v

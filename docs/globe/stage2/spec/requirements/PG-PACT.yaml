@@ -1,0 +1,50 @@
+- id: REQ-PG-PACT-001
+  title: Serve read-only public truth query and citation resolution endpoints (IPactClient contract)
+  kind: prescriptive
+  statement: >-
+    PACT Globe exposes versioned read-only HTTP endpoints GET /api/v1/pact/truth (supporting jurisdiction, kind, asOf timestamp T, and cursor/limit <= 100 pagination) and GET /api/v1/pact/citations/:id returning canonical public legislation, standards, verified claims, authority headquarters, effective timestamp T, prev_hash provenance link, and RFC 8785 canonical JSON SHA-256 content digest.
+  measure: null
+  source: [CAP-PG-021, PG-M4, PG-HOOK-G3]
+  acceptance:
+    - given: an external Loom engine queries GET /api/v1/pact/truth?jurisdiction=INTL&limit=20 and GET /api/v1/pact/citations/:id for a public standard
+      when: PACT Globe resolves both endpoints
+      then: /truth returns HTTP 200 with bounded items (<= 20) and nextCursor, /citations/:id returns HTTP 200 with canonical metadata, effective timestamp T, prev_hash, and RFC 8785 SHA-256 digest, and unknown IDs return HTTP 404
+  slice: slices/pact/public-truth-api
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-PACT-002
+  title: Enforce strict cross-Loom Fabric-to-Fabric Seam manifest verification
+  kind: prescriptive
+  statement: >-
+    POST /api/v1/pact/seams/verify accepts only Seam manifests declaring distinct non-empty local_loom_ref and remote_loom_ref (rejecting same-Loom Seams where local_loom_ref == remote_loom_ref) and explicit non-wildcard local_fabric_ref and remote_fabric_ref (rejecting whole-Loom, wildcard "*", or self-Fabric targets with HTTP 400), and verifies mutual PACT v2.3 §17.6 authorization proofs (returning HTTP 403 with a PACT §A.1 error envelope when any proof is missing, expired, or invalid).
+  measure: null
+  source: [CAP-PG-022, PACT-v2.3, PG-MODEL-02, PG-M4, PG-PPI-06]
+  acceptance:
+    - given: three Seam manifests — (A) distinct Looms Fabric A to Fabric B with valid mutual proofs, (B) Fabric A to wildcard "*" or same-Loom Fabric C, and (C) distinct Looms with an expired or missing authorization proof
+      when: POST /api/v1/pact/seams/verify evaluates each manifest
+      then: manifest A returns HTTP 200 verified=true, manifest B fails closed with HTTP 400 citing structural Fabric-to-Fabric/cross-Loom violation, and manifest C fails closed with HTTP 403 and a PACT §A.1 error envelope
+  slice: slices/pact/seam-verifier
+  depends_on: [REQ-PG-PACT-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-PACT-003
+  title: Validate embedded PACT v2.3 envelopes against spec/v2.3 schemas and reject private Loom data
+  kind: prescriptive
+  statement: >-
+    Embedded PACT protocol envelopes (mandate, authorization_proof) validate against spec/v2.3/schemas/*.json, Globe-specific citation and Seam manifest envelopes validate against versioned JSON Schema 2020-12 files under globe/schemas/ referencing spec/v2.3/schemas/, and PACT Globe rejects any request containing private Loom Fabric documents, personal .HMAN records, or tenant credentials with HTTP 400.
+  measure: null
+  source: [CAP-PG-023, CAP-PG-036, PACT-v2.3, PG-DATA-01, PG-PPI-06]
+  acceptance:
+    - given: a payload carrying private Fabric body fields or an authorization_proof failing spec/v2.3/schemas/authorization-proof.json
+      when: PACT Globe validates the payload at the API boundary
+      then: schema validation fails closed with HTTP 400 and zero private tenant fields are persisted or logged
+  slice: slices/pact/v23-conformance
+  depends_on: [REQ-PG-PACT-002]
+  open_question: null
+  evidence: null
+  status: draft

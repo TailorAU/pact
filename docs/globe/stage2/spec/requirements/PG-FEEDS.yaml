@@ -1,0 +1,135 @@
+- id: REQ-PG-FEEDS-001
+  title: Enforce bounded namespaced caching with stale-grace retention
+  kind: prescriptive
+  statement: >-
+    The telemetry cache isolates each feed in a named partition with explicit maxEntries and maxBytes caps, quantizes spatial cache keys, coalesces concurrent identical misses into one upstream request, preserves expired entries through a bounded stale-grace window until replacement succeeds, and never caches upstream error responses as live data.
+  measure: null
+  source: [CAP-PG-014, DEF-PG-10, PG-DATA-02, PG-PPI-02]
+  acceptance:
+    - given: an expired cached singleton entry whose upstream loader subsequently rejects with HTTP 503
+      when: the cache serves the request during the stale-grace window
+      then: getStaleCached returns the prior valid payload marked degraded rather than deleting it before the loader succeeds or caching the error as live
+  slice: slices/feeds/cache
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-002
+  title: Enforce streaming byte limits and hardened PKZIP decompression on all upstream feeds
+  kind: prescriptive
+  statement: >-
+    Every upstream HTTP response is consumed via a streaming byte reader capped at <= 16 MiB that cancels the stream immediately on overflow, and every PKZIP archive is validated for EOCD bounds, non-ZIP64, non-encrypted entries, .csv filename suffix, and inflateRawSync maxOutputLength <= 32 MiB.
+  measure: null
+  source: [CAP-PG-015, DEF-PG-10, PG-DATA-02, PG-PPI-02]
+  acceptance:
+    - given: a chunked upstream response exceeding 16 MiB or a zip bomb inflating beyond 32 MiB
+      when: the telemetry parser reads the upstream payload
+      then: the stream cancels immediately, decompression throws a bounded error without OOM, and the route degrades to stale or reference mode
+  slice: slices/feeds/bounded-io
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-003
+  title: Isolate all public feeds behind a typed PublicTelemetryAdapter port
+  kind: prescriptive
+  statement: >-
+    Every public telemetry route (aviation, maritime, energy, earth events, weather, satellites, submarine infrastructure, spatial truth) implements the PublicTelemetryAdapter interface returning an explicit mode of live, degraded, or reference and honoring AbortSignal cancellation.
+  measure: null
+  source: [CAP-PG-016, PG-M3, PG-HOOK-G1]
+  acceptance:
+    - given: any telemetry adapter whose upstream source is unreachable or unconfigured
+      when: the API route handles a request
+      then: the JSON response includes mode equal to degraded or reference, a non-empty source identifier, and zero fabricated live telemetry values
+  slice: ports/telemetry-adapter
+  depends_on: [REQ-PG-FEEDS-001, REQ-PG-FEEDS-002]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-004
+  title: Meet aviation feed latency SLA without loser trail corruption
+  kind: performance
+  statement: >-
+    The aviation adapter races allow-listed ADS-B endpoints via pure fetch functions that reject non-array HTTP 200 payloads, aborts losing requests immediately upon winner resolution, and mutates the in-memory aircraft trail store strictly once per winning payload.
+  measure: Live aviation endpoint responds within <= 2000 ms p95 on cache miss and <= 150 ms p95 on cache hit across 20 consecutive probes.
+  source: [CAP-PG-017, DEF-PG-10, PG-M3, PG-PPI-02]
+  acceptance:
+    - given: two racing ADS-B upstreams where one returns malformed JSON HTTP 200 and the second returns a valid aircraft array within 1.5 s
+      when: GET /api/globe/flights executes
+      then: the malformed HTTP 200 is rejected, the valid upstream wins within 2000 ms, the losing fetch is aborted, and trailStore receives exactly one update per aircraft
+  slice: slices/feeds/aviation
+  depends_on: [REQ-PG-FEEDS-003]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-005
+  title: Decode maritime WebSocket binary frames synchronously without close-race frame loss
+  kind: prescriptive
+  statement: >-
+    The maritime AIS WebSocket adapter sets binaryType to arraybuffer, decodes string, ArrayBuffer, and TypedArray frames synchronously inside onMessage, and delays close settlement until any asynchronous Blob decode completes so server error payloads and final vessel messages are never dropped.
+  measure: null
+  source: [CAP-PG-018, DEF-PG-10, PG-M3]
+  acceptance:
+    - given: a WebSocket server emits a binary ArrayBuffer vessel frame immediately followed by a binary error frame and socket close
+      when: the maritime adapter collects the window
+      then: both binary frames are decoded before promise settlement and no silent empty live response is cached
+  slice: slices/feeds/maritime
+  depends_on: [REQ-PG-FEEDS-003]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-006
+  title: Package jurisdiction energy dispatch parsing with exact NER Clause 3.9.3 semantics
+  kind: prescriptive
+  statement: >-
+    The reference national energy market jurisdiction pack selects INTERVENTION=0 rows for settlement pricing (DISPATCH.PRICE.RRP) with fallback to 1, selects INTERVENTION=1 rows for physical dispatch outturn (DISPATCH.REGIONSUM and DISPATCH.INTERCONNECTORRES) with fallback to 0, emits exactly one row per unique region, and maps verified interconnector IDs (including V-S-MNSP1) without duplicating fallback labels.
+  measure: null
+  source: [CAP-PG-019, DEF-PG-10, PG-M3, PG-HOOK-G2]
+  acceptance:
+    - given: a DispatchIS CSV containing both INTERVENTION=0 and INTERVENTION=1 rows for 5 regions and interconnector V-S-MNSP1
+      when: the energy jurisdiction pack parses the archive
+      then: output contains exactly 5 unique regions with INTERVENTION=0 RRP prices, INTERVENTION=1 demand and interconnector MW flows, and V-S-MNSP1 displays its live MW flow
+  slice: packs/au-public/energy-dispatch
+  depends_on: [REQ-PG-FEEDS-002, REQ-PG-FEEDS-003]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-007
+  title: Execute public spatial queries concurrently with bounded timeouts and startsWith station matching
+  kind: performance
+  statement: >-
+    The spatial truth route (/api/globe/spatial) executes database queries concurrently via Promise.allSettled with a <= 4500 ms per-query timeout, resolves key transit stations by preferring startsWith matches before substring matches, and reports dbConnected=false and mode=reference when zero queries succeed.
+  measure: Public spatial endpoint responds within <= 1000 ms p95 under healthy DB conditions and <= 5000 ms worst-case when all DB queries time out.
+  source: [CAP-PG-020, DEF-PG-10, PG-M3, PG-PPI-02]
+  acceptance:
+    - given: four concurrent public spatial SQL queries that all fail post-boot, plus a station table containing both "Kingston Rd" and "Kingston Station"
+      when: GET /api/globe/spatial executes
+      then: total failure returns dbConnected=false and mode=reference within 5000 ms rather than reporting live, and station lookup selects the startsWith match before substring matches
+  slice: slices/feeds/spatial-db
+  depends_on: [REQ-PG-FEEDS-003]
+  open_question: Decide whether Stage 5 spatial index defaults to signed static JSON snapshot or PostgreSQL adapter.
+  evidence: null
+  status: draft
+
+- id: REQ-PG-FEEDS-008
+  title: Decode XML entities in a single pass and guard satellite orbit stepMinutes <= 0
+  kind: prescriptive
+  statement: >-
+    The earth-event XML parser decodes HTML/XML entities via a single-pass replacement map (never chained .replace() calls that double-unescape &amp;lt;), and satellite orbit track propagation returns immediately without looping when stepMinutes <= 0 or non-finite.
+  measure: null
+  source: [CAP-PG-020, DEF-PG-10, PG-M3]
+  acceptance:
+    - given: a GDACS XML payload containing "&amp;lt;script&amp;gt;" and an orbit propagation request with stepMinutes=0
+      when: the XML entity decoder and orbit propagator execute
+      then: XML decoding produces "&lt;script&gt;" (zero double-unescaping) and orbit propagation returns an empty or bounded array in < 5 ms without looping
+  slice: slices/feeds/xml-and-orbit-guards
+  depends_on: [REQ-PG-FEEDS-003]
+  open_question: null
+  evidence: null
+  status: draft

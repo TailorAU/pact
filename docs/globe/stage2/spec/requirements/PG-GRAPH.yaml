@@ -1,0 +1,118 @@
+- id: REQ-PG-GRAPH-001
+  title: Project public truth records onto 4D coordinates (X, Y, Z, T)
+  kind: prescriptive
+  statement: >-
+    The epistemic graph builder assigns every geographically anchored public record a longitude (X), latitude (Y), topological dependency depth (Z >= 0), and effective timestamp (T) while breaking dependency cycles deterministically.
+  measure: null
+  source: [CAP-PG-001, PG-MODEL-01, PG-M1]
+  acceptance:
+    - given: a public dataset containing root, dependent, and cyclic claims with effective dates
+      when: the 4D coordinate graph builder executes
+      then: root claims receive Z=0, dependents receive max(parent Z)+1, cyclic nodes terminate with finite Z >= 0, and pre-1900 historical dates are preserved without overwriting with the current year
+  slice: slices/graph/coord-projection
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-002
+  title: Route standards with issuing bodies to verified headquarters using word boundaries
+  kind: prescriptive
+  statement: >-
+    Geographic anchor resolution matches explicit jurisdictions and allow-listed issuing-body headquarters (including BIPM in Sevres, ISO/IEC/UN/WHO in Geneva, and NIST/IEEE/IETF in the United States) using word-boundary regular expressions that reject substring false positives.
+  measure: null
+  source: [CAP-PG-002, DEF-PG-09, PG-MODEL-04]
+  acceptance:
+    - given: claim titles containing substring traps such as "slogan", "majorca", or "Lake Victoria" alongside genuine BIPM, ISO, and WHO standards
+      when: geographic anchor resolution executes
+      then: genuine standards resolve to their verified authority headquarters and substring traps never match unintended jurisdictions
+  slice: slices/graph/authority-hq
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-003
+  title: Keep placeless universal axioms and multilateral compacts off ground pins by default
+  kind: prescriptive
+  statement: >-
+    Pure mathematical axioms, physical constants, and multilateral compacts without a single issuing headquarters return a null geographic anchor and appear in the Universal Axioms drawer rather than on map pins by default.
+  measure: null
+  source: [CAP-PG-003, CAP-PG-035, PG-MODEL-04, PG-PPI-03]
+  acceptance:
+    - given: a dataset containing speed-of-light physical constants and trilateral compacts alongside jurisdiction-bound statutes
+      when: the default PACT Globe ground view renders
+      then: zero placeless axioms or multilateral compacts render as ground map pins and all appear in the Universal Axioms drawer on desktop and mobile
+  slice: slices/graph/universal-axioms
+  depends_on: [REQ-PG-GRAPH-002]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-004
+  title: Map au.tailor.pact/epistemics protocol states to honest UI badges and live filtered counts
+  kind: prescriptive
+  statement: >-
+    Every node maps its orthogonal protocol consensus state (proposed, open, contested, aligned, verified) and epistemic tier (empirical, institutional, interpretive, conjecture) per docs/extensions/epistemics.md onto deterministic UI badges and matching shader legend swatches, marks static fixtures strictly as reference (never verified consensus), and recomputes visible node and edge counts whenever jurisdiction or time filters change.
+  measure: null
+  source: [CAP-PG-004, DEF-PG-09, PACT-v2.3, PG-MODEL-04, PG-PPI-03]
+  acceptance:
+    - given: a graph containing static reference items and protocol nodes across consensus states (proposed, contested, verified) and tiers (empirical, interpretive, conjecture)
+      when: the user filters by jurisdiction or time cutoff
+      then: static items carry reference badges rather than verified consensus badges, UI badges follow the epistemics protocol mapping with matching shader swatches, and displayed counts equal the active filtered subgraph
+  slice: slices/graph/epistemic-stats
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-005
+  title: Restore Live (All T) state from the timeline scrubber
+  kind: prescriptive
+  statement: >-
+    The timeline scrubber filters visible nodes to effective timestamp <= T when scrubbed and restores unbounded Live (All T) visibility via either dragging to the sentinel position or clicking the Live control.
+  measure: null
+  source: [CAP-PG-005, DEF-PG-09, PG-UX-01, PG-PPI-03]
+  acceptance:
+    - given: the user scrubs T to a past year hiding newly polled records
+      when: the user clicks Live or drags the scrubber to its rightmost Live (All T) sentinel
+      then: the time cutoff resets to positive infinity and all current and newly polled records become visible immediately
+  slice: slices/graph/time-scrubber
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-006
+  title: Prevent illegible orb overlap on dense jurisdiction pillars at overview zoom
+  kind: prescriptive
+  statement: >-
+    At map zoom <= 6, jurisdictions containing more than 12 co-located nodes either cluster into selectable summary pillars with node counts or apply zoom-adaptive spiral separation guaranteeing >= 6 px center-to-center screen spacing.
+  measure: null
+  source: [CAP-PG-006, PG-M1]
+  acceptance:
+    - given: a jurisdiction containing 60 co-located statutes rendered at zoom 4.5
+      when: the overview layer computes orb positions
+      then: nodes are clustered or separated so selectable targets maintain at least 6 px screen spacing and expand on zoom-in or selection
+  slice: slices/graph/pillar-clustering
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-GRAPH-007
+  title: Use neutral 0D-to-4D PACT Globe terminology across UI and APIs
+  kind: prescriptive
+  statement: >-
+    All visible headers, drawers, schema fields, and documentation use the locked 0D-to-4D terminology (PACT Globe 4D, Loom 3D, Fabric 2D, Thread 1D, Strand 0D, Stitch, and Fabric-to-Fabric Seam) without legacy product branding in neutral views.
+  measure: null
+  source: [CAP-PG-007, PG-MODEL-02]
+  acceptance:
+    - given: the top-level /globe and /globe/embed routes render
+      when: DOM text and API metadata are inspected
+      then: the primary surface identifies as PACT Globe and all stack references match the 0D-to-4D model
+  slice: slices/graph/terminology
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft

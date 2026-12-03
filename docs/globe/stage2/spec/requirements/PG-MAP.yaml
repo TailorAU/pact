@@ -1,0 +1,118 @@
+- id: REQ-PG-MAP-001
+  title: Maintain bounded Z scale across 2D Mercator and 3D Globe zoom transitions
+  kind: prescriptive
+  statement: >-
+    The custom WebGL2 vertex projection and CPU node picker normalize altitude units continuously across zoom 0 through 17, including the 3D Globe-to-Mercator blend band (11 < zoom < 12), without Z-scale discontinuities exceeding 2x per zoom step.
+  measure: null
+  source: [CAP-PG-008, DEF-PG-08, PG-M2]
+  acceptance:
+    - given: the map transitions from zoom 10.5 to zoom 12.5 in 3D Globe mode
+      when: orb elevations are projected by the GPU shader and CPU picker
+      then: computed screen altitudes remain monotonic and within 2x per zoom step with zero NaN or off-screen explosion
+  slice: slices/map/projection-math
+  depends_on: [REQ-PG-GRAPH-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-002
+  title: Keep custom WebGL2 4D layer ordered above opaque basemaps and restore VAO state
+  kind: prescriptive
+  statement: >-
+    Following any basemap switch (dark, satellite, light), the custom WebGL2 4D layer is mounted after all opaque basemap tile layers and restores the prior WebGL2 Vertex Array Object binding after each draw call.
+  measure: null
+  source: [CAP-PG-009, DEF-PG-08, PG-M2, PG-PPI-01]
+  acceptance:
+    - given: a user switches basemap from dark to satellite and then to light
+      when: each basemap style completes loading and renders a frame
+      then: the custom WebGL2 layer sits at the top of the style layer stack, orbs render visibly above opaque tiles, and VAO state matches the pre-draw binding
+  slice: slices/map/webgl2-layer
+  depends_on: [REQ-PG-MAP-001]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-003
+  title: Recover from WebGL context loss and style errors without orphaned layer leaks
+  kind: prescriptive
+  statement: >-
+    On webglcontextlost, the map controller clears style-ready and custom layer references, halts animation timers, and lets style reload recreate a single WebGL2 layer instance without retaining orphaned GPU buffers or dead recovery methods.
+  measure: null
+  source: [CAP-PG-010, DEF-PG-08, PG-M2]
+  acceptance:
+    - given: an active 3D Globe canvas receives a webglcontextlost event followed by webglcontextrestored
+      when: style.load completes
+      then: exactly one WebGL2 custom layer instance is active, prior pulse intervals are cleared, and 4D orbs render with zero console errors
+  slice: slices/map/context-recovery
+  depends_on: [REQ-PG-MAP-002]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-004
+  title: Load vector and raster tiles inside the dedicated MapLibre Web Worker under least-privilege CSP
+  kind: prescriptive
+  statement: >-
+    The server delivers a dedicated Content-Security-Policy header on /maplibre-gl-worker.js permitting connect-src and img-src only for self, data, blob, and the allow-listed basemap/imagery tile origins, with zero WebSocket or loopback origins.
+  measure: null
+  source: [CAP-PG-011, DEF-PG-01, PG-DATA-03, PG-PPI-01]
+  acceptance:
+    - given: a browser requests /globe and spawns the dedicated worker at /maplibre-gl-worker.js
+      when: the worker fetches vector .pbf tiles and raster imagery tiles
+      then: "HTTP response headers on /maplibre-gl-worker.js allow all configured tile hosts, reject ws://127.0.0.1 and blanket wss:, and coastlines and labels render on dark, satellite, and light basemaps"
+  slice: slices/map/worker-csp
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-005
+  title: Provide a read-only sandboxed iframe embed route (/globe/embed) with strict postMessage origin guards
+  kind: prescriptive
+  statement: >-
+    The /globe/embed route renders public 2D/3D/4D Globe layers inside an allow-listed host iframe using PACT_EMBED_FRAME_ANCESTORS (defaulting to 'none'), mounts zero teleop WebSocket hooks, performs zero cookie or localStorage/sessionStorage access (supporting opaque sandboxed origins), validates incoming postMessage events strictly on event.source === window.parent and event.origin in the allow-list for schema-checked flyTo, selectEntity, and setLayers messages, and posts outbound ready/selection messages using the verified parent origin (never '*').
+  measure: null
+  source: [CAP-PG-012, PG-UX-02, PG-DATA-03, PG-PPI-07, PG-HOOK-G4]
+  acceptance:
+    - given: an external Loom Fabric Workspace embeds /globe/embed from an allow-listed origin and an untrusted iframe attempts a spoofed postMessage
+      when: /globe/embed boots and receives flyTo, selectEntity, setLayers, and untrusted messages
+      then: /globe/embed emits ready to the exact verified parent origin, executes allow-listed commands with zero cookie or localStorage access, ignores messages from untrusted origins or non-parent sources, mounts zero teleop UI, and blocks non-allow-listed parents via frame-ancestors
+  slice: slices/map/embed-viewport
+  depends_on: [REQ-PG-MAP-004]
+  open_question: Decide production default allow-list for PACT_EMBED_FRAME_ANCESTORS before Stage 6 cut-over.
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-006
+  title: Decompose map, HUD, and polling into vertical slices with zero idle repaint storms
+  kind: performance
+  statement: >-
+    Frontend globe modules stay separated by vertical slice with zero ESLint React-hooks errors, cancel in-flight fetches via AbortController on unmount or viewport change, and emit zero WebGL repaints per second when stationary with no active pulse animation.
+  measure: 0 ESLint errors/warnings on globe slices and 0 WebGL render calls/sec over a 5-second stationary idle window measured via instrumentation counter.
+  source: [CAP-PG-013, DEF-PG-11, PG-M2]
+  acceptance:
+    - given: the /globe page sits idle for 5 seconds with no user input and no active blocking-pulse node
+      when: render invocations and React state updates are counted
+      then: WebGL draw calls equal 0 and ESLint reports 0 errors and 0 warnings across all globe slices
+  slice: slices/map/vertical-slices
+  depends_on: [REQ-PG-MAP-002]
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-MAP-007
+  title: Render shortest-path antimeridian Bezier arcs and ndcZ depth-ordered CPU orb picking
+  kind: prescriptive
+  statement: >-
+    Inter-jurisdiction Bezier arcs unwrap longitudes to traverse the shortest delta (<= 180 degrees) across the antimeridian, and CPU hit-testing rejects out-of-frustum points (ndcZ < -1 or > 1) and selects the overlapping orb with the minimum ndcZ depth.
+  measure: null
+  source: [CAP-PG-009, DEF-PG-08, PG-M2]
+  acceptance:
+    - given: an arc spanning longitude +151 to -122 and two orbs projecting onto the same screen pixel at different ndcZ depths
+      when: arc geometry is generated and CPU picking evaluates the pixel
+      then: arc vertices cross the Pacific with longitude span <= 180 degrees and picking returns the foreground orb with minimum ndcZ
+  slice: slices/map/arcs-and-picking
+  depends_on: [REQ-PG-MAP-002]
+  open_question: null
+  evidence: null
+  status: draft

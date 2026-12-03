@@ -1,0 +1,50 @@
+- id: REQ-PG-XSEC-001
+  title: Enforce four-tier route-scoped Content-Security-Policy profiles
+  kind: prescriptive
+  statement: >-
+    HTTP response headers enforce four distinct Content-Security-Policy profiles — (1) default routes with zero map tile or WebSocket wildcards, (2) /globe with frame-ancestors 'none', explicit tile hosts, loopback WS, and explicit TLS relay host allow-list (zero blanket wss:), (3) /maplibre-gl-worker.js with tile hosts only and zero WS/localhost, and (4) /globe/embed with read-only tile hosts, configured frame-ancestors (default 'none'), and zero WS/localhost.
+  measure: null
+  source: [CAP-PG-031, CAP-PG-034, DEF-PG-01, PG-DATA-03, PG-PPI-01, PG-PPI-07]
+  acceptance:
+    - given: HTTP header responses for /, /globe, /maplibre-gl-worker.js, and /globe/embed
+      when: CSP directives on all four routes are asserted
+      then: "zero routes emit blanket wss:, /globe enforces frame-ancestors 'none', /maplibre-gl-worker.js allows tile hosts without WS, and /globe/embed omits WS and localhost origins"
+  slice: slices/security/route-csp
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-XSEC-002
+  title: Enforce automated public MIT hygiene gate with zero secrets, customer names, or cloud IDs
+  kind: prescriptive
+  statement: >-
+    An automated repository hygiene validator scans all PACT Globe docs, specs, acceptance tests, and source files on every PR, failing closed with machine-readable JSON fault packets ({req_id, file, line, expected, actual}) whenever any secret token, cloud subscription/tenant GUID, deny-listed customer/client name (or missing/empty names file when explicitly supplied or PACT_GATE=1), or banned vague requirement term appears.
+  measure: null
+  source: [CAP-PG-032, CAP-PG-033, DEF-PG-12, PG-PPI-09, PG-HOOK-G6]
+  acceptance:
+    - given: cheat-test fixtures injecting a synthetic secret token, a cloud subscription GUID, a banned vague word, a missing names file, or a deny-listed customer name
+      when: the Stage 2/Stage 4 validator executes
+      then: the validator exits non-zero and emits structured JSON fault packets identifying exact req_id, file, line, expected, and actual values
+  slice: slices/security/public-mit-hygiene
+  depends_on: []
+  open_question: null
+  evidence: null
+  status: draft
+
+- id: REQ-PG-XSEC-003
+  title: Enforce runtime URL allow-lists for external entity links, local POV cameras, and radar hosts
+  kind: prescriptive
+  statement: >-
+    Runtime URL validators reject non-http(s) external entity href links (blocking javascript: and data:), restrict local POV camera URLs strictly to loopback http(s)://127.0.0.1 or localhost, and restrict weather radar tile hosts strictly to the allow-listed RainViewer domain.
+  measure: null
+  source: [CAP-PG-031, CAP-PG-034, DEF-PG-02, PG-M6]
+  acceptance:
+    - given: "javascript:alert(1), https://evil.example/cam.jpg, and https://untrusted.example/radar passed to the link, camera, and radar URL validators"
+      when: each runtime validator evaluates the candidate URL
+      then: all three untrusted URLs are rejected while valid https entity links, loopback http://127.0.0.1 cameras, and allow-listed radar hosts are accepted
+  slice: slices/security/url-validators
+  depends_on: [REQ-PG-XSEC-001]
+  open_question: null
+  evidence: null
+  status: draft

@@ -5,3 +5,7 @@ dist/
 
 # Claude Code session state (per-session worktrees, not part of repo)
 .claude/
+
+# Python bytecode (never commit local filesystem paths into public MIT repo)
+__pycache__/
+*.py[cod]

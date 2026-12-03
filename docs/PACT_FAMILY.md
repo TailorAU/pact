@@ -10,19 +10,32 @@ Open, vendor-neutral consensus protocol for agents and humans on a shared resour
 
 MCP is hands. A2A is voices. PACT is the shared table.
 
-Spec repo: this repository (GitHub is the front door; no separate marketing website). Hosted open knowledge graph: [Loom](https://pact.tailor.au/map) (`TailorAU/loom`). Implementers: [`IMPLEMENTERS.md`](../IMPLEMENTERS.md).
+Spec & PACT Globe repo: this repository (GitHub is the front door; no marketing website). See [`docs/pact-stack-architecture.svg`](pact-stack-architecture.svg) and the clean-room PACT Globe RDX brief at [`docs/globe/FIRST-PRINCIPLES-BRIEF.md`](globe/FIRST-PRINCIPLES-BRIEF.md). Implementers: [`IMPLEMENTERS.md`](../IMPLEMENTERS.md).
+
+## The 0D → 4D Stack + Strict Seam
+
+![The PACT 0D → 4D Architecture](pact-stack-architecture.svg)
+
+| Layer | Dim | Role | Owner |
+|---|---|---|---|
+| **PACT Globe** | 4D (`X, Y, Z, T`) | Neutral live 4D Earth + epistemic truth/consensus layer (legislation, standards, verified claims, universal axioms) + neutral Seam & `.HMAN` coordination plane | PACT (neutral · Open MIT) |
+| **Loom** | 3D (Tenant) | One sovereign enterprise or one individual's `.HMAN` — isolated deployment cell, master lead, delegations, AI route | The Enterprise / The Person |
+| **Fabric** | 2D (Domain) | One project, site, or standing function inside a Loom — optionally pinned on PACT Globe or jurisdiction-anchored | Tenant (inside Loom) |
+| **Thread** | 1D (Workstream) | One sub-project or workstream inside a Fabric (living brief, thread agent, decision cards, history) | Tenant (inside Fabric) |
+| **Strand** | 0D (Item) | One immutable evidence item on a Thread (document, twin, camera, model, decision record — never a participant) | Tenant (inside Thread) |
+| **Seam** | 1D (Bridge) | Explicit mutual PACT mandate linking **two Fabrics** across different Looms (strict `Fabric ↔ Fabric`, never `Fabric ↔` whole Loom or admin backdoor) | PACT (mutual) |
 
 ## What PACT is not
 
 | Not this | That lives here |
 |---|---|
-| A hosted knowledge graph, legislation API, or database | Loom (`pact.tailor.au/map`, `TailorAU/loom`) |
-| A payment rail or books product | AINK (`aink.tailor.au`, `TailorAU/tailor-app`) |
-| A managed sovereign routing, gateway, or capacity exchange | SOVRGN (`www.sovrgn.ai`, `api.sovrgn.ai`, `TailorAU/sovrgn`) |
+| A private enterprise Loom / workspace database | Sovereign Loom engines (e.g. Tailor Engine, external implementers) |
+| A payment rail or books product | AINK (external books/payments product) |
+| A managed sovereign routing, gateway, or capacity exchange | SOVRGN (`www.sovrgn.ai`, `api.sovrgn.ai`) |
 | A human signup / public handle registry | Nothing public. Local `.HMAN` enrol only (see below) |
 | A Tailor product module | Tailor *implements* PACT; it does not own the protocol |
 
-Do not merge hosted application code into this repo. Do not write HMAN-only, Loom-only, AINK-only, or SOVRGN-only assumptions into normative spec text.
+Do not store private enterprise Loom/Fabric records, real customer names, secrets, or cloud IDs in this repository. Do not write implementer-only assumptions into normative spec text (`spec/**`).
 
 ## Reference implementation of §17 / §18
 
@@ -36,12 +49,12 @@ HMAN-co-designed surfaces (today: §18.3 `voice-biometric` crypto) land here onl
 
 ## Adjacent products that *speak* PACT
 
-These consume or implement PACT for their domain. They are not PACT.
+PACT Globe is the neutral 4D public open-graph and Seam surface moving into this repo; the adjacent products below consume or implement PACT for their domain and are not PACT.
 
 | Product | Job | PACT use |
 |---|---|---|
-| **Loom** | 4D shared public context & AU legislation API (`TailorAU/loom`) | Live open-graph impl (`fact`, `au.tailor.pact.topic`, `au.tailor.pact.legislation-instrument`, v2.3 Core) |
-| **Tailor** | Document / cell collaboration | Reference content-layer impl (`document`, `fact`) |
+| **PACT Globe** | Neutral 4D public Earth, epistemic truth/consensus layer & Seam verification plane (moving into `TailorAU/pact` under 6-stage clean-room RDX; legacy prototype frozen live until Stage 6) | Native public open-graph & Seam surface (`fact`, legislation, standards, verified claims, v2.3 Core) |
+| **Tailor (Loom Engine)** | Sovereign 3D Loom cells, 2D Fabrics, 1D Threads & 0D Strands | Reference tenant workspace impl (`document`, `fact`, `Fabric ↔ Fabric` Seams via `IPactClient`) |
 | **AINK** | Ask for / record / settle money | `transaction` resource (design). Pay-asks are AINK, not PACT-the-product |
 | **SOVRGN** | Managed sovereign routing, API gateway, and capacity exchange | Commercial service (`www.sovrgn.ai`, `api.sovrgn.ai`). Does **not** enrol humans (`sovrgn.ai/hman` is 404) |
 

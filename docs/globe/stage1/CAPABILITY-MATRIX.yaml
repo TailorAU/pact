@@ -1,0 +1,243 @@
+# Stage 1 Capability Matrix — PACT Globe (Clean-Room RDX)
+# Every capability is classified keep | change | drop | later.
+# Stage 2 PG-COVERAGE.yaml must map 100% of keep and change capabilities to REQ-PG-* IDs.
+
+- cap: CAP-PG-001
+  area: GRAPH
+  name: 4D epistemic coordinate projection (X, Y, Z, T)
+  decision: keep
+  notes: Map public claims, legislation, standards, and verified records onto geographic X/Y, dependency depth Z, and valid-from/effective T.
+
+- cap: CAP-PG-002
+  area: GRAPH
+  name: Real issuing-body headquarters routing
+  decision: keep
+  notes: Route standards and multilateral norms with real issuing bodies to verified HQ coordinates (e.g. Sèvres for BIPM, Geneva for ISO/IEC/UN/WHO, US for NIST/IEEE/IETF) using strict word-boundary rules.
+
+- cap: CAP-PG-003
+  area: GRAPH
+  name: Placeless universal axioms off ground map by default
+  decision: keep
+  notes: Keep truly placeless axioms and multilateral treaties off geographic pins by default; expose them in a dedicated Universal Axioms drawer/toggle accessible on desktop and mobile.
+
+- cap: CAP-PG-004
+  area: GRAPH
+  name: Honest epistemic provenance badges and filtered statistics
+  decision: keep
+  notes: Distinguish verified consensus from proposed, interpretive, conjectural, contested, and static reference items; compute filtered counts live rather than freezing unfiltered totals.
+
+- cap: CAP-PG-005
+  area: GRAPH
+  name: Timeline scrubber (T) with Live (All T) reset
+  decision: keep
+  notes: Scrub historical effective dates (including pre-1900 statutes) and restore Live (All T) cleanly via sentinel or explicit Live control.
+
+- cap: CAP-PG-006
+  area: GRAPH
+  name: High-density jurisdiction cluster readability
+  decision: change
+  notes: Spread or cluster dense jurisdiction pillars cleanly at overview zoom so individual orbs remain selectable without overlapping illegible grape clusters.
+
+- cap: CAP-PG-007
+  area: GRAPH
+  name: Clean-room PACT Globe rebrand and neutral terminology
+  decision: change
+  notes: Use PACT Globe (4D), Loom (3D), Fabric (2D), Thread (1D), Strand (0D), Stitch, and strict Fabric <-> Fabric Seam everywhere in UI, docs, and APIs.
+
+- cap: CAP-PG-008
+  area: MAP
+  name: 2D flat and 3D globe dual-projection canvas
+  decision: keep
+  notes: Toggle cleanly between Mercator flat and 3D spherical globe projections with normalized Z scaling across zoom transitions (including zoom 11 to 12) and zoom-17 inspection.
+
+- cap: CAP-PG-009
+  area: MAP
+  name: Custom WebGL2 4D layer ordering, picking, and antimeridian arcs
+  decision: keep
+  notes: Render custom 3D WebGL2 orbs and shortest-path Bezier arcs strictly above opaque basemaps after style swaps, with ndcZ frustum/depth-ordered CPU picking and zero VAO attribute leaks.
+
+- cap: CAP-PG-010
+  area: MAP
+  name: WebGL context-loss and basemap style recovery
+  decision: keep
+  notes: Recover cleanly from webglcontextlost and basemap style switches (dark/satellite/light) without orphaned custom layer references, leaked buffers, or permanent style-ready lockouts.
+
+- cap: CAP-PG-011
+  area: MAP
+  name: Dedicated MapLibre Web Worker tile loading under strict CSP
+  decision: keep
+  notes: Serve a least-privilege CSP on /maplibre-gl-worker.js permitting only allow-listed tile hosts (zero WebSocket or localhost privileges) so vector and raster tiles render reliably.
+
+- cap: CAP-PG-012
+  area: MAP
+  name: Read-only sandboxed iframe embed viewport (/globe/embed)
+  decision: change
+  notes: Provide a strictly read-only, credential-free embeddable Globe viewport for external Loom Fabric Workspaces (allow-listed frame-ancestors, zero teleop bridge, typed postMessage events).
+
+- cap: CAP-PG-013
+  area: MAP
+  name: Modular vertical-slice frontend decomposition
+  decision: change
+  notes: Split monolithic canvas, HUD, app, and cockpit components into bounded feature slices and typed hooks with zero React 19 lint errors or idle 60 FPS GPU storms.
+
+- cap: CAP-PG-014
+  area: FEEDS
+  name: Bounded namespaced cache with stale-grace preservation
+  decision: keep
+  notes: Enforce per-namespace maxEntries and maxBytes caps, quantized spatial keys, single-flight coalescing, and stale-grace retention across upstream outages without negative-result poisoning.
+
+- cap: CAP-PG-015
+  area: FEEDS
+  name: Streaming byte limits and hardened PKZIP decompression
+  decision: keep
+  notes: Cap all upstream HTTP reads via streaming byte limits and enforce inflate maxOutputLength, EOCD, ZIP64, encryption, and .csv checks on zipped feeds.
+
+- cap: CAP-PG-016
+  area: FEEDS
+  name: Pluggable public telemetry adapter port (aviation, maritime, energy, earth, weather, space, infra)
+  decision: change
+  notes: Place every public feed behind a typed PublicTelemetryAdapter interface returning uniform live | degraded | reference status with honest fallback metadata and AbortController cancellation.
+
+- cap: CAP-PG-017
+  area: FEEDS
+  name: Low-latency (<= 2s p95) multi-upstream aviation feed without loser trail corruption
+  decision: keep
+  notes: Race allow-listed ADS-B providers via pure Promise.any with AbortController cancellation on losers, rejecting malformed HTTP 200 payloads and mutating trail history strictly once on the winner.
+
+- cap: CAP-PG-018
+  area: FEEDS
+  name: Binary-safe maritime WebSocket ingestion with close-race protection
+  decision: keep
+  notes: Decode arraybuffer frames synchronously inside onMessage and gate onClose settlement on any pending async Blob decode so server error frames and final vessels are never dropped.
+
+- cap: CAP-PG-019
+  area: FEEDS
+  name: Jurisdiction energy market dispatch pack (NER Clause 3.9.3 reference adapter)
+  decision: change
+  notes: Package national electricity dispatch parsing (INTERVENTION=0 settlement pricing vs INTERVENTION=1 physical outturn, exact unique regions, verified interconnector IDs such as V-S-MNSP1) as a pluggable jurisdiction pack.
+
+- cap: CAP-PG-020
+  area: FEEDS
+  name: Parallel spatial database and XML/orbit parser hardening
+  decision: keep
+  notes: Execute public spatial queries concurrently with bounded per-query timeouts, honest DB failure status, single-pass XML entity decoding (zero double-unescaping), and non-positive step guards in orbit propagation.
+
+- cap: CAP-PG-021
+  area: PACT
+  name: Read-only public truth and citation resolution API (IPactClient contract)
+  decision: change
+  notes: Expose stable versioned HTTP endpoints for external Loom engines to resolve public legislation, standards, verified claims, and citations with immutable content hashes.
+
+- cap: CAP-PG-022
+  area: PACT
+  name: Strict Fabric <-> Fabric Seam manifest verification plane
+  decision: change
+  notes: Validate and display neutral Seam descriptors linking exactly two Fabrics across different Looms under mutual PACT v2.3 authorization proofs, rejecting Fabric <-> whole Loom descriptors.
+
+- cap: CAP-PG-023
+  area: PACT
+  name: PACT v2.3 protocol alignment without duplicating private Loom storage
+  decision: change
+  notes: Align resource types, mandate schemas, and §25 execution-boundary semantics directly with spec/v2.3/schemas/*.json while keeping private tenant records strictly outside PACT Globe.
+
+- cap: CAP-PG-024
+  area: TELEOP
+  name: Embodiment-agnostic local teleop cockpit and public sandbox
+  decision: change
+  notes: Generalize playable browser teleop (Keyboard, D-Pad, Gamepad, Chase Cam, POV feed) to pluggable embodiment profiles with Unitree H1 as the first reference profile on a strictly public sandbox anchor.
+
+- cap: CAP-PG-025
+  area: TELEOP
+  name: PACT v2.3 §25 fail-closed hardware mandate gate
+  decision: keep
+  notes: Require human-attested, non-expired, robot_id-matched structural mandate for hardware mode; revoke attestation on limit changes; disable target-mode switching while connecting/connected; omit unattested mandate_id on the wire.
+
+- cap: CAP-PG-026
+  area: TELEOP
+  name: Deterministic E-Stop state machine and explicit estop_release edge
+  decision: keep
+  notes: "Honour Spacebar E-Stop even on focused sliders, enforce bounded isStalePreReleaseEstop (&& with < 450ms and cmd_ts < releaseTs), require explicit estop_release=true on bridge to unlatch E-Stop, and hold driving heartbeats until first teleop.state confirms mode/robot_id."
+
+- cap: CAP-PG-027
+  area: TELEOP
+  name: Local loopback WebSocket bridge safety (300ms dead-man, CSWSH, geofence, Euclidean speed cap)
+  decision: keep
+  notes: Enforce 300ms dead-man zero callback, strict Origin allow-list + optional constant-time token check, single active pilot lease with observer estop_edge, lookahead geofence in effective_cmd(), and Euclidean velocity capping.
+
+- cap: CAP-PG-028
+  area: TELEOP
+  name: Private Local-Frame GPS and camera privacy boundary
+  decision: keep
+  notes: Default Private Local-Frame Mode to true on live bridge connections; clamp incoming bridge lat/lon to public sandbox origin at ingress; reset to public sandbox origin on disconnect or cockpit close; suppress private coordinates from Chase Cam, URL hash, tiles, and public APIs.
+
+- cap: CAP-PG-029
+  area: UX
+  name: Multi-viewport responsive zero-overlap HUD (1440px, 1040px, 390px)
+  decision: keep
+  notes: Guarantee zero bounding-box overlap across top mode pill, drawers, 4D dock (hidden when teleop cockpit open), bottom utility bar, GIBS date popover, and zoom badge at 1440x900, 1040x900, and 390x844.
+
+- cap: CAP-PG-030
+  area: UX
+  name: Keyboard shortcut hygiene, accessibility, and URL hash state
+  decision: keep
+  notes: Respect modifier keys (Ctrl/Cmd/Alt), provide accessible modal focus/ARIA and >= 36px touch targets, validate URL hash parameters strictly (ICAO regex, UTC GIBS date, strip private robot state), and guard POV onError timer shutdown.
+
+- cap: CAP-PG-031
+  area: XSEC
+  name: Strict route-scoped CSP and external URL validation
+  decision: keep
+  notes: Enforce separate CSP policies for /globe (frame-ancestors 'none', no blanket wss:), /maplibre-gl-worker.js (tile hosts only), and /globe/embed (allow-listed frame-ancestors, no WS/localhost); validate all external links, camera URLs, and radar hosts.
+
+- cap: CAP-PG-032
+  area: XSEC
+  name: Public MIT repository hygiene (zero secrets, customer names, or cloud IDs)
+  decision: change
+  notes: Enforce automated Stage 2/Stage 4 scanning that fails CI on any real customer name, secret token, cloud account ID, or private address anywhere in docs, specs, tests, or source.
+
+- cap: CAP-PG-033
+  area: DROP
+  name: Legacy hardcoded customer/site fixtures and internal repo references
+  decision: drop
+  notes: Replaced by neutral synthetic placeholders and external pluggable jurisdiction/public datasets.
+
+- cap: CAP-PG-034
+  area: DROP
+  name: "App-wide wildcard wss: CSP and unvalidated external camera/link URLs"
+  decision: drop
+  notes: Permanently forbidden by security boundary (DEF-PG-01, DEF-PG-11).
+
+- cap: CAP-PG-035
+  area: DROP
+  name: Ground-map pins for placeless universal axioms and multilateral compacts
+  decision: drop
+  notes: Permanently forbidden by epistemic geography invariant (CAP-PG-003).
+
+- cap: CAP-PG-036
+  area: DROP
+  name: Private tenant workspace storage inside PACT Globe
+  decision: drop
+  notes: Sovereign 3D Loom cells own private Fabric/Thread/Strand storage exclusively; PACT Globe holds public truth and neutral protocol descriptors only.
+
+- cap: CAP-PG-037
+  area: LATER
+  name: Multi-hop cross-Loom live Seam federation relay
+  decision: later
+  notes: Deferred to post-Stage-6 federation after initial single-hop Fabric <-> Fabric Seam manifest verification ships.
+
+- cap: CAP-PG-038
+  area: LATER
+  name: Multi-user collaborative public Globe annotations
+  decision: later
+  notes: Deferred beyond initial clean-room cut-over; requires public moderation and PACT consensus workflow.
+
+- cap: CAP-PG-039
+  area: LATER
+  name: Production maritime AIS key provisioning and burst soak
+  decision: later
+  notes: Runtime operator secret configured at deployment time; engine supports live binary WebSocket ingestion with honest reference fallback when unset.
+
+- cap: CAP-PG-040
+  area: LATER
+  name: Physical humanoid hardware bench certification
+  decision: later
+  notes: Requires physical tethered hardware bench testing outside automated CI; Stage 5 verifies structural PACT §25 gate, 300ms dead-man callback, and simulator bridge deterministically.

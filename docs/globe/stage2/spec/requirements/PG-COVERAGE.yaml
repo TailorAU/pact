@@ -1,0 +1,242 @@
+# Stage 2 Coverage Matrix — 1:N Mapping from Stage 1 CAP-PG-001..040 to 40 Atomic Stage 2 REQ-PG-*
+# Verified programmatically by docs/globe/stage2/tools/validate.py.
+
+- cap: CAP-PG-001
+  name: 4D epistemic coordinate projection (X, Y, Z, T)
+  decision: keep
+  requirements: [REQ-PG-GRAPH-001]
+  reason_if_none: null
+
+- cap: CAP-PG-002
+  name: Real issuing-body headquarters routing
+  decision: keep
+  requirements: [REQ-PG-GRAPH-002]
+  reason_if_none: null
+
+- cap: CAP-PG-003
+  name: Placeless universal axioms off ground map by default
+  decision: keep
+  requirements: [REQ-PG-GRAPH-003]
+  reason_if_none: null
+
+- cap: CAP-PG-004
+  name: Honest epistemic provenance badges and filtered statistics
+  decision: keep
+  requirements: [REQ-PG-GRAPH-004]
+  reason_if_none: null
+
+- cap: CAP-PG-005
+  name: Timeline scrubber (T) with Live (All T) reset
+  decision: keep
+  requirements: [REQ-PG-GRAPH-005]
+  reason_if_none: null
+
+- cap: CAP-PG-006
+  name: High-density jurisdiction cluster readability
+  decision: change
+  requirements: [REQ-PG-GRAPH-006]
+  reason_if_none: null
+
+- cap: CAP-PG-007
+  name: Clean-room PACT Globe rebrand and neutral terminology
+  decision: change
+  requirements: [REQ-PG-GRAPH-007]
+  reason_if_none: null
+
+- cap: CAP-PG-008
+  name: 2D flat and 3D globe dual-projection canvas
+  decision: keep
+  requirements: [REQ-PG-MAP-001]
+  reason_if_none: null
+
+- cap: CAP-PG-009
+  name: Custom WebGL2 4D layer ordering, picking, and antimeridian arcs
+  decision: keep
+  requirements: [REQ-PG-MAP-002, REQ-PG-MAP-007]
+  reason_if_none: null
+
+- cap: CAP-PG-010
+  name: WebGL context-loss and basemap style recovery
+  decision: keep
+  requirements: [REQ-PG-MAP-003]
+  reason_if_none: null
+
+- cap: CAP-PG-011
+  name: Dedicated MapLibre Web Worker tile loading under strict CSP
+  decision: keep
+  requirements: [REQ-PG-MAP-004]
+  reason_if_none: null
+
+- cap: CAP-PG-012
+  name: Read-only sandboxed iframe embed viewport (/globe/embed)
+  decision: change
+  requirements: [REQ-PG-MAP-005]
+  reason_if_none: null
+
+- cap: CAP-PG-013
+  name: Modular vertical-slice frontend decomposition
+  decision: change
+  requirements: [REQ-PG-MAP-006]
+  reason_if_none: null
+
+- cap: CAP-PG-014
+  name: Bounded namespaced cache with stale-grace preservation
+  decision: keep
+  requirements: [REQ-PG-FEEDS-001]
+  reason_if_none: null
+
+- cap: CAP-PG-015
+  name: Streaming byte limits and hardened PKZIP decompression
+  decision: keep
+  requirements: [REQ-PG-FEEDS-002]
+  reason_if_none: null
+
+- cap: CAP-PG-016
+  name: Pluggable public telemetry adapter port (aviation, maritime, energy, earth, weather, space, infra)
+  decision: change
+  requirements: [REQ-PG-FEEDS-003]
+  reason_if_none: null
+
+- cap: CAP-PG-017
+  name: Low-latency (<= 2s p95) multi-upstream aviation feed without loser trail corruption
+  decision: keep
+  requirements: [REQ-PG-FEEDS-004]
+  reason_if_none: null
+
+- cap: CAP-PG-018
+  name: Binary-safe maritime WebSocket ingestion with close-race protection
+  decision: keep
+  requirements: [REQ-PG-FEEDS-005]
+  reason_if_none: null
+
+- cap: CAP-PG-019
+  name: Jurisdiction energy market dispatch pack (NER Clause 3.9.3 reference adapter)
+  decision: change
+  requirements: [REQ-PG-FEEDS-006]
+  reason_if_none: null
+
+- cap: CAP-PG-020
+  name: Parallel spatial database and XML/orbit parser hardening
+  decision: keep
+  requirements: [REQ-PG-FEEDS-007, REQ-PG-FEEDS-008]
+  reason_if_none: null
+
+- cap: CAP-PG-021
+  name: Read-only public truth and citation resolution API (IPactClient contract)
+  decision: change
+  requirements: [REQ-PG-PACT-001]
+  reason_if_none: null
+
+- cap: CAP-PG-022
+  name: Strict Fabric <-> Fabric Seam manifest verification plane
+  decision: change
+  requirements: [REQ-PG-PACT-002]
+  reason_if_none: null
+
+- cap: CAP-PG-023
+  name: PACT v2.3 protocol alignment without duplicating private Loom storage
+  decision: change
+  requirements: [REQ-PG-PACT-003]
+  reason_if_none: null
+
+- cap: CAP-PG-024
+  name: Embodiment-agnostic local teleop cockpit and public sandbox
+  decision: change
+  requirements: [REQ-PG-TELEOP-001]
+  reason_if_none: null
+
+- cap: CAP-PG-025
+  name: PACT v2.3 §25 fail-closed hardware mandate gate
+  decision: keep
+  requirements: [REQ-PG-TELEOP-002]
+  reason_if_none: null
+
+- cap: CAP-PG-026
+  name: Deterministic E-Stop state machine and explicit estop_release edge
+  decision: keep
+  requirements: [REQ-PG-TELEOP-003, REQ-PG-TELEOP-006, REQ-PG-TELEOP-007]
+  reason_if_none: null
+
+- cap: CAP-PG-027
+  name: Local loopback WebSocket bridge safety (300ms dead-man, CSWSH, geofence, Euclidean speed cap)
+  decision: keep
+  requirements: [REQ-PG-TELEOP-004, REQ-PG-TELEOP-008]
+  reason_if_none: null
+
+- cap: CAP-PG-028
+  name: Private Local-Frame GPS and camera privacy boundary
+  decision: keep
+  requirements: [REQ-PG-TELEOP-005]
+  reason_if_none: null
+
+- cap: CAP-PG-029
+  name: Multi-viewport responsive zero-overlap HUD (1440px, 1040px, 390px)
+  decision: keep
+  requirements: [REQ-PG-UX-001]
+  reason_if_none: null
+
+- cap: CAP-PG-030
+  name: Keyboard shortcut hygiene, accessibility, and URL hash state
+  decision: keep
+  requirements: [REQ-PG-UX-002, REQ-PG-UX-003, REQ-PG-UX-004]
+  reason_if_none: null
+
+- cap: CAP-PG-031
+  name: Strict route-scoped CSP and external URL validation
+  decision: keep
+  requirements: [REQ-PG-XSEC-001, REQ-PG-XSEC-003]
+  reason_if_none: null
+
+- cap: CAP-PG-032
+  name: Public MIT repository hygiene (zero secrets, customer names, or cloud IDs)
+  decision: change
+  requirements: [REQ-PG-XSEC-002]
+  reason_if_none: null
+
+- cap: CAP-PG-033
+  name: Legacy hardcoded customer/site fixtures and internal repo references
+  decision: drop
+  requirements: []
+  reason_if_none: Dropped in clean-room rebuild (enforced negatively by REQ-PG-XSEC-002).
+
+- cap: CAP-PG-034
+  name: "App-wide wildcard wss: CSP and unvalidated external camera/link URLs"
+  decision: drop
+  requirements: []
+  reason_if_none: Dropped in clean-room rebuild (enforced negatively by REQ-PG-XSEC-001 and REQ-PG-XSEC-003).
+
+- cap: CAP-PG-035
+  name: Ground-map pins for placeless universal axioms and multilateral compacts
+  decision: drop
+  requirements: []
+  reason_if_none: Dropped in clean-room rebuild (enforced negatively by REQ-PG-GRAPH-003).
+
+- cap: CAP-PG-036
+  name: Private tenant workspace storage inside PACT Globe
+  decision: drop
+  requirements: []
+  reason_if_none: Dropped in clean-room rebuild; sovereign Loom cells own private data (enforced negatively by REQ-PG-PACT-003).
+
+- cap: CAP-PG-037
+  name: Multi-hop cross-Loom live Seam federation relay
+  decision: later
+  requirements: []
+  reason_if_none: Deferred to post-Stage-6 federation after single-hop Seam manifest verification ships (REQ-PG-PACT-002).
+
+- cap: CAP-PG-038
+  name: Multi-user collaborative public Globe annotations
+  decision: later
+  requirements: []
+  reason_if_none: Deferred beyond Stage 6 cut-over pending public moderation and PACT consensus workflow.
+
+- cap: CAP-PG-039
+  name: Production maritime AIS key provisioning and burst soak
+  decision: later
+  requirements: []
+  reason_if_none: Runtime deployment credential configured by host operator; adapter supports live WS + honest fallback (REQ-PG-FEEDS-005).
+
+- cap: CAP-PG-040
+  name: Physical humanoid hardware bench certification
+  decision: later
+  requirements: []
+  reason_if_none: Requires tethered physical hardware bench testing outside automated CI; structural gate verified by REQ-PG-TELEOP-002..004 and REQ-PG-TELEOP-006..008.

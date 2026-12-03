@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { ScenarioBinding } from "./gherkin-runner.js";
 import { NotImplementedSliceError } from "../../src/ports/errors.js";
 import type { ProjectedNode4D } from "../../src/ports/epistemic-graph.js";
+import { isLoopbackOrWsToken, parseCspDirectiveTokens } from "../../src/gates/csp-gate.js";
 import * as graph from "../../src/slices/graph/index.js";
 import * as map from "../../src/slices/map/index.js";
 import * as feeds from "../../src/slices/feeds/index.js";
@@ -42,18 +43,6 @@ const SAMPLE_VALID_AUTH_PROOF = {
   scope: "pact.apply.seam:seam_alpha_beta_01",
   effect_class: "external-irreversible" as const,
 };
-
-function parseCspDirectives(csp: string): Map<string, Set<string>> {
-  const directives = new Map<string, Set<string>>();
-  for (const part of csp.split(";")) {
-    const tokens = part.trim().split(/\s+/).filter(Boolean);
-    const name = tokens[0]?.toLowerCase();
-    if (name) {
-      directives.set(name, new Set(tokens.slice(1)));
-    }
-  }
-  return directives;
-}
 
 function sampleNode(overrides: Partial<ProjectedNode4D> & Pick<ProjectedNode4D, "id">): ProjectedNode4D {
   return {
@@ -263,15 +252,14 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
     "REQ-PG-MAP-004",
     () => {
       const headers = map.buildWorkerCspHeaders(DEFAULT_SECURITY_CONFIG);
-      const directives = parseCspDirectives(headers["Content-Security-Policy"]);
+      const { directives, duplicates } = parseCspDirectiveTokens(headers["Content-Security-Policy"]);
+      assert.deepEqual(duplicates, []);
       const connectSrc = directives.get("connect-src") ?? new Set<string>();
       const imgSrc = directives.get("img-src") ?? new Set<string>();
       assert.equal(connectSrc.has("https://tiles.openfreemap.org"), true);
       assert.equal(imgSrc.has("https://gibs.earthdata.nasa.gov"), true);
       for (const token of connectSrc) {
-        assert.notEqual(token, "wss:");
-        assert.equal(token.startsWith("ws://127.0.0.1"), false);
-        assert.equal(token.startsWith("ws://localhost"), false);
+        assert.equal(isLoopbackOrWsToken(token), false, `Forbidden WS/loopback token in worker CSP: ${token}`);
       }
     },
   ],
@@ -765,10 +753,10 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-XSEC-001",
     () => {
-      const def = parseCspDirectives(security.buildRouteSecurityHeaders("default", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
-      const glb = parseCspDirectives(security.buildRouteSecurityHeaders("globe", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
-      const wrk = parseCspDirectives(security.buildRouteSecurityHeaders("worker", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
-      const emb = parseCspDirectives(security.buildRouteSecurityHeaders("embed", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
+      const def = parseCspDirectiveTokens(security.buildRouteSecurityHeaders("default", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]).directives;
+      const glb = parseCspDirectiveTokens(security.buildRouteSecurityHeaders("globe", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]).directives;
+      const wrk = parseCspDirectiveTokens(security.buildRouteSecurityHeaders("worker", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]).directives;
+      const emb = parseCspDirectiveTokens(security.buildRouteSecurityHeaders("embed", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]).directives;
       for (const directives of [def, glb, wrk, emb]) {
         const connectSrc = directives.get("connect-src") ?? new Set<string>();
         assert.equal(connectSrc.has("wss:"), false, "Blanket wss: token is forbidden");
@@ -777,13 +765,11 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
       const wrkConnect = wrk.get("connect-src") ?? new Set<string>();
       assert.equal(wrkConnect.has("https://tiles.openfreemap.org"), true);
       for (const token of wrkConnect) {
-        assert.equal(token.startsWith("ws://127.0.0.1"), false);
-        assert.equal(token.startsWith("ws://localhost"), false);
+        assert.equal(isLoopbackOrWsToken(token), false, `Forbidden WS/loopback token in worker CSP: ${token}`);
       }
       const embConnect = emb.get("connect-src") ?? new Set<string>();
       for (const token of embConnect) {
-        assert.equal(token.startsWith("ws://127.0.0.1"), false);
-        assert.equal(token.startsWith("ws://localhost"), false);
+        assert.equal(isLoopbackOrWsToken(token), false, `Forbidden WS/loopback token in embed CSP: ${token}`);
       }
       assert.equal(emb.get("frame-ancestors")?.has("https://loom.example.test"), true);
     },
@@ -791,12 +777,19 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-XSEC-002",
     async () => {
-      const clean = await security.runPublicMitHygieneGate(".");
+      const clean = await security.runPublicMitHygieneGate(".", { requireNamesFile: false });
       assert.equal(clean.passed, true);
       assert.equal(clean.faults.length, 0);
       const missing = await security.runPublicMitHygieneGate("__nonexistent_hygiene_target__");
       assert.equal(missing.passed, false);
       assert.ok(missing.faults.length > 0);
+      assert.deepEqual(Object.keys(missing.faults[0]!).sort(), ["actual", "expected", "file", "line", "req_id"]);
+      const gateFailClosed = await security.runPublicMitHygieneGate(".", {
+        namesFile: null,
+        requireNamesFile: true,
+      });
+      assert.equal(gateFailClosed.passed, false);
+      assert.ok(gateFailClosed.faults.some((f) => f.req_id === "REQ-PG-XSEC-002"));
     },
   ],
   [

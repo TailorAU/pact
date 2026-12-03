@@ -69,6 +69,7 @@ export function enforceBridgeSecurityAndKinematics(
   _maxVx: number,
   _distanceFromOriginM: number,
   _geofenceRadiusM: number,
+  _movingOutward = false,
 ): { readonly wsCloseCode: number | null; readonly vx: number; readonly vy: number } {
   throw new NotImplementedSliceError("REQ-PG-TELEOP-008", "slices/teleop/bridge-guards");
 }

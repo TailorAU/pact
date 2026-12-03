@@ -187,7 +187,7 @@ jobs:
           python3 -m unittest discover -s docs/globe/stage2/tools -p "test_*.py" -v
 
   build-and-test-globe:
-    name: Build & Test PACT Globe (Stage 3+ Skeleton & Red-First BDD)
+    name: Build & Test PACT Globe (Stage 3-4 Skeleton, Gates & Red-First BDD)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -200,12 +200,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install, typecheck, and run Globe schema/arch/server/BDD tests
+      - name: Install PyYAML
+        run: pip install "pyyaml>=6.0,<7.0"
+
+      - name: Install, typecheck, and run Globe Stage 3/4 gates, schemas, arch, and BDD tests
         working-directory: globe
         run: |
           npm ci
           npm run typecheck
           npm test
+          npm run gates
           npm run acceptance:report
 
       - name: Syntax-check loopback Python bridge

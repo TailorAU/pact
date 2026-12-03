@@ -61,11 +61,12 @@ test("Harness cheat-test: unknown or typo REQ IDs in done-reqs.txt are caught an
 
 test("Harness cheat-test: a vacuous passing stub on an unlisted requirement is caught as XPASS", async () => {
   const scenarios = loadStage2Scenarios();
+  const doneReqs = loadDoneRequirements();
   const sabotagedBindings = new Map(STAGE2_SCENARIO_BINDINGS);
   sabotagedBindings.set("REQ-PG-GRAPH-001", () => {
     // Deliberate vacuous pass without implementing the requirement
   });
-  const summary = await runAcceptanceSuite(scenarios, sabotagedBindings, new Set());
+  const summary = await runAcceptanceSuite(scenarios, sabotagedBindings, doneReqs);
   assert.deepEqual(summary.unexpectedXpass, ["REQ-PG-GRAPH-001"]);
 });
 

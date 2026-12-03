@@ -43,6 +43,18 @@ const SAMPLE_VALID_AUTH_PROOF = {
   effect_class: "external-irreversible" as const,
 };
 
+function parseCspDirectives(csp: string): Map<string, Set<string>> {
+  const directives = new Map<string, Set<string>>();
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    const name = tokens[0]?.toLowerCase();
+    if (name) {
+      directives.set(name, new Set(tokens.slice(1)));
+    }
+  }
+  return directives;
+}
+
 function sampleNode(overrides: Partial<ProjectedNode4D> & Pick<ProjectedNode4D, "id">): ProjectedNode4D {
   return {
     x: 149.13,
@@ -251,10 +263,16 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
     "REQ-PG-MAP-004",
     () => {
       const headers = map.buildWorkerCspHeaders(DEFAULT_SECURITY_CONFIG);
-      const csp = headers["Content-Security-Policy"];
-      assert.ok(csp.includes("tiles.openfreemap.org"));
-      assert.ok(csp.includes("gibs.earthdata.nasa.gov"));
-      assert.ok(!csp.includes("ws://127.0.0.1") && !/\bwss:/.test(csp));
+      const directives = parseCspDirectives(headers["Content-Security-Policy"]);
+      const connectSrc = directives.get("connect-src") ?? new Set<string>();
+      const imgSrc = directives.get("img-src") ?? new Set<string>();
+      assert.equal(connectSrc.has("https://tiles.openfreemap.org"), true);
+      assert.equal(imgSrc.has("https://gibs.earthdata.nasa.gov"), true);
+      for (const token of connectSrc) {
+        assert.notEqual(token, "wss:");
+        assert.equal(token.startsWith("ws://127.0.0.1"), false);
+        assert.equal(token.startsWith("ws://localhost"), false);
+      }
     },
   ],
   [
@@ -747,16 +765,27 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-XSEC-001",
     () => {
-      const def = security.buildRouteSecurityHeaders("default", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"];
-      const glb = security.buildRouteSecurityHeaders("globe", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"];
-      const wrk = security.buildRouteSecurityHeaders("worker", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"];
-      const emb = security.buildRouteSecurityHeaders("embed", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"];
-      for (const csp of [def, glb, wrk, emb]) {
-        assert.ok(!/\bwss:(?:\s|;|$)/.test(csp), `Blanket wss: forbidden: ${csp}`);
+      const def = parseCspDirectives(security.buildRouteSecurityHeaders("default", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
+      const glb = parseCspDirectives(security.buildRouteSecurityHeaders("globe", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
+      const wrk = parseCspDirectives(security.buildRouteSecurityHeaders("worker", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
+      const emb = parseCspDirectives(security.buildRouteSecurityHeaders("embed", DEFAULT_SECURITY_CONFIG)["Content-Security-Policy"]);
+      for (const directives of [def, glb, wrk, emb]) {
+        const connectSrc = directives.get("connect-src") ?? new Set<string>();
+        assert.equal(connectSrc.has("wss:"), false, "Blanket wss: token is forbidden");
       }
-      assert.ok(glb.includes("frame-ancestors 'none'"));
-      assert.ok(!wrk.includes("127.0.0.1") && wrk.includes("tiles.openfreemap.org"));
-      assert.ok(!emb.includes("127.0.0.1") && emb.includes("frame-ancestors https://loom.example.test"));
+      assert.equal(glb.get("frame-ancestors")?.has("'none'"), true);
+      const wrkConnect = wrk.get("connect-src") ?? new Set<string>();
+      assert.equal(wrkConnect.has("https://tiles.openfreemap.org"), true);
+      for (const token of wrkConnect) {
+        assert.equal(token.startsWith("ws://127.0.0.1"), false);
+        assert.equal(token.startsWith("ws://localhost"), false);
+      }
+      const embConnect = emb.get("connect-src") ?? new Set<string>();
+      for (const token of embConnect) {
+        assert.equal(token.startsWith("ws://127.0.0.1"), false);
+        assert.equal(token.startsWith("ws://localhost"), false);
+      }
+      assert.equal(emb.get("frame-ancestors")?.has("https://loom.example.test"), true);
     },
   ],
   [

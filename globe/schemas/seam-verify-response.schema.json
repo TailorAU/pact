@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/seam-verify-response.schema.json",
+  "title": "PACT Globe Seam Verification Response",
+  "description": "Response envelope for POST /api/v1/pact/seams/verify. Verified responses return verified=true with canonical non-wildcard refs; proof failures return a PACT §A.1 error envelope.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["verified", "seam_id", "local_loom_ref", "local_fabric_ref", "remote_loom_ref", "remote_fabric_ref", "verified_at"],
+      "properties": {
+        "verified": { "const": true },
+        "seam_id": { "type": "string", "pattern": "^seam_[A-Za-z0-9._-]{4,128}$" },
+        "local_loom_ref": { "type": "string", "pattern": "^loom:[a-z0-9][a-z0-9._:-]{1,126}$" },
+        "local_fabric_ref": { "type": "string", "pattern": "^fabric:[a-z0-9][a-z0-9._:-]{1,126}$" },
+        "remote_loom_ref": { "type": "string", "pattern": "^loom:[a-z0-9][a-z0-9._:-]{1,126}$" },
+        "remote_fabric_ref": { "type": "string", "pattern": "^fabric:[a-z0-9][a-z0-9._:-]{1,126}$" },
+        "verified_at": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "$ref": "https://pact-spec.dev/schemas/v2.0/error-response.json"
+    }
+  ]
+}

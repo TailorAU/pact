@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/telemetry-envelope.schema.json",
+  "title": "PACT Globe Public Telemetry Response Envelope",
+  "description": "Uniform response contract emitted by every PublicTelemetryAdapter route under /api/globe/*.",
+  "type": "object",
+  "required": ["mode", "source", "fetchedAt", "items"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["live", "degraded", "reference"]
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "fetchedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "staleReason": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1, "maxLength": 256 }
+      ]
+    },
+    "items": {
+      "type": "array",
+      "items": {}
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "mode": { "const": "degraded" } }, "required": ["mode"] },
+      "then": {
+        "required": ["staleReason"],
+        "properties": { "staleReason": { "type": "string", "minLength": 1, "maxLength": 256 } }
+      }
+    },
+    {
+      "if": { "properties": { "mode": { "const": "live" } }, "required": ["mode"] },
+      "then": {
+        "properties": { "staleReason": { "type": "null" } }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

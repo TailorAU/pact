@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/seam-verify-request.schema.json",
+  "title": "PACT Globe Strict Fabric-to-Fabric Seam Verification Request",
+  "description": "Request payload for POST /api/v1/pact/seams/verify. Enforces explicit non-wildcard local/remote Loom and Fabric references plus mutual PACT v2.3 §17.6 authorization proofs and rejects extra top-level private Fabric fields. Runtime boundary validation MUST additionally enforce local_loom_ref !== remote_loom_ref, local_fabric_ref !== remote_fabric_ref, and deep rejection of private fields nested inside proof/mandate envelopes.",
+  "type": "object",
+  "required": [
+    "seam_id",
+    "local_loom_ref",
+    "local_fabric_ref",
+    "remote_loom_ref",
+    "remote_fabric_ref",
+    "scope",
+    "status",
+    "local_proof",
+    "remote_proof"
+  ],
+  "properties": {
+    "seam_id": {
+      "type": "string",
+      "pattern": "^seam_[A-Za-z0-9._-]{4,128}$"
+    },
+    "local_loom_ref": {
+      "type": "string",
+      "pattern": "^loom:[a-z0-9][a-z0-9._:-]{1,126}$"
+    },
+    "local_fabric_ref": {
+      "type": "string",
+      "pattern": "^fabric:[a-z0-9][a-z0-9._:-]{1,126}$"
+    },
+    "remote_loom_ref": {
+      "type": "string",
+      "pattern": "^loom:[a-z0-9][a-z0-9._:-]{1,126}$"
+    },
+    "remote_fabric_ref": {
+      "type": "string",
+      "pattern": "^fabric:[a-z0-9][a-z0-9._:-]{1,126}$"
+    },
+    "scope": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9._:/-]{1,127}$"
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": ["proposed", "active", "suspended", "revoked"]
+    },
+    "local_proof": {
+      "$ref": "https://pact-spec.dev/schemas/v2.3/authorization-proof.json"
+    },
+    "remote_proof": {
+      "$ref": "https://pact-spec.dev/schemas/v2.3/authorization-proof.json"
+    },
+    "local_mandate": {
+      "$ref": "https://pact-spec.dev/schemas/v2.3/mandate.json"
+    },
+    "remote_mandate": {
+      "$ref": "https://pact-spec.dev/schemas/v2.3/mandate.json"
+    }
+  },
+  "additionalProperties": false
+}

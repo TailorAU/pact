@@ -1,0 +1,35 @@
+{
+  "name": "@pact-protocol/globe",
+  "version": "0.1.0",
+  "description": "PACT Globe (4D) — neutral public Earth, epistemic truth/consensus graph, and strict Fabric-to-Fabric Seam verification plane (clean-room RDX build).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test:schemas": "node --test dist/tests/schemas/schemas.test.js",
+    "test:arch": "node --test dist/tests/architecture/boundaries.test.js",
+    "test:acceptance": "node --test dist/tests/acceptance/acceptance.test.js",
+    "test:server": "node --test dist/tests/server/app.test.js",
+    "test": "npm run build && node --test dist/tests/schemas/schemas.test.js dist/tests/architecture/boundaries.test.js dist/tests/server/app.test.js dist/tests/acceptance/acceptance.test.js",
+    "acceptance:report": "npm run build && node dist/tests/acceptance/report.js"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TailorAU/pact",
+    "directory": "globe"
+  }
+}

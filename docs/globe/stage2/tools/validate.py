@@ -150,7 +150,8 @@ SCANNED_EXTENSIONS = {
     ".sql",
 }
 
-SKIP_DIR_NAMES = {"__pycache__", ".git", "node_modules", ".venv", "venv"}
+SKIP_DIR_NAMES = {"__pycache__", ".git", "node_modules", "dist", ".venv", "venv"}
+LOCKFILE_INTEGRITY_RE = re.compile(r'^\s*"integrity":\s*"sha(?:256|384|512)-[A-Za-z0-9+/=]+",?\s*$')
 
 
 def make_fault(req_id: str, file_path: Path, root: Path, line: int, expected: str, actual: str) -> dict[str, Any]:
@@ -875,6 +876,7 @@ def validate_globe_stage2(
         )
 
     for scan_path in scan_files:
+        is_lockfile = scan_path.name == "package-lock.json"
         content = scan_path.read_text(encoding="utf-8", errors="ignore")
         for line_idx, line_text in enumerate(content.splitlines(), start=1):
             for secret_name, pat in SECRET_PATTERNS:
@@ -889,6 +891,8 @@ def validate_globe_stage2(
                             f"matched secret pattern {secret_name}",
                         )
                     )
+            if is_lockfile and LOCKFILE_INTEGRITY_RE.match(line_text):
+                continue
             for _, pat in deny_names:
                 if pat.search(line_text):
                     faults.append(

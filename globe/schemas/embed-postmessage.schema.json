@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/embed-postmessage.schema.json",
+  "title": "PACT Globe Sandboxed Embed postMessage Protocol",
+  "description": "Strict schema separating inbound (host -> /globe/embed via $defs/inbound) and outbound (/globe/embed -> verified parent via $defs/outbound) postMessage events.",
+  "$defs": {
+    "inbound": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "lon", "lat", "zoom"],
+          "properties": {
+            "type": { "const": "flyTo" },
+            "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+            "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+            "zoom": { "type": "number", "minimum": 0, "maximum": 18 },
+            "pitch": { "type": "number", "minimum": 0, "maximum": 85 },
+            "bearing": { "type": "number", "minimum": -180, "maximum": 360 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "entityId"],
+          "properties": {
+            "type": { "const": "selectEntity" },
+            "entityId": { "type": "string", "minLength": 1, "maxLength": 256 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "layers"],
+          "properties": {
+            "type": { "const": "setLayers" },
+            "layers": {
+              "type": "array",
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,63}$" }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "outbound": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "version"],
+          "properties": {
+            "type": { "const": "ready" },
+            "version": { "type": "string", "minLength": 1, "maxLength": 32 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "entityId"],
+          "properties": {
+            "type": { "const": "entitySelected" },
+            "entityId": { "type": "string", "minLength": 1, "maxLength": 256 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/inbound" },
+    { "$ref": "#/$defs/outbound" }
+  ]
+}

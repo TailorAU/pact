@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/globe/v1/citation-response.schema.json",
+  "title": "PACT Globe Canonical Citation Response",
+  "description": "Response envelope for GET /api/v1/pact/citations/:id used by external Loom IPactClient adapters.",
+  "type": "object",
+  "required": ["citation", "retrieved_at"],
+  "properties": {
+    "citation": {
+      "$ref": "https://pact-spec.dev/schemas/globe/v1/public-truth-item.schema.json"
+    },
+    "retrieved_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false
+}

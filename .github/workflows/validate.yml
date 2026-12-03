@@ -96,6 +96,26 @@ jobs:
             echo "All v2.3 schemas valid."
           fi
 
+      - name: Validate PACT Globe schemas (JSON Schema 2020-12 with v2.3 refs)
+        run: |
+          if [ -d globe/schemas ]; then
+            echo "Validating globe JSON schemas (draft 2020-12)..."
+            for schema in globe/schemas/*.json; do
+              echo "  Checking $schema"
+              refs=""
+              for v23 in spec/v2.3/schemas/*.json; do
+                refs="$refs -r $v23"
+              done
+              for other in globe/schemas/*.json; do
+                if [ "$other" != "$schema" ]; then
+                  refs="$refs -r $other"
+                fi
+              done
+              ajv compile -s "$schema" $refs --spec=draft2020 -c ajv-formats || exit 1
+            done
+            echo "All PACT Globe schemas valid."
+          fi
+
   check-links:
     name: Check Markdown Links
     runs-on: ubuntu-latest
@@ -163,5 +183,30 @@ jobs:
 
       - name: Run PACT Globe Stage 2 validator & cheat-tests
         run: |
-          python3 docs/globe/stage2/tools/validate.py --extra-scan docs/pact-stack-architecture.svg docs/PACT_FAMILY.md
+          python3 docs/globe/stage2/tools/validate.py --extra-scan docs/pact-stack-architecture.svg docs/PACT_FAMILY.md globe
           python3 -m unittest discover -s docs/globe/stage2/tools -p "test_*.py" -v
+
+  build-and-test-globe:
+    name: Build & Test PACT Globe (Stage 3+ Skeleton & Red-First BDD)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install, typecheck, and run Globe schema/arch/server/BDD tests
+        working-directory: globe
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run acceptance:report
+
+      - name: Syntax-check loopback Python bridge
+        run: python3 -B -m py_compile globe/bridge/__init__.py globe/bridge/policy.py globe/bridge/server.py

@@ -216,3 +216,48 @@ jobs:
         run: |
           python3 -B -m py_compile globe/bridge/__init__.py globe/bridge/policy.py globe/bridge/server.py globe/bridge/test_policy.py
           python3 -B -m unittest discover -s globe/bridge -p "test_*.py" -v
+
+      - name: Build and smoke-test hardened PACT Globe production container
+        run: |
+          set -euo pipefail
+          docker build -f globe/Dockerfile -t pact-globe:ci .
+          CID=$(docker run -d -p 127.0.0.1:18090:8090 \
+            -e PACT_LIVE_FEEDS=0 \
+            -e PACT_EMBED_FRAME_ANCESTORS=https://loom.example.test \
+            pact-globe:ci)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18090/healthz >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          test "$(docker exec "$CID" id -u)" = "1001"
+          health=$(curl -fsS http://127.0.0.1:18090/healthz)
+          grep -q '"done":40' <<< "$health"
+          globe_hdrs=$(curl -fsSI http://127.0.0.1:18090/globe)
+          grep -qi "frame-ancestors 'none'" <<< "$globe_hdrs"
+          embed_hdrs=$(curl -fsSI http://127.0.0.1:18090/globe/embed)
+          grep -qi "frame-ancestors https://loom.example.test" <<< "$embed_hdrs"
+          worker_hdrs=$(curl -fsSI http://127.0.0.1:18090/maplibre-gl-worker.js)
+          grep -qi "application/javascript" <<< "$worker_hdrs"
+          worker_body=$(curl -fsS http://127.0.0.1:18090/maplibre-gl-worker.js)
+          test "${#worker_body}" -gt 50000
+          for asset in /assets/maplibre-gl-csp.js /assets/globe-app.js /assets/globe-embed.js; do
+            asset_hdrs=$(curl -fsSI "http://127.0.0.1:18090${asset}")
+            grep -qi "application/javascript" <<< "$asset_hdrs"
+          done
+          for css_asset in /assets/maplibre-gl.css /assets/globe.css; do
+            css_hdrs=$(curl -fsSI "http://127.0.0.1:18090${css_asset}")
+            grep -qi "text/css" <<< "$css_hdrs"
+          done
+          graph=$(curl -fsS http://127.0.0.1:18090/api/globe/graph)
+          grep -q '"PACT Globe"' <<< "$graph"
+          truth=$(curl -fsS http://127.0.0.1:18090/api/v1/pact/truth)
+          grep -q '"items"' <<< "$truth"

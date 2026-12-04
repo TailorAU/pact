@@ -320,26 +320,40 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
   assert.equal(isCanonicalLoopbackHost("[localhost]"), false);
   assert.equal(isCanonicalLoopbackHost("0.0.0.0"), false);
 
-  assert.deepEqual(parseGlobeCliArgs(["--host", "[::1]", "--port=8091", "--check-only"]), {
+  assert.deepEqual(parseGlobeCliArgs(["--host", "[::1]", "--port=8091", "--check-only"], {}), {
     host: "::1",
     port: 8091,
     checkOnly: true,
     allowNonLoopback: false,
   });
 
-  assert.throws(() => parseGlobeCliArgs(["--host", "0.0.0.0"]), /Refusing non-loopback/);
-  assert.throws(() => parseGlobeCliArgs(["--host", "--check-only", "--allow-non-loopback"]), /Invalid --host/);
-  assert.throws(() => parseGlobeCliArgs(["--host", "[127.0.0.1]"]), /Invalid bracketed IPv6/);
-  assert.throws(() => parseGlobeCliArgs(["--host", "[0.0.0.0]", "--allow-non-loopback"]), /Invalid bracketed IPv6/);
-  assert.throws(() => parseGlobeCliArgs(["--port", "0"]), /Invalid --port/);
-  assert.throws(() => parseGlobeCliArgs(["--port", "08090"]), /Invalid --port/);
-  assert.throws(() => parseGlobeCliArgs(["--port", " 8090\n"]), /Invalid --port/);
-  assert.throws(() => parseGlobeCliArgs(["--port", "70000"]), /out-of-range/);
-  assert.throws(() => parseGlobeCliArgs(["--unknown-flag"]), /Unknown CLI argument/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "0.0.0.0"], {}), /Refusing non-loopback/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "--check-only", "--allow-non-loopback"], {}), /Invalid --host/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "[127.0.0.1]"], {}), /Invalid bracketed IPv6/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "[0.0.0.0]", "--allow-non-loopback"], {}), /Invalid bracketed IPv6/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "0"], {}), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "08090"], {}), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", " 8090\n"], {}), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "70000"], {}), /out-of-range/);
+  assert.throws(() => parseGlobeCliArgs(["--unknown-flag"], {}), /Unknown CLI argument/);
 
-  const explicitBind = parseGlobeCliArgs(["--host", "0.0.0.0", "--allow-non-loopback", "--port", "8080"]);
+  const explicitBind = parseGlobeCliArgs(["--host", "0.0.0.0", "--allow-non-loopback", "--port", "8080"], {});
   assert.equal(explicitBind.host, "0.0.0.0");
   assert.equal(explicitBind.allowNonLoopback, true);
+
+  // PORT environment variable fallback when --port is omitted; explicit --port takes precedence
+  assert.equal(parseGlobeCliArgs(["--check-only"], {}).port, 8090);
+  assert.equal(parseGlobeCliArgs(["--check-only"], { PORT: "" }).port, 8090);
+  assert.equal(parseGlobeCliArgs(["--check-only"], { PORT: "3000" }).port, 3000);
+  assert.equal(parseGlobeCliArgs(["--check-only"], { PORT: "65535" }).port, 65535);
+  assert.equal(parseGlobeCliArgs(["--check-only", "--port", "8095"], { PORT: "3000" }).port, 8095);
+  assert.equal(parseGlobeCliArgs(["--check-only", "--port", "8095"], { PORT: "invalid" }).port, 8095);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "   " }), /Invalid PORT/);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "8090abc" }), /Invalid PORT/);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "-1" }), /Invalid PORT/);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "0" }), /Invalid PORT/);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "65536" }), /out-of-range/);
+  assert.throws(() => parseGlobeCliArgs(["--check-only"], { PORT: "70000" }), /out-of-range/);
 
   const envCfg = loadSecurityConfigFromEnv({
     PACT_EMBED_FRAME_ANCESTORS: "https://loom.example.test, https://partner.example.test",
@@ -349,12 +363,15 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
     "https://partner.example.test",
   ]);
 
-  // Subprocess verification of compiled CLI entrypoint (including effective embed ancestor count)
+  // Subprocess verification of compiled CLI entrypoint (including effective embed ancestor count & PORT env)
   const cliScript = path.join(GLOBE_PACKAGE_ROOT, "dist", "src", "server", "cli.js");
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete cleanEnv["PORT"];
+
   const okRun = spawnSync(process.execPath, [cliScript, "--check-only", "--port", "8090"], {
     encoding: "utf8",
     env: {
-      ...process.env,
+      ...cleanEnv,
       PACT_EMBED_FRAME_ANCESTORS: "https://loom.example.test, http://insecure.example.test, *",
     },
   });
@@ -362,14 +379,25 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
   const verdict = JSON.parse(okRun.stdout.trim()) as {
     status: string;
     checkOnly: boolean;
+    port: number;
     embedFrameAncestorsCount: number;
   };
   assert.equal(verdict.status, "ok");
   assert.equal(verdict.checkOnly, true);
+  assert.equal(verdict.port, 8090);
   assert.equal(verdict.embedFrameAncestorsCount, 1);
+
+  const envPortRun = spawnSync(process.execPath, [cliScript, "--check-only"], {
+    encoding: "utf8",
+    env: { ...cleanEnv, PORT: "9092" },
+  });
+  assert.equal(envPortRun.status, 0, `Expected PORT env CLI exit 0, stderr=${envPortRun.stderr}`);
+  const envPortVerdict = JSON.parse(envPortRun.stdout.trim()) as { port: number };
+  assert.equal(envPortVerdict.port, 9092);
 
   const badHostRun = spawnSync(process.execPath, [cliScript, "--host", "0.0.0.0", "--check-only"], {
     encoding: "utf8",
+    env: cleanEnv,
   });
   assert.equal(badHostRun.status, 2);
   assert.match(badHostRun.stderr, /Refusing non-loopback/);

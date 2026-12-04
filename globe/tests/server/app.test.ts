@@ -18,18 +18,14 @@ import { getCompiledPactSchema } from "../../src/slices/pact/index.js";
 import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
 function assertExternalScriptsOnly(html: string, expectedSrcs: readonly string[]): void {
-  assert.doesNotMatch(html, /<style\b/i);
-  const foundSrcs: string[] = [];
-  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-    const attrs = match[1] ?? "";
-    const body = (match[2] ?? "").trim();
-    assert.equal(body, "", `Inline script body forbidden: ${body}`);
-    const srcMatch = /(?:^|\s)src="(\/assets\/[a-z0-9.-]+\.js)"/.exec(attrs);
-    assert.ok(srcMatch?.[1], `Script tag must carry allow-listed /assets/*.js src attribute: ${attrs}`);
-    foundSrcs.push(srcMatch[1]);
-  }
-  assert.equal([...html.matchAll(/<script\b/gi)].length, foundSrcs.length, "Unclosed or unmatched <script> tag forbidden");
-  assert.deepEqual(foundSrcs, [...expectedSrcs]);
+  const lower = html.toLowerCase();
+  assert.equal(lower.includes("<style"), false, "Inline <style> tags are forbidden");
+  const expectedLines = expectedSrcs.map((src) => `<script src="${src}" defer></script>`);
+  const scriptLines = html
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.toLowerCase().includes("<script") || line.toLowerCase().includes("</script"));
+  assert.deepEqual(scriptLines, expectedLines);
 }
 
 test("classifyRouteSecurityTier maps exact four security tiers without leaking on multi-slash 404 paths", () => {

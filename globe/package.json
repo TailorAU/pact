@@ -10,8 +10,9 @@
   },
   "scripts": {
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build:client": "node tools/build-client.mjs",
+    "build": "tsc && tsc -p tsconfig.client.json --noEmit && npm run build:client",
     "start": "npm run build && node dist/src/server/cli.js",
     "test:gates": "node --test dist/tests/gates/csp-gate.test.js dist/tests/gates/privacy-gate.test.js dist/tests/gates/pact25-gate.test.js dist/tests/gates/seam-gate.test.js dist/tests/gates/hygiene-gate.test.js",
     "test:slices": "node --test dist/tests/slices/graph.test.js dist/tests/slices/map-and-security.test.js dist/tests/slices/feeds.test.js dist/tests/slices/pact.test.js dist/tests/slices/teleop.test.js dist/tests/slices/ux.test.js",
@@ -25,10 +26,12 @@
   },
   "dependencies": {
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1"
+    "ajv-formats": "^3.0.1",
+    "maplibre-gl": "^5.24.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "^0.25.12",
     "typescript": "^5.7.0"
   },
   "repository": {

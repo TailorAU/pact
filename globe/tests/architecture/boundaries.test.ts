@@ -124,9 +124,11 @@ test("Architecture boundary: loopback teleop bridge CLI enforces canonical loopb
   assert.equal(badPort.status, 2);
   assert.match(badPort.stderr, /Refusing out-of-range port/);
 
-  // Valid case/IPv6 loopback forms pass host validation (exiting 1 for Stage 3 skeleton, NOT 2).
+  // Valid case/IPv6 loopback forms pass host validation under --check-only (exiting 0, NOT 2).
   for (const validHost of ["LOCALHOST", "[::1]", "127.0.0.1"]) {
-    const okHost = spawnSync(pythonBin, ["-B", serverScript, "--host", validHost, "--port", "8765"], { encoding: "utf8" });
-    assert.equal(okHost.status, 1, `Expected Stage 3 skeleton exit 1 for valid loopback '${validHost}', got ${okHost.status}`);
+    const okHost = spawnSync(pythonBin, ["-B", serverScript, "--host", validHost, "--port", "8765", "--check-only"], {
+      encoding: "utf8",
+    });
+    assert.equal(okHost.status, 0, `Expected exit 0 for valid loopback '${validHost}', got ${okHost.status}: ${okHost.stderr}`);
   }
 });

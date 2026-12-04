@@ -2,9 +2,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { NotImplementedSliceError } from "../../ports/errors.js";
-import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../../ports/security-policy.js";
 import type { GateFaultPacket } from "../../gates/fault-packet.js";
+export {
+  buildRouteSecurityHeaders,
+  validateExternalEntityUrl,
+  validateLocalCameraUrl,
+  validateRadarHostUrl,
+} from "./csp-and-urls.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GLOBE_PACKAGE_ROOT =
@@ -21,13 +25,6 @@ export interface HygieneGateOptions {
   readonly requireNamesFile?: boolean;
   /** Internal test hook for cheat-testing fail-closed stdout parsing. */
   readonly validatorScriptOverride?: string;
-}
-
-export function buildRouteSecurityHeaders(
-  _tier: RouteSecurityTier,
-  _config: SecurityPolicyConfig,
-): RouteHeaderMap {
-  throw new NotImplementedSliceError("REQ-PG-XSEC-001", "slices/security/route-csp");
 }
 
 function makeHygieneFault(file: string, expected: string, actual: string): GateFaultPacket {
@@ -218,16 +215,4 @@ export async function runPublicMitHygieneGate(
   }
 
   return { passed: false, faults };
-}
-
-export function validateExternalEntityUrl(_candidateUrl: string): boolean {
-  throw new NotImplementedSliceError("REQ-PG-XSEC-003", "slices/security/url-validators");
-}
-
-export function validateLocalCameraUrl(_candidateUrl: string): boolean {
-  throw new NotImplementedSliceError("REQ-PG-XSEC-003", "slices/security/url-validators");
-}
-
-export function validateRadarHostUrl(_candidateUrl: string, _allowedHosts: readonly string[]): boolean {
-  throw new NotImplementedSliceError("REQ-PG-XSEC-003", "slices/security/url-validators");
 }

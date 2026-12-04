@@ -49,6 +49,7 @@ async function main() {
     "dist/tests/schemas/schemas.test.js",
     "dist/tests/architecture/boundaries.test.js",
     "dist/tests/server/app.test.js",
+    "dist/tests/server/live-feeds.test.js",
     "dist/tests/acceptance/acceptance.test.js",
   ];
 

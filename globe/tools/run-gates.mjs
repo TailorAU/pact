@@ -44,6 +44,7 @@ async function main() {
     "dist/tests/slices/map-and-security.test.js",
     "dist/tests/slices/feeds.test.js",
     "dist/tests/slices/pact.test.js",
+    "dist/tests/slices/teleop.test.js",
     "dist/tests/schemas/schemas.test.js",
     "dist/tests/architecture/boundaries.test.js",
     "dist/tests/server/app.test.js",

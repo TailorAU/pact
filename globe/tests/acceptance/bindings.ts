@@ -677,7 +677,10 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
           robotId: "unitree-h1-01",
           expiresAtMs: now + 60_000,
           humanAttested: true,
-          authorizationProof: makeFreshSampleAuthProof(now),
+          authorizationProof: {
+            ...makeFreshSampleAuthProof(now),
+            scope: "pact.apply.teleop:unitree-h1-01",
+          },
           maxVxMps: 0.3,
           geofenceRadiusM: 50,
         },

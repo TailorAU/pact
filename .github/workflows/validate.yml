@@ -212,5 +212,7 @@ jobs:
           npm run gates
           npm run acceptance:report
 
-      - name: Syntax-check loopback Python bridge
-        run: python3 -B -m py_compile globe/bridge/__init__.py globe/bridge/policy.py globe/bridge/server.py
+      - name: Syntax-check and unit-test loopback Python bridge
+        run: |
+          python3 -B -m py_compile globe/bridge/__init__.py globe/bridge/policy.py globe/bridge/server.py globe/bridge/test_policy.py
+          python3 -B -m unittest discover -s globe/bridge -p "test_*.py" -v

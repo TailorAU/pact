@@ -167,8 +167,18 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
 
     const graphAu = await fetch(`${base}/api/globe/graph?jurisdiction=AU&asOf=2000-01-01T00:00:00Z`);
     assert.equal(graphAu.status, 200);
-    const graphAuJson = (await graphAu.json()) as { snapshot: { visibleNodeCount: number } };
-    assert.equal(graphAuJson.snapshot.visibleNodeCount, 1);
+    const graphAuJson = (await graphAu.json()) as {
+      snapshot: { visibleNodeCount: number };
+      edges: readonly unknown[];
+      metadata: Record<string, { title: string }>;
+    };
+    assert.equal(graphAuJson.snapshot.visibleNodeCount, 2);
+    assert.equal(Object.keys(graphAuJson.metadata).length, 2);
+
+    const graphAuEarly = await fetch(`${base}/api/globe/graph?jurisdiction=AU&asOf=1999-01-01T00:00:00Z`);
+    assert.equal(graphAuEarly.status, 200);
+    const graphAuEarlyJson = (await graphAuEarly.json()) as { snapshot: { visibleNodeCount: number } };
+    assert.equal(graphAuEarlyJson.snapshot.visibleNodeCount, 1);
 
     const graphUniversal = await fetch(`${base}/api/globe/graph?jurisdiction=UNIVERSAL`);
     assert.equal(graphUniversal.status, 200);

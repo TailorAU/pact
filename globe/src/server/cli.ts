@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { SecurityPolicyConfig } from "../ports/security-policy.js";
 import { buildRouteSecurityHeaders } from "../slices/security/index.js";
 import { createGlobeServer } from "./app.js";
+import { createLiveTelemetryHandlers } from "./live-feeds.js";
 
 const STRICT_PORT_RE = /^[1-9]\d{0,4}$/;
 const CONTROL_OR_WS_RE = /[\u0000-\u0020\u007f]/;
@@ -147,7 +148,12 @@ if (isMainModule()) {
   try {
     const parsed = parseGlobeCliArgs(process.argv.slice(2));
     const securityConfig = loadSecurityConfigFromEnv(process.env);
-    const server = createGlobeServer({ securityConfig });
+    const liveFeedsEnv = (process.env["PACT_LIVE_FEEDS"] ?? "").trim().toLowerCase();
+    const liveFeedsEnabled = liveFeedsEnv !== "0" && liveFeedsEnv !== "false";
+    const server = createGlobeServer({
+      securityConfig,
+      ...(liveFeedsEnabled ? { telemetryHandlers: createLiveTelemetryHandlers() } : {}),
+    });
 
     if (parsed.checkOnly) {
       console.log(
@@ -156,6 +162,7 @@ if (isMainModule()) {
           checkOnly: true,
           host: parsed.host,
           port: parsed.port,
+          liveFeedsEnabled,
           embedFrameAncestorsCount: countEffectiveEmbedFrameAncestors(securityConfig),
         }),
       );

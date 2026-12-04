@@ -1,5 +1,4 @@
 import http from "node:http";
-import type { EpistemicRecordInput } from "../ports/epistemic-graph.js";
 import type { PublicTruthItem } from "../ports/pact-client.js";
 import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../ports/security-policy.js";
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
@@ -7,7 +6,6 @@ import {
   filterEpistemicSnapshot,
   getNeutralStackTerminology,
   parseEffectiveTimestampMs,
-  projectEpistemicGraph4D,
 } from "../slices/graph/index.js";
 import {
   getPublicCitationEndpoint,
@@ -16,6 +14,12 @@ import {
   verifySeamManifestEndpoint,
 } from "../slices/pact/index.js";
 import { buildRouteSecurityHeaders } from "../slices/security/index.js";
+import {
+  buildVisibleGraphEdges,
+  PROJECTED_REFERENCE_GRAPH,
+  REFERENCE_EPISTEMIC_EDGES,
+  REFERENCE_EPISTEMIC_METADATA,
+} from "./reference-graph.js";
 
 export const GLOBE_TELEMETRY_FEEDS = [
   "flights",
@@ -31,7 +35,7 @@ export type GlobeTelemetryFeedName = (typeof GLOBE_TELEMETRY_FEEDS)[number];
 export interface GlobeServerOptions {
   readonly securityConfig: SecurityPolicyConfig;
   readonly telemetryHandlers?: Partial<
-    Record<GlobeTelemetryFeedName, (url: URL) => Promise<TelemetryEnvelope<unknown>>>
+    Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>>
   >;
 }
 
@@ -44,51 +48,6 @@ const MAX_JSON_BODY_BYTES = 64 * 1024;
 const CITATION_PREFIX = "/api/v1/pact/citations/";
 const GLOBE_FEED_PREFIX = "/api/globe/";
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
-
-const REFERENCE_EPISTEMIC_RECORDS: readonly EpistemicRecordInput[] = [
-  {
-    id: "urn:pact:axiom:conservation-of-authority",
-    kind: "axiom",
-    title: "PACT Universal Axiom — Human Authority Preserved",
-    jurisdiction: "UNIVERSAL",
-    epistemicTier: "convention",
-    consensusState: "verified",
-    effectiveAt: "2026-01-01T00:00:00Z",
-    dependsOn: [],
-    isStaticFixture: true,
-  },
-  {
-    id: "urn:pact:legislation:au:epbc-1999-ref",
-    kind: "legislation",
-    title: "Environment Protection and Biodiversity Conservation Act 1999 (Reference)",
-    jurisdiction: "AU",
-    epistemicTier: "institutional",
-    consensusState: "verified",
-    effectiveAt: "1999-07-16T00:00:00Z",
-    dependsOn: [],
-    isStaticFixture: true,
-    authorityHint: "Federal Parliament of Australia",
-  },
-  {
-    id: "urn:pact:standard:iso-27001-ref",
-    kind: "standard",
-    title: "ISO/IEC 27001 Information Security Reference",
-    jurisdiction: "INTL",
-    epistemicTier: "institutional",
-    consensusState: "aligned",
-    effectiveAt: "2022-10-25T00:00:00Z",
-    dependsOn: ["urn:pact:axiom:conservation-of-authority"],
-    isStaticFixture: true,
-    authorityHint: "ISO",
-  },
-];
-
-const REFERENCE_EPISTEMIC_EDGES: readonly { readonly from: string; readonly to: string }[] =
-  REFERENCE_EPISTEMIC_RECORDS.flatMap((rec) =>
-    rec.dependsOn.map((parentId) => ({ from: parentId, to: rec.id })),
-  );
-
-const PROJECTED_REFERENCE_GRAPH = projectEpistemicGraph4D(REFERENCE_EPISTEMIC_RECORDS);
 
 const LANDING_HTML = `<!doctype html>
 <html lang="en">
@@ -534,6 +493,20 @@ async function handleRequest(
       ...(jurisdiction !== undefined ? { jurisdiction } : {}),
       maxEffectiveTimestampMs,
     });
+    const visibleIds = new Set<string>([
+      ...snapshot.groundNodes.map((n) => n.id),
+      ...snapshot.universalAxioms.map((n) => n.id),
+    ]);
+    const edges = buildVisibleGraphEdges(visibleIds);
+    const metadata: Record<string, (typeof REFERENCE_EPISTEMIC_METADATA)[string]> = {};
+    for (const id of visibleIds) {
+      if (Object.hasOwn(REFERENCE_EPISTEMIC_METADATA, id)) {
+        const meta = REFERENCE_EPISTEMIC_METADATA[id];
+        if (meta) {
+          metadata[id] = meta;
+        }
+      }
+    }
     sendJson(
       req,
       res,
@@ -543,6 +516,8 @@ async function handleRequest(
         fetchedAt: new Date().toISOString(),
         terminology: getNeutralStackTerminology(),
         snapshot,
+        edges,
+        metadata,
       },
       { ...secHeaders, "Cache-Control": "no-store" },
     );
@@ -563,8 +538,18 @@ async function handleRequest(
       const handler = options.telemetryHandlers?.[feedName];
       let serializedEnvelope: string;
       if (handler) {
+        const reqAbort = new AbortController();
+        const onClose = (): void => {
+          if (!res.writableFinished) {
+            reqAbort.abort(new Error("client disconnected"));
+          }
+        };
+        res.once("close", onClose);
+        if (res.destroyed && !res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
         try {
-          const sanitized = sanitizeTelemetryEnvelope(feedName, await handler(url));
+          const sanitized = sanitizeTelemetryEnvelope(feedName, await handler(url, reqAbort.signal));
           serializedEnvelope = JSON.stringify(sanitized);
         } catch {
           serializedEnvelope = JSON.stringify({
@@ -574,6 +559,8 @@ async function handleRequest(
             staleReason: "upstream_unavailable",
             items: [],
           });
+        } finally {
+          res.off("close", onClose);
         }
       } else {
         serializedEnvelope = JSON.stringify({

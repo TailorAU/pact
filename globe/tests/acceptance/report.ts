@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   console.log(
     JSON.stringify(
       {
-        stage: 4,
+        stage: 5,
         featureHashesValid: hashCheck.ok,
         verifiedFeatureFiles: hashCheck.verifiedFiles,
         ...summary,

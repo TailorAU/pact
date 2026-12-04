@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Unified Stage 4 Gate Runner for PACT Globe (TailorAU/pact).
+ * Unified Stage 4 & Stage 5 Gate Runner for PACT Globe (TailorAU/pact).
  * Executes:
  *   1. Public MIT Hygiene Gate (REQ-PG-XSEC-002 via docs/globe/stage2/tools/validate.py)
  *   2. Stage 4 Cheat-Tested Security, Privacy, PACT §25, Seam & Hygiene Gate Suites
- *   3. Stage 3 Schema, Architecture Boundary, Server & Red-First BDD Acceptance Suites
+ *   3. Stage 5 Implemented Vertical-Slice Unit Tests + Stage 3 Schema/Arch/Server/BDD Suites
  * Emits structured JSON verdict (or exact JSON fault packets on failure) and exits non-zero on any fault.
  */
 
@@ -40,6 +40,7 @@ async function main() {
     "dist/tests/gates/pact25-gate.test.js",
     "dist/tests/gates/seam-gate.test.js",
     "dist/tests/gates/hygiene-gate.test.js",
+    "dist/tests/slices/graph.test.js",
     "dist/tests/schemas/schemas.test.js",
     "dist/tests/architecture/boundaries.test.js",
     "dist/tests/server/app.test.js",
@@ -56,7 +57,7 @@ async function main() {
       req_id: "STAGE4-GATES",
       file: "globe/tools/run-gates.mjs",
       line: 1,
-      expected: "all Stage 3 & Stage 4 test and cheat-test suites pass",
+      expected: "all Stage 3, Stage 4, and Stage 5 slice test and gate suites pass",
       actual: rawOutput.slice(-600),
     });
   }
@@ -128,7 +129,7 @@ async function main() {
   console.log(
     JSON.stringify({
       status: "ok",
-      stage: 4,
+      stage: 5,
       verifiedFeatureFiles: hashCheck.verifiedFiles,
       totalRequirements: summary.total,
       doneRequirements: summary.donePassed,

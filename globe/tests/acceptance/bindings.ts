@@ -46,6 +46,7 @@ const SAMPLE_VALID_AUTH_PROOF = {
 
 function sampleNode(overrides: Partial<ProjectedNode4D> & Pick<ProjectedNode4D, "id">): ProjectedNode4D {
   return {
+    jurisdiction: "AU",
     x: 149.13,
     y: -35.28,
     z: 0,
@@ -139,11 +140,39 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-GRAPH-003",
     () => {
-      const partitioned = graph.partitionGroundAndUniversalAxioms([
-        sampleNode({ id: "const-c", x: null, y: null, placeless: true, badge: "verified" }),
-        sampleNode({ id: "compact-tri", x: null, y: null, placeless: true, badge: "aligned" }),
-        sampleNode({ id: "statute-au", x: 149.13, y: -35.28, placeless: false, badge: "verified" }),
+      const projected = graph.projectEpistemicGraph4D([
+        {
+          id: "const-c",
+          kind: "axiom",
+          title: "Speed of light constant (BIPM 1983)",
+          jurisdiction: "UNIV",
+          epistemicTier: "empirical",
+          consensusState: "verified",
+          effectiveAt: "1983-10-21",
+          dependsOn: [],
+        },
+        {
+          id: "compact-tri",
+          kind: "compact",
+          title: "Trilateral Cooperation Compact",
+          jurisdiction: "INTL",
+          epistemicTier: "policy",
+          consensusState: "aligned",
+          effectiveAt: "2024-01-01",
+          dependsOn: [],
+        },
+        {
+          id: "statute-au",
+          kind: "legislation",
+          title: "Public Energy Disclosure Act",
+          jurisdiction: "AU",
+          epistemicTier: "institutional",
+          consensusState: "verified",
+          effectiveAt: "2022-07-01",
+          dependsOn: [],
+        },
       ]);
+      const partitioned = graph.partitionGroundAndUniversalAxioms(projected);
       assert.deepEqual(
         partitioned.ground.map((n) => n.id),
         ["statute-au"],
@@ -157,24 +186,76 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-GRAPH-004",
     () => {
-      const nodes: readonly ProjectedNode4D[] = [
-        sampleNode({ id: "static-ref", badge: "reference", effectiveTimestampMs: Date.UTC(2020, 0, 1) }),
-        sampleNode({ id: "contested-1", badge: "contested", dashedEdge: true, effectiveTimestampMs: Date.UTC(2025, 5, 1) }),
-        sampleNode({ id: "future-1", badge: "verified", effectiveTimestampMs: Date.UTC(2027, 0, 1) }),
-      ];
+      const projected = graph.projectEpistemicGraph4D([
+        {
+          id: "static-ref",
+          kind: "legislation",
+          title: "Seeded Static Reference Act",
+          jurisdiction: "AU",
+          epistemicTier: "institutional",
+          consensusState: "verified",
+          effectiveAt: "2020-01-01",
+          dependsOn: [],
+          isStaticFixture: true,
+        },
+        {
+          id: "contested-1",
+          kind: "claim",
+          title: "Contested Interpretive Claim",
+          jurisdiction: "AU",
+          epistemicTier: "interpretive",
+          consensusState: "contested",
+          effectiveAt: "2025-06-01",
+          dependsOn: ["static-ref"],
+        },
+        {
+          id: "proposed-conj",
+          kind: "claim",
+          title: "Proposed Conjecture",
+          jurisdiction: "AU",
+          epistemicTier: "conjecture",
+          consensusState: "proposed",
+          effectiveAt: "2025-07-01",
+          dependsOn: [],
+        },
+        {
+          id: "future-1",
+          kind: "claim",
+          title: "Future Claim",
+          jurisdiction: "AU",
+          epistemicTier: "empirical",
+          consensusState: "verified",
+          effectiveAt: "2027-01-01",
+          dependsOn: ["contested-1"],
+        },
+        {
+          id: "us-other",
+          kind: "legislation",
+          title: "US Statute",
+          jurisdiction: "US",
+          epistemicTier: "institutional",
+          consensusState: "verified",
+          effectiveAt: "2024-01-01",
+          dependsOn: [],
+        },
+      ]);
       const edges = [
         { from: "contested-1", to: "static-ref" },
         { from: "future-1", to: "contested-1" },
+        { from: "us-other", to: "static-ref" },
       ];
-      const snap = graph.filterEpistemicSnapshot(nodes, edges, {
+      const snap = graph.filterEpistemicSnapshot(projected, edges, {
         jurisdiction: "AU",
         maxEffectiveTimestampMs: Date.UTC(2026, 0, 1),
       });
-      assert.equal(snap.visibleNodeCount, 2);
+      assert.equal(snap.visibleNodeCount, 3);
       assert.equal(snap.visibleEdgeCount, 1);
       const staticNode = snap.groundNodes.find((n) => n.id === "static-ref");
-      assert.ok(staticNode);
-      assert.notEqual(staticNode.badge, "verified");
+      const proposedNode = snap.groundNodes.find((n) => n.id === "proposed-conj");
+      assert.ok(staticNode && proposedNode);
+      assert.equal(staticNode.badge, "reference");
+      assert.equal(proposedNode.badge, "proposed");
+      assert.equal(proposedNode.epistemicTier, "conjecture");
     },
   ],
   [

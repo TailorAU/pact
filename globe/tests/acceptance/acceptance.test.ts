@@ -42,12 +42,16 @@ test("Wired red-first BDD harness binds all 40 Stage 2 scenarios with 0 XPASS, 0
   assert.equal(summary.donePassed + summary.redPendingCount, 40);
 });
 
-test("Harness cheat-test: claiming an unimplemented requirement as done fails the run", async () => {
+test("Harness cheat-test: claiming a failing requirement as done fails the run", async () => {
   const scenarios = loadStage2Scenarios();
-  const fakeDone = new Set<string>(["REQ-PG-GRAPH-001"]);
-  const summary = await runAcceptanceSuite(scenarios, STAGE2_SCENARIO_BINDINGS, fakeDone);
-  assert.equal(summary.doneFailed.length, 1);
-  assert.equal(summary.doneFailed[0]?.reqId, "REQ-PG-GRAPH-001");
+  const targetId = scenarios[0]!.reqId;
+  const sabotagedBindings = new Map(STAGE2_SCENARIO_BINDINGS);
+  sabotagedBindings.set(targetId, () => {
+    throw new Error("deliberate failure on claimed done requirement");
+  });
+  const fakeDone = new Set<string>([...loadDoneRequirements(), targetId]);
+  const summary = await runAcceptanceSuite(scenarios, sabotagedBindings, fakeDone);
+  assert.ok(summary.doneFailed.some((f) => f.reqId === targetId));
 });
 
 test("Harness cheat-test: unknown or typo REQ IDs in done-reqs.txt are caught and missing file fails closed", async () => {
@@ -61,13 +65,14 @@ test("Harness cheat-test: unknown or typo REQ IDs in done-reqs.txt are caught an
 
 test("Harness cheat-test: a vacuous passing stub on an unlisted requirement is caught as XPASS", async () => {
   const scenarios = loadStage2Scenarios();
-  const doneReqs = loadDoneRequirements();
+  const targetId = scenarios[0]!.reqId;
+  const doneWithoutTarget = new Set<string>([...loadDoneRequirements()].filter((id) => id !== targetId));
   const sabotagedBindings = new Map(STAGE2_SCENARIO_BINDINGS);
-  sabotagedBindings.set("REQ-PG-GRAPH-001", () => {
-    // Deliberate vacuous pass without implementing the requirement
+  sabotagedBindings.set(targetId, () => {
+    // Deliberate vacuous pass while requirement is NOT listed in done-reqs.txt
   });
-  const summary = await runAcceptanceSuite(scenarios, sabotagedBindings, doneReqs);
-  assert.deepEqual(summary.unexpectedXpass, ["REQ-PG-GRAPH-001"]);
+  const summary = await runAcceptanceSuite(scenarios, sabotagedBindings, doneWithoutTarget);
+  assert.deepEqual(summary.unexpectedXpass, [targetId]);
 });
 
 test("Harness cheat-test: loadStage2Scenarios rejects stacked, duplicate, or malformed @REQ-PG-* tags and empty Scenario Outline", () => {

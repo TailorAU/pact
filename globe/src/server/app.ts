@@ -1,4 +1,7 @@
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { PublicTruthItem } from "../ports/pact-client.js";
 import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../ports/security-policy.js";
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
@@ -48,6 +51,110 @@ const MAX_JSON_BODY_BYTES = 64 * 1024;
 const CITATION_PREFIX = "/api/v1/pact/citations/";
 const GLOBE_FEED_PREFIX = "/api/globe/";
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const GLOBE_PACKAGE_ROOT =
+  path.basename(path.resolve(THIS_DIR, "..", "..")) === "dist"
+    ? path.resolve(THIS_DIR, "..", "..", "..")
+    : path.resolve(THIS_DIR, "..", "..");
+const CLIENT_ASSETS_DIR = path.join(GLOBE_PACKAGE_ROOT, "dist", "client");
+
+interface StaticAssetSpec {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly cacheControl: string;
+}
+
+const STATIC_ASSET_ALLOWLIST: ReadonlyMap<string, StaticAssetSpec> = new Map([
+  [
+    "/maplibre-gl-worker.js",
+    {
+      filename: "maplibre-gl-worker.js",
+      contentType: "application/javascript; charset=utf-8",
+      cacheControl: "public, max-age=3600",
+    },
+  ],
+  [
+    "/assets/maplibre-gl-csp.js",
+    {
+      filename: "maplibre-gl-csp.js",
+      contentType: "application/javascript; charset=utf-8",
+      cacheControl: "public, max-age=3600",
+    },
+  ],
+  [
+    "/assets/maplibre-gl.css",
+    {
+      filename: "maplibre-gl.css",
+      contentType: "text/css; charset=utf-8",
+      cacheControl: "public, max-age=3600",
+    },
+  ],
+  [
+    "/assets/globe.css",
+    {
+      filename: "globe.css",
+      contentType: "text/css; charset=utf-8",
+      cacheControl: "public, max-age=300",
+    },
+  ],
+  [
+    "/assets/globe-app.js",
+    {
+      filename: "globe-app.js",
+      contentType: "application/javascript; charset=utf-8",
+      cacheControl: "public, max-age=300",
+    },
+  ],
+  [
+    "/assets/globe-embed.js",
+    {
+      filename: "globe-embed.js",
+      contentType: "application/javascript; charset=utf-8",
+      cacheControl: "public, max-age=300",
+    },
+  ],
+]);
+
+function loadStaticClientAsset(
+  spec: StaticAssetSpec,
+  assetCache: Map<string, Buffer>,
+): Buffer | null {
+  const cached = assetCache.get(spec.filename);
+  if (cached) {
+    return cached;
+  }
+  const fullPath = path.join(CLIENT_ASSETS_DIR, spec.filename);
+  try {
+    const data = fs.readFileSync(fullPath);
+    assetCache.set(spec.filename, data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/'/g, "&#39;");
+}
+
+function extractSanitizedEmbedOrigins(embedHeaders: RouteHeaderMap): string {
+  const csp = embedHeaders["Content-Security-Policy"];
+  for (const directive of csp.split(";")) {
+    const tokens = directive.trim().split(/\s+/).filter(Boolean);
+    if (tokens[0] === "frame-ancestors") {
+      return tokens
+        .slice(1)
+        .filter((t) => t !== "'none'")
+        .join(",");
+    }
+  }
+  return "";
+}
 
 const LANDING_HTML = `<!doctype html>
 <html lang="en">
@@ -74,37 +181,47 @@ const LANDING_HTML = `<!doctype html>
 </html>
 `;
 
-const GLOBE_SHELL_HTML = `<!doctype html>
+const GLOBE_PAGE_HTML = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PACT Globe (4D)</title>
+  <link rel="stylesheet" href="/assets/maplibre-gl.css" />
+  <link rel="stylesheet" href="/assets/globe.css" />
+  <script src="/assets/maplibre-gl-csp.js" defer></script>
+  <script src="/assets/globe-app.js" defer></script>
 </head>
-<body data-surface="pact-globe" data-tier="globe">
-  <header aria-label="PACT Globe navigation">
-    <h1>PACT Globe (4D)</h1>
-    <p>Hierarchy: PACT Globe (4D) -&gt; Loom (3D) -&gt; Fabric (2D) -&gt; Thread (1D) -&gt; Strand (0D) | Seam: Fabric &lt;-&gt; Fabric</p>
-  </header>
-  <main id="pact-globe-viewport" role="application" aria-label="PACT Globe 4D spatial viewport"></main>
+<body data-surface="pact-globe" data-tier="globe" data-stack="PACT Globe (4D) -> Loom (3D) -> Fabric (2D) -> Thread (1D) -> Strand (0D) | Seam: Fabric <-> Fabric">
+  <main id="pact-globe-viewport" class="pg-viewport" role="application" aria-label="PACT Globe 4D spatial viewport"></main>
 </body>
 </html>
 `;
 
-const EMBED_SHELL_HTML = `<!doctype html>
+function renderEmbedPageHtml(embedHeaders: RouteHeaderMap): string {
+  const safeOrigins = escapeHtmlAttr(extractSanitizedEmbedOrigins(embedHeaders));
+  return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PACT Globe (4D) — Read-Only Embed</title>
+  <link rel="stylesheet" href="/assets/maplibre-gl.css" />
+  <link rel="stylesheet" href="/assets/globe.css" />
+  <script src="/assets/maplibre-gl-csp.js" defer></script>
+  <script src="/assets/globe-embed.js" defer></script>
 </head>
-<body data-surface="pact-globe-embed" data-tier="embed" data-readonly="true">
-  <main id="pact-globe-embed-viewport" role="region" aria-label="PACT Globe read-only spatial view"></main>
+<body data-surface="pact-globe-embed" data-tier="embed" data-readonly="true" data-embed-origins="${safeOrigins}">
+  <main id="pact-globe-embed-viewport" class="pg-viewport" role="region" aria-label="PACT Globe read-only spatial view"></main>
 </body>
 </html>
 `;
+}
 
-const WORKER_STUB_JS = `/* PACT Globe MapLibre WebGL worker bootstrap (tile-host-only CSP tier) */\n"use strict";\n`;
+const WORKER_FALLBACK_JS = Buffer.from(
+  '/* PACT Globe MapLibre WebGL worker fallback (run npm run build:client to populate) */\n"use strict";\n',
+  "utf8",
+);
 
 /**
  * Maps exact served route paths to their strict four-tier CSP security profile.
@@ -134,7 +251,7 @@ function sendBody(
   res: http.ServerResponse,
   statusCode: number,
   contentType: string,
-  body: string,
+  body: string | Buffer,
   headers: ResponseHeaders,
   onFinished?: () => void,
 ): void {
@@ -144,7 +261,7 @@ function sendBody(
   if (onFinished) {
     res.once("finish", onFinished);
   }
-  const byteLength = Buffer.byteLength(body, "utf8");
+  const byteLength = typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
   res.writeHead(statusCode, {
     "Content-Type": contentType,
     "Content-Length": String(byteLength),
@@ -365,6 +482,7 @@ async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   options: GlobeServerOptions,
+  assetCache: Map<string, Buffer>,
 ): Promise<void> {
   const defaultHeaders = buildRouteSecurityHeaders("default", options.securityConfig);
   const rawTarget = req.url ?? "/";
@@ -431,7 +549,7 @@ async function handleRequest(
     if (!requireGetOrHead(method, "/globe", req, res, secHeaders)) {
       return;
     }
-    sendBody(req, res, 200, "text/html; charset=utf-8", GLOBE_SHELL_HTML, {
+    sendBody(req, res, 200, "text/html; charset=utf-8", GLOBE_PAGE_HTML, {
       ...secHeaders,
       "Cache-Control": "no-store",
     });
@@ -442,21 +560,34 @@ async function handleRequest(
     if (!requireGetOrHead(method, "/globe/embed", req, res, secHeaders)) {
       return;
     }
-    sendBody(req, res, 200, "text/html; charset=utf-8", EMBED_SHELL_HTML, {
+    sendBody(req, res, 200, "text/html; charset=utf-8", renderEmbedPageHtml(secHeaders), {
       ...secHeaders,
       "Cache-Control": "no-store",
     });
     return;
   }
 
-  if (url.pathname === "/maplibre-gl-worker.js") {
-    if (!requireGetOrHead(method, "/maplibre-gl-worker.js", req, res, secHeaders)) {
+  const staticAsset = STATIC_ASSET_ALLOWLIST.get(url.pathname);
+  if (staticAsset) {
+    if (!requireGetOrHead(method, url.pathname, req, res, secHeaders)) {
       return;
     }
-    sendBody(req, res, 200, "application/javascript; charset=utf-8", WORKER_STUB_JS, {
-      ...secHeaders,
-      "Cache-Control": "public, max-age=3600",
-    });
+    const payload = loadStaticClientAsset(staticAsset, assetCache);
+    if (payload) {
+      sendBody(req, res, 200, staticAsset.contentType, payload, {
+        ...secHeaders,
+        "Cache-Control": staticAsset.cacheControl,
+      });
+      return;
+    }
+    if (url.pathname === "/maplibre-gl-worker.js") {
+      sendBody(req, res, 200, staticAsset.contentType, WORKER_FALLBACK_JS, {
+        ...secHeaders,
+        "Cache-Control": "no-store",
+      });
+      return;
+    }
+    sendPactError(req, res, 404, "asset.not_built", "Client asset bundle not built", defaultHeaders);
     return;
   }
 
@@ -719,8 +850,9 @@ async function handleRequest(
  * across /, /healthz, /globe, /globe/embed, /maplibre-gl-worker.js, /api/globe/*, and /api/v1/pact/*.
  */
 export function createGlobeServer(options: GlobeServerOptions): http.Server {
+  const assetCache = new Map<string, Buffer>();
   return http.createServer((req, res) => {
-    void handleRequest(req, res, options).catch(() => {
+    void handleRequest(req, res, options, assetCache).catch(() => {
       const defaultHeaders = buildRouteSecurityHeaders("default", options.securityConfig);
       sendPactError(req, res, 500, "server.internal_error", "Internal server error", defaultHeaders);
     });

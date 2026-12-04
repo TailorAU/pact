@@ -156,7 +156,7 @@ export function buildRouteSecurityHeaders(
   let csp: string;
   if (tier === "globe") {
     const connectTokens = ["'self'", ...mediaHosts, "ws://127.0.0.1:*", "ws://localhost:*", ...relays];
-    const imgTokens = ["'self'", "data:", "blob:", ...mediaHosts];
+    const imgTokens = ["'self'", "data:", "blob:", "http://127.0.0.1:*", "http://localhost:*", ...mediaHosts];
     csp = `default-src 'self'; script-src 'self'; connect-src ${connectTokens.join(" ")}; img-src ${imgTokens.join(" ")}; frame-ancestors 'none'`;
   } else if (tier === "worker") {
     const connectTokens = ["'self'", "data:", "blob:", ...mediaHosts];

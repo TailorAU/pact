@@ -110,6 +110,20 @@ test("Architecture boundary: slices/map (/globe/embed) never touches teleop, emb
       assert.notEqual(resolvedNoExt, embodimentPort, `slices/map must not import embodiment-profile port via '${spec}'`);
     }
   }
+
+  // Strictly verify /globe/embed client source AND compiled bundle exist and contain zero teleop/WS/storage references
+  const forbiddenEmbedRefsRe =
+    /\bslices\/teleop\b|\bteleop[-_]?cockpit\b|\bevaluateHardwareAuthGate\b|\bshouldSpacebarTriggerEstop\b|\bws:\/\/|\bwss:\/\//i;
+  for (const embedFile of [
+    path.join(SRC_DIR, "client", "globe-embed.ts"),
+    path.join(SRC_DIR, "client", "globe-shared.ts"),
+    path.join(GLOBE_PACKAGE_ROOT, "dist", "client", "globe-embed.js"),
+  ]) {
+    assert.equal(fs.existsSync(embedFile), true, `Required embed source/bundle missing: ${embedFile}`);
+    const text = fs.readFileSync(embedFile, "utf8");
+    assert.equal(forbiddenGlobalsRe.test(text), false, `Forbidden browser storage/WS access in ${embedFile}`);
+    assert.equal(forbiddenEmbedRefsRe.test(text), false, `Forbidden teleop/WS reference in ${embedFile}`);
+  }
 });
 
 test("Architecture boundary: loopback teleop bridge CLI enforces canonical loopback hosts and valid port range", () => {

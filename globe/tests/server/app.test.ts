@@ -17,6 +17,21 @@ import {
 import { getCompiledPactSchema } from "../../src/slices/pact/index.js";
 import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
+function assertExternalScriptsOnly(html: string, expectedSrcs: readonly string[]): void {
+  assert.doesNotMatch(html, /<style\b/i);
+  const foundSrcs: string[] = [];
+  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = match[1] ?? "";
+    const body = (match[2] ?? "").trim();
+    assert.equal(body, "", `Inline script body forbidden: ${body}`);
+    const srcMatch = /(?:^|\s)src="(\/assets\/[a-z0-9.-]+\.js)"/.exec(attrs);
+    assert.ok(srcMatch?.[1], `Script tag must carry allow-listed /assets/*.js src attribute: ${attrs}`);
+    foundSrcs.push(srcMatch[1]);
+  }
+  assert.equal([...html.matchAll(/<script\b/gi)].length, foundSrcs.length, "Unclosed or unmatched <script> tag forbidden");
+  assert.deepEqual(foundSrcs, [...expectedSrcs]);
+}
+
 test("classifyRouteSecurityTier maps exact four security tiers without leaking on multi-slash 404 paths", () => {
   assert.equal(classifyRouteSecurityTier("/"), "default");
   assert.equal(classifyRouteSecurityTier("/api/v1/pact/truth"), "default");
@@ -123,7 +138,7 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       const globeHtml = await globeRes.text();
       assert.match(globeHtml, /PACT Globe \(4D\)/);
       assert.match(globeHtml, /Fabric/);
-      assert.doesNotMatch(globeHtml, /<script\b|<style\b/i);
+      assertExternalScriptsOnly(globeHtml, ["/assets/maplibre-gl-csp.js", "/assets/globe-app.js"]);
     }
 
     // 4. GET /globe/embed and /globe/embed/
@@ -138,17 +153,49 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       }
       const embedHtml = await embedRes.text();
       assert.match(embedHtml, /data-readonly="true"/);
-      assert.doesNotMatch(embedHtml, /teleop|localStorage|sessionStorage|WebSocket|<script\b/i);
+      assert.match(embedHtml, /data-embed-origins="https:\/\/loom\.example\.test"/);
+      assertExternalScriptsOnly(embedHtml, ["/assets/maplibre-gl-csp.js", "/assets/globe-embed.js"]);
+      assert.doesNotMatch(embedHtml, /globe-app\.js|teleop|localStorage|sessionStorage|WebSocket/i);
     }
 
-    // 5. GET /maplibre-gl-worker.js
+    // 5. GET / HEAD / 405 / traversal 404 on /maplibre-gl-worker.js & all /assets/* browser bundles
     const workerRes = await fetch(`${base}/maplibre-gl-worker.js`);
     assert.equal(workerRes.status, 200);
     assert.match(workerRes.headers.get("content-type") ?? "", /^application\/javascript;/);
+    const workerBody = await workerRes.text();
+    assert.ok(workerBody.length > 50_000, "Worker route must serve the real built MapLibre CSP worker bundle");
     const workerCsp = parseCspDirectiveTokens(workerRes.headers.get("content-security-policy") ?? "").directives;
     assert.equal(workerCsp.get("connect-src")?.has("https://tiles.openfreemap.org"), true);
     for (const token of workerCsp.get("connect-src") ?? []) {
       assert.equal(isLoopbackOrWsToken(token), false);
+    }
+
+    for (const [assetPath, expectedCt] of [
+      ["/assets/maplibre-gl-csp.js", /^application\/javascript;/],
+      ["/assets/maplibre-gl.css", /^text\/css;/],
+      ["/assets/globe.css", /^text\/css;/],
+      ["/assets/globe-app.js", /^application\/javascript;/],
+      ["/assets/globe-embed.js", /^application\/javascript;/],
+    ] as const) {
+      const aRes = await fetch(`${base}${assetPath}`);
+      assert.equal(aRes.status, 200, `Expected 200 for ${assetPath}`);
+      assert.match(aRes.headers.get("content-type") ?? "", expectedCt);
+      const text = await aRes.text();
+      assert.ok(text.length > 500, `Expected non-empty built bundle for ${assetPath}`);
+
+      const headAsset = await fetch(`${base}${assetPath}`, { method: "HEAD" });
+      assert.equal(headAsset.status, 200, `Expected HEAD 200 for ${assetPath}`);
+      assert.ok(Number(headAsset.headers.get("content-length") ?? "0") > 500);
+      assert.equal(await headAsset.text(), "");
+
+      const postAsset = await fetch(`${base}${assetPath}`, { method: "POST" });
+      assert.equal(postAsset.status, 405, `Expected POST 405 for ${assetPath}`);
+      assert.equal(postAsset.headers.get("allow"), "GET, HEAD");
+    }
+
+    for (const badAssetPath of ["/assets/..%2fpackage.json", "/assets/missing.js", "/assets/globe-app.js/"]) {
+      const badRes = await fetch(`${base}${badAssetPath}`);
+      assert.equal(badRes.status, 404, `Expected 404 for ${badAssetPath}`);
     }
 
     // 6. GET /api/globe/graph (full, AU, UNIVERSAL, and invalid query handling)

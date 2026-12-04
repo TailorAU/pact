@@ -210,6 +210,8 @@ test("M2 regression: CSP origin sanitizers reject wildcards, CSP injection, trai
     "'self'",
     "blob:",
     "data:",
+    "http://127.0.0.1:*",
+    "http://localhost:*",
     "https://gibs.earthdata.nasa.gov",
     "https://tiles.openfreemap.org",
   ]);

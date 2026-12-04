@@ -29,20 +29,22 @@ const REFERENCE_H1_PROFILE = {
   sandboxOrigin: { lat: -35.2809, lon: 149.13 },
 } as const;
 
-const SAMPLE_VALID_AUTH_PROOF = {
-  type: "fido2-assertion",
-  principal_id: "did:web:human.example",
-  credential_id: "cred-01",
-  challenge_nonce: "nonce-123456",
-  verifier_id: "did:web:globe.example",
-  asserted_at: "2026-12-03T06:00:00Z",
-  signature: "base64url-signature-placeholder",
-  alg: "webauthn-es256",
-  alg_version: "1",
-  payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-  scope: "pact.apply.seam:seam_alpha_beta_01",
-  effect_class: "external-irreversible" as const,
-};
+function makeFreshSampleAuthProof(nowMs: number = Date.now()) {
+  return {
+    type: "fido2-assertion",
+    principal_id: "did:web:human.example",
+    credential_id: "cred-01",
+    challenge_nonce: "nonce-123456",
+    verifier_id: "did:web:globe.example",
+    asserted_at: new Date(nowMs).toISOString(),
+    signature: "base64url-signature-placeholder",
+    alg: "webauthn-es256",
+    alg_version: "1",
+    payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    scope: "pact.apply.seam:seam_alpha_beta_01",
+    effect_class: "external-irreversible" as const,
+  };
+}
 
 function sampleNode(overrides: Partial<ProjectedNode4D> & Pick<ProjectedNode4D, "id">): ProjectedNode4D {
   return {
@@ -543,6 +545,7 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-PACT-002",
     async () => {
+      const freshProof = makeFreshSampleAuthProof();
       const valid = await pact.verifySeamManifestEndpoint({
         seam_id: "seam_alpha_beta_01",
         local_loom_ref: "loom:org-alpha",
@@ -551,8 +554,8 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
         remote_fabric_ref: "fabric:beta",
         scope: ["citations.read"],
         status: "active",
-        local_proof: SAMPLE_VALID_AUTH_PROOF,
-        remote_proof: SAMPLE_VALID_AUTH_PROOF,
+        local_proof: freshProof,
+        remote_proof: freshProof,
       });
       assert.equal(valid.statusCode, 200);
 
@@ -564,8 +567,8 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
         remote_fabric_ref: "*",
         scope: ["citations.read"],
         status: "active",
-        local_proof: SAMPLE_VALID_AUTH_PROOF,
-        remote_proof: SAMPLE_VALID_AUTH_PROOF,
+        local_proof: freshProof,
+        remote_proof: freshProof,
       });
       assert.equal(wildcard.statusCode, 400);
 
@@ -577,8 +580,8 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
         remote_fabric_ref: "fabric:gamma",
         scope: ["citations.read"],
         status: "active",
-        local_proof: SAMPLE_VALID_AUTH_PROOF,
-        remote_proof: SAMPLE_VALID_AUTH_PROOF,
+        local_proof: freshProof,
+        remote_proof: freshProof,
       });
       assert.equal(sameLoom.statusCode, 400);
 
@@ -590,8 +593,8 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
         remote_fabric_ref: "fabric:beta",
         scope: ["citations.read"],
         status: "active",
-        local_proof: { ...SAMPLE_VALID_AUTH_PROOF, asserted_at: "2020-01-01T00:00:00Z" },
-        remote_proof: SAMPLE_VALID_AUTH_PROOF,
+        local_proof: { ...freshProof, asserted_at: "2020-01-01T00:00:00Z" },
+        remote_proof: freshProof,
       });
       assert.equal(expiredProof.statusCode, 403);
     },
@@ -599,11 +602,12 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
   [
     "REQ-PG-PACT-003",
     () => {
+      const freshProof = makeFreshSampleAuthProof();
       const badPrivate = pact.validateGlobePactBoundaryPayload("seam-verify-request", { private_fabric_body: "secret" });
       assert.equal(badPrivate.statusCode, 400);
       assert.equal(badPrivate.rejectedPrivateData, true);
 
-      const { verifier_id: _omitted, ...invalidProof } = SAMPLE_VALID_AUTH_PROOF;
+      const { verifier_id: _omitted, ...invalidProof } = freshProof;
       const badProof = pact.validateGlobePactBoundaryPayload("seam-verify-request", {
         seam_id: "seam_invalid_proof",
         local_loom_ref: "loom:org-alpha",
@@ -613,7 +617,7 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
         scope: ["citations.read"],
         status: "active",
         local_proof: invalidProof,
-        remote_proof: SAMPLE_VALID_AUTH_PROOF,
+        remote_proof: freshProof,
       });
       assert.equal(badProof.statusCode, 400);
     },
@@ -673,7 +677,7 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
           robotId: "unitree-h1-01",
           expiresAtMs: now + 60_000,
           humanAttested: true,
-          authorizationProof: SAMPLE_VALID_AUTH_PROOF,
+          authorizationProof: makeFreshSampleAuthProof(now),
           maxVxMps: 0.3,
           geofenceRadiusM: 50,
         },

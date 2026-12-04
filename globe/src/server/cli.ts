@@ -63,9 +63,24 @@ function normalizeBindHost(rawHost: string): string {
   return rawHost;
 }
 
-export function parseGlobeCliArgs(argv: readonly string[]): ParsedGlobeCliArgs {
+function parseStrictPort(value: unknown, sourceLabel: string): number {
+  if (typeof value !== "string" || CONTROL_OR_WS_RE.test(value) || !STRICT_PORT_RE.test(value)) {
+    throw new RangeError(`Invalid ${sourceLabel} value: '${String(value)}'`);
+  }
+  const parsedPort = Number.parseInt(value, 10);
+  if (parsedPort < 1 || parsedPort > 65535) {
+    throw new RangeError(`Refusing out-of-range port: ${parsedPort}`);
+  }
+  return parsedPort;
+}
+
+export function parseGlobeCliArgs(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedGlobeCliArgs {
   let rawHost = "127.0.0.1";
   let port = 8090;
+  let explicitPort = false;
   let checkOnly = false;
   let allowNonLoopback = false;
 
@@ -89,17 +104,15 @@ export function parseGlobeCliArgs(argv: readonly string[]): ParsedGlobeCliArgs {
     }
     if (arg === "--port" || arg.startsWith("--port=")) {
       const value = arg === "--port" ? argv[++i] : arg.slice("--port=".length);
-      if (typeof value !== "string" || CONTROL_OR_WS_RE.test(value) || !STRICT_PORT_RE.test(value)) {
-        throw new RangeError(`Invalid --port value: '${String(value)}'`);
-      }
-      const parsedPort = Number.parseInt(value, 10);
-      if (parsedPort < 1 || parsedPort > 65535) {
-        throw new RangeError(`Refusing out-of-range port: ${parsedPort}`);
-      }
-      port = parsedPort;
+      port = parseStrictPort(value, "--port");
+      explicitPort = true;
       continue;
     }
     throw new RangeError(`Unknown CLI argument: '${arg}'`);
+  }
+
+  if (!explicitPort && typeof env["PORT"] === "string" && env["PORT"].length > 0) {
+    port = parseStrictPort(env["PORT"], "PORT");
   }
 
   const normalizedHost = normalizeBindHost(rawHost);
@@ -146,7 +159,7 @@ function isMainModule(): boolean {
 
 if (isMainModule()) {
   try {
-    const parsed = parseGlobeCliArgs(process.argv.slice(2));
+    const parsed = parseGlobeCliArgs(process.argv.slice(2), process.env);
     const securityConfig = loadSecurityConfigFromEnv(process.env);
     const liveFeedsEnv = (process.env["PACT_LIVE_FEEDS"] ?? "").trim().toLowerCase();
     const liveFeedsEnabled = liveFeedsEnv !== "0" && liveFeedsEnv !== "false";
@@ -170,7 +183,13 @@ if (isMainModule()) {
     }
 
     const shutdown = (): void => {
+      const deadline = setTimeout(() => {
+        server.closeAllConnections?.();
+        process.exit(0);
+      }, 5_000);
+      deadline.unref();
       server.close(() => {
+        clearTimeout(deadline);
         process.exit(0);
       });
     };

@@ -1,3 +1,10 @@
 # PACT Globe Finish Line — Implemented Requirements (one REQ-PG-* ID per line)
 # Move a REQ-PG-* ID here ONLY in the same PR that binds and passes its real implementation.
+REQ-PG-GRAPH-001
+REQ-PG-GRAPH-002
+REQ-PG-GRAPH-003
+REQ-PG-GRAPH-004
+REQ-PG-GRAPH-005
+REQ-PG-GRAPH-006
+REQ-PG-GRAPH-007
 REQ-PG-XSEC-002

@@ -38,6 +38,9 @@ export interface EpistemicRecordInput {
 
 export interface ProjectedNode4D {
   readonly id: string;
+  readonly jurisdiction?: string;
+  readonly consensusState?: EpistemicConsensusState;
+  readonly epistemicTier?: EpistemicTier;
   readonly x: number | null;
   readonly y: number | null;
   readonly z: number;
@@ -46,6 +49,7 @@ export interface ProjectedNode4D {
   readonly authorityHq: AuthorityHeadquarters | null;
   readonly badge: string;
   readonly shaderColorHex: string;
+  readonly tierColorHex?: string;
   readonly dashedEdge: boolean;
 }
 

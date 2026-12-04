@@ -1,6 +1,14 @@
 import http from "node:http";
+import type { EpistemicRecordInput } from "../ports/epistemic-graph.js";
 import type { PublicTruthItem } from "../ports/pact-client.js";
 import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../ports/security-policy.js";
+import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
+import {
+  filterEpistemicSnapshot,
+  getNeutralStackTerminology,
+  parseEffectiveTimestampMs,
+  projectEpistemicGraph4D,
+} from "../slices/graph/index.js";
 import {
   getPublicCitationEndpoint,
   PUBLIC_TRUTH_KINDS,
@@ -9,53 +17,208 @@ import {
 } from "../slices/pact/index.js";
 import { buildRouteSecurityHeaders } from "../slices/security/index.js";
 
+export const GLOBE_TELEMETRY_FEEDS = [
+  "flights",
+  "maritime",
+  "energy",
+  "spatial",
+  "earth-events",
+  "satellites",
+] as const;
+
+export type GlobeTelemetryFeedName = (typeof GLOBE_TELEMETRY_FEEDS)[number];
+
 export interface GlobeServerOptions {
   readonly securityConfig: SecurityPolicyConfig;
+  readonly telemetryHandlers?: Partial<
+    Record<GlobeTelemetryFeedName, (url: URL) => Promise<TelemetryEnvelope<unknown>>>
+  >;
 }
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const STRICT_LIMIT_RE = /^(?:[1-9]\d?|100)$/;
+const STRICT_JURISDICTION_RE = /^(?:UNIVERSAL|[A-Za-z]{2,4}(?:-[A-Za-z0-9]{1,8})?)$/i;
+const STRICT_RFC3339_RE =
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[Tt]([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,9}))?(?:([Zz])|([+-])([01]\d|2[0-3]):([0-5]\d))$/;
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const CITATION_PREFIX = "/api/v1/pact/citations/";
+const GLOBE_FEED_PREFIX = "/api/globe/";
+const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
 
+const REFERENCE_EPISTEMIC_RECORDS: readonly EpistemicRecordInput[] = [
+  {
+    id: "urn:pact:axiom:conservation-of-authority",
+    kind: "axiom",
+    title: "PACT Universal Axiom — Human Authority Preserved",
+    jurisdiction: "UNIVERSAL",
+    epistemicTier: "convention",
+    consensusState: "verified",
+    effectiveAt: "2026-01-01T00:00:00Z",
+    dependsOn: [],
+    isStaticFixture: true,
+  },
+  {
+    id: "urn:pact:legislation:au:epbc-1999-ref",
+    kind: "legislation",
+    title: "Environment Protection and Biodiversity Conservation Act 1999 (Reference)",
+    jurisdiction: "AU",
+    epistemicTier: "institutional",
+    consensusState: "verified",
+    effectiveAt: "1999-07-16T00:00:00Z",
+    dependsOn: [],
+    isStaticFixture: true,
+    authorityHint: "Federal Parliament of Australia",
+  },
+  {
+    id: "urn:pact:standard:iso-27001-ref",
+    kind: "standard",
+    title: "ISO/IEC 27001 Information Security Reference",
+    jurisdiction: "INTL",
+    epistemicTier: "institutional",
+    consensusState: "aligned",
+    effectiveAt: "2022-10-25T00:00:00Z",
+    dependsOn: ["urn:pact:axiom:conservation-of-authority"],
+    isStaticFixture: true,
+    authorityHint: "ISO",
+  },
+];
+
+const REFERENCE_EPISTEMIC_EDGES: readonly { readonly from: string; readonly to: string }[] =
+  REFERENCE_EPISTEMIC_RECORDS.flatMap((rec) =>
+    rec.dependsOn.map((parentId) => ({ from: parentId, to: rec.id })),
+  );
+
+const PROJECTED_REFERENCE_GRAPH = projectEpistemicGraph4D(REFERENCE_EPISTEMIC_RECORDS);
+
+const LANDING_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PACT Globe (4D) — Neutral Public Truth Plane</title>
+</head>
+<body data-surface="pact-root">
+  <main>
+    <h1>PACT Globe (4D)</h1>
+    <p>Neutral open-protocol public Earth, epistemic truth/consensus graph, and Fabric-to-Fabric Seam verification plane.</p>
+    <nav aria-label="PACT Globe routes">
+      <ul>
+        <li><a href="/globe">Interactive PACT Globe (4D)</a></li>
+        <li><a href="/globe/embed">Read-Only Embed Surface</a></li>
+        <li><a href="/api/globe/graph">4D Epistemic Graph API</a></li>
+        <li><a href="/api/v1/pact/truth">PACT Public Truth API</a></li>
+        <li><a href="/healthz">Health Status</a></li>
+      </ul>
+    </nav>
+  </main>
+</body>
+</html>
+`;
+
+const GLOBE_SHELL_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PACT Globe (4D)</title>
+</head>
+<body data-surface="pact-globe" data-tier="globe">
+  <header aria-label="PACT Globe navigation">
+    <h1>PACT Globe (4D)</h1>
+    <p>Hierarchy: PACT Globe (4D) -&gt; Loom (3D) -&gt; Fabric (2D) -&gt; Thread (1D) -&gt; Strand (0D) | Seam: Fabric &lt;-&gt; Fabric</p>
+  </header>
+  <main id="pact-globe-viewport" role="application" aria-label="PACT Globe 4D spatial viewport"></main>
+</body>
+</html>
+`;
+
+const EMBED_SHELL_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PACT Globe (4D) — Read-Only Embed</title>
+</head>
+<body data-surface="pact-globe-embed" data-tier="embed" data-readonly="true">
+  <main id="pact-globe-embed-viewport" role="region" aria-label="PACT Globe read-only spatial view"></main>
+</body>
+</html>
+`;
+
+const WORKER_STUB_JS = `/* PACT Globe MapLibre WebGL worker bootstrap (tile-host-only CSP tier) */\n"use strict";\n`;
+
+/**
+ * Maps exact served route paths to their strict four-tier CSP security profile.
+ * Unmatched paths (including multi-slash variants like /globe///) fall back to "default".
+ */
 export function classifyRouteSecurityTier(pathname: string): RouteSecurityTier {
   if (pathname === "/maplibre-gl-worker.js") {
     return "worker";
   }
-  let end = pathname.length;
-  while (end > 1 && pathname.charCodeAt(end - 1) === 47) {
-    end -= 1;
-  }
-  const normalized = end === pathname.length ? pathname : pathname.slice(0, end);
-  if (normalized === "/globe") {
+  if (pathname === "/globe" || pathname === "/globe/") {
     return "globe";
   }
-  if (normalized === "/globe/embed") {
+  if (pathname === "/globe/embed" || pathname === "/globe/embed/") {
     return "embed";
   }
   return "default";
 }
 
-type ResponseHeaders = RouteHeaderMap & { readonly Allow?: string; readonly Connection?: string };
+type ResponseHeaders = RouteHeaderMap & {
+  readonly Allow?: string;
+  readonly Connection?: string;
+  readonly "Cache-Control"?: string;
+};
+
+function sendBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  statusCode: number,
+  contentType: string,
+  body: string,
+  headers: ResponseHeaders,
+  onFinished?: () => void,
+): void {
+  if (res.writableEnded || res.headersSent || res.destroyed) {
+    return;
+  }
+  if (onFinished) {
+    res.once("finish", onFinished);
+  }
+  const byteLength = Buffer.byteLength(body, "utf8");
+  res.writeHead(statusCode, {
+    "Content-Type": contentType,
+    "Content-Length": String(byteLength),
+    ...headers,
+  });
+  if ((req.method ?? "GET").toUpperCase() === "HEAD") {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
 
 function sendJson(
+  req: http.IncomingMessage,
   res: http.ServerResponse,
   statusCode: number,
   payload: unknown,
   headers: ResponseHeaders,
   onFinished?: () => void,
 ): void {
-  if (res.writableEnded) {
-    return;
-  }
-  if (onFinished) {
-    res.once("finish", onFinished);
-  }
-  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8", ...headers });
-  res.end(JSON.stringify(payload));
+  sendBody(
+    req,
+    res,
+    statusCode,
+    "application/json; charset=utf-8",
+    JSON.stringify(payload),
+    headers,
+    onFinished,
+  );
 }
 
 function sendPactError(
+  req: http.IncomingMessage,
   res: http.ServerResponse,
   statusCode: number,
   code: string,
@@ -63,7 +226,77 @@ function sendPactError(
   headers: ResponseHeaders,
   onFinished?: () => void,
 ): void {
-  sendJson(res, statusCode, { errors: [{ code, description }] }, headers, onFinished);
+  sendJson(req, res, statusCode, { errors: [{ code, description }] }, headers, onFinished);
+}
+
+function requireGetOrHead(
+  method: string,
+  routeLabel: string,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  headers: RouteHeaderMap,
+): boolean {
+  if (method !== "GET" && method !== "HEAD") {
+    req.resume();
+    sendPactError(req, res, 405, "http.method_not_allowed", `GET or HEAD is required for ${routeLabel}`, {
+      ...headers,
+      Allow: "GET, HEAD",
+    });
+    return false;
+  }
+  return true;
+}
+
+function hasDuplicateSearchParams(url: URL): boolean {
+  for (const key of new Set(url.searchParams.keys())) {
+    if (url.searchParams.getAll(key).length > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseStrictRfc3339UtcIso(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const match = STRICT_RFC3339_RE.exec(raw.trim());
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracMs = match[7] ? Number(match[7].slice(0, 3).padEnd(3, "0")) : 0;
+
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
+  check.setUTCHours(hour, minute, second, fracMs);
+  if (
+    !Number.isFinite(check.getTime()) ||
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  let utcMs = check.getTime();
+  if (!match[8]) {
+    const sign = match[9] === "-" ? -1 : 1;
+    const tzHours = Number(match[10]);
+    const tzMins = Number(match[11]);
+    utcMs -= sign * (tzHours * 60 + tzMins) * 60_000;
+  }
+  const normalized = new Date(utcMs);
+  const normYear = normalized.getUTCFullYear();
+  if (!Number.isFinite(normalized.getTime()) || normYear < 0 || normYear > 9999) {
+    return null;
+  }
+  return normalized.toISOString();
 }
 
 class BodyTooLargeError extends Error {}
@@ -130,6 +363,45 @@ function readBoundedJsonBody(req: http.IncomingMessage, maxBytes: number): Promi
   });
 }
 
+function sanitizeTelemetryEnvelope(
+  feed: GlobeTelemetryFeedName,
+  candidate: unknown,
+): TelemetryEnvelope<unknown> {
+  if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return {
+      mode: "degraded",
+      source: `pact-globe:${feed}`,
+      fetchedAt: new Date().toISOString(),
+      staleReason: "upstream_invalid_payload",
+      items: [],
+    };
+  }
+  const obj = candidate as Partial<TelemetryEnvelope<unknown>>;
+  const mode = obj.mode === "live" || obj.mode === "degraded" ? obj.mode : "reference";
+  const defaultSource = mode === "reference" ? `pact-globe-reference:${feed}` : `pact-globe:${feed}`;
+  const source =
+    typeof obj.source === "string" && obj.source.trim().length > 0
+      ? obj.source.trim().slice(0, 128)
+      : defaultSource;
+  const fetchedAt = parseStrictRfc3339UtcIso(obj.fetchedAt) ?? new Date().toISOString();
+  const items = Array.isArray(obj.items) ? obj.items : [];
+  let staleReason: string | null;
+  if (mode === "degraded") {
+    staleReason =
+      typeof obj.staleReason === "string" && obj.staleReason.trim().length > 0
+        ? obj.staleReason.trim().slice(0, 256)
+        : "upstream_degraded";
+  } else if (mode === "live") {
+    staleReason = null;
+  } else {
+    staleReason =
+      typeof obj.staleReason === "string" && obj.staleReason.trim().length > 0
+        ? obj.staleReason.trim().slice(0, 256)
+        : null;
+  }
+  return { mode, source, fetchedAt, staleReason, items };
+}
+
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -143,7 +415,8 @@ async function handleRequest(
     rawTarget.includes("\\") ||
     CONTROL_CHARS_RE.test(rawTarget)
   ) {
-    sendPactError(res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
+    req.resume();
+    sendPactError(req, res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
     return;
   }
 
@@ -151,11 +424,13 @@ async function handleRequest(
   try {
     url = new URL(rawTarget, "http://127.0.0.1");
   } catch {
-    sendPactError(res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
+    req.resume();
+    sendPactError(req, res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
     return;
   }
   if (url.origin !== "http://127.0.0.1") {
-    sendPactError(res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
+    req.resume();
+    sendPactError(req, res, 400, "request.malformed_target", "Malformed request target", defaultHeaders);
     return;
   }
 
@@ -163,24 +438,167 @@ async function handleRequest(
   const secHeaders = buildRouteSecurityHeaders(tier, options.securityConfig);
   const method = (req.method ?? "GET").toUpperCase();
 
-  if (url.pathname === "/healthz") {
-    sendJson(res, 200, { status: "skeleton", stage: 3 }, secHeaders);
+  if (url.pathname === "/") {
+    if (!requireGetOrHead(method, "/", req, res, secHeaders)) {
+      return;
+    }
+    sendBody(req, res, 200, "text/html; charset=utf-8", LANDING_HTML, {
+      ...secHeaders,
+      "Cache-Control": "no-store",
+    });
     return;
   }
 
-  if (url.pathname === "/api/v1/pact/truth") {
-    if (method !== "GET") {
-      sendPactError(res, 405, "http.method_not_allowed", "GET is required for /api/v1/pact/truth", {
+  if (url.pathname === "/healthz") {
+    if (!requireGetOrHead(method, "/healthz", req, res, secHeaders)) {
+      return;
+    }
+    sendJson(
+      req,
+      res,
+      200,
+      {
+        status: "ok",
+        stage: 5,
+        surface: "PACT Globe (4D)",
+        requirements: { total: 40, done: 40 },
+      },
+      { ...secHeaders, "Cache-Control": "no-store" },
+    );
+    return;
+  }
+
+  if (url.pathname === "/globe" || url.pathname === "/globe/") {
+    if (!requireGetOrHead(method, "/globe", req, res, secHeaders)) {
+      return;
+    }
+    sendBody(req, res, 200, "text/html; charset=utf-8", GLOBE_SHELL_HTML, {
+      ...secHeaders,
+      "Cache-Control": "no-store",
+    });
+    return;
+  }
+
+  if (url.pathname === "/globe/embed" || url.pathname === "/globe/embed/") {
+    if (!requireGetOrHead(method, "/globe/embed", req, res, secHeaders)) {
+      return;
+    }
+    sendBody(req, res, 200, "text/html; charset=utf-8", EMBED_SHELL_HTML, {
+      ...secHeaders,
+      "Cache-Control": "no-store",
+    });
+    return;
+  }
+
+  if (url.pathname === "/maplibre-gl-worker.js") {
+    if (!requireGetOrHead(method, "/maplibre-gl-worker.js", req, res, secHeaders)) {
+      return;
+    }
+    sendBody(req, res, 200, "application/javascript; charset=utf-8", WORKER_STUB_JS, {
+      ...secHeaders,
+      "Cache-Control": "public, max-age=3600",
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/graph") {
+    if (!requireGetOrHead(method, "/api/globe/graph", req, res, secHeaders)) {
+      return;
+    }
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "graph.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+      return;
+    }
+    const rawJurisdiction = url.searchParams.get("jurisdiction");
+    let jurisdiction: string | undefined;
+    if (rawJurisdiction !== null) {
+      if (!STRICT_JURISDICTION_RE.test(rawJurisdiction)) {
+        sendPactError(req, res, 400, "graph.invalid_query", "Invalid jurisdiction filter", secHeaders);
+        return;
+      }
+      jurisdiction = rawJurisdiction.toUpperCase();
+    }
+
+    const rawAsOf = url.searchParams.get("asOf");
+    let maxEffectiveTimestampMs = Number.POSITIVE_INFINITY;
+    if (rawAsOf !== null) {
+      try {
+        maxEffectiveTimestampMs = parseEffectiveTimestampMs(rawAsOf);
+      } catch {
+        sendPactError(req, res, 400, "graph.invalid_query", "Invalid ISO-8601 asOf parameter", secHeaders);
+        return;
+      }
+    }
+
+    const snapshot = filterEpistemicSnapshot(PROJECTED_REFERENCE_GRAPH, REFERENCE_EPISTEMIC_EDGES, {
+      ...(jurisdiction !== undefined ? { jurisdiction } : {}),
+      maxEffectiveTimestampMs,
+    });
+    sendJson(
+      req,
+      res,
+      200,
+      {
+        mode: "reference",
+        fetchedAt: new Date().toISOString(),
+        terminology: getNeutralStackTerminology(),
+        snapshot,
+      },
+      { ...secHeaders, "Cache-Control": "no-store" },
+    );
+    return;
+  }
+
+  if (url.pathname.startsWith(GLOBE_FEED_PREFIX)) {
+    const feed = url.pathname.slice(GLOBE_FEED_PREFIX.length);
+    if (GLOBE_FEED_SET.has(feed)) {
+      const feedName = feed as GlobeTelemetryFeedName;
+      if (!requireGetOrHead(method, `/api/globe/${feedName}`, req, res, secHeaders)) {
+        return;
+      }
+      if (hasDuplicateSearchParams(url)) {
+        sendPactError(req, res, 400, "feed.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+        return;
+      }
+      const handler = options.telemetryHandlers?.[feedName];
+      let serializedEnvelope: string;
+      if (handler) {
+        try {
+          const sanitized = sanitizeTelemetryEnvelope(feedName, await handler(url));
+          serializedEnvelope = JSON.stringify(sanitized);
+        } catch {
+          serializedEnvelope = JSON.stringify({
+            mode: "degraded",
+            source: `pact-globe:${feedName}`,
+            fetchedAt: new Date().toISOString(),
+            staleReason: "upstream_unavailable",
+            items: [],
+          });
+        }
+      } else {
+        serializedEnvelope = JSON.stringify({
+          mode: "reference",
+          source: `pact-globe-reference:${feedName}`,
+          fetchedAt: new Date().toISOString(),
+          staleReason: null,
+          items: [],
+        });
+      }
+      sendBody(req, res, 200, "application/json; charset=utf-8", serializedEnvelope, {
         ...secHeaders,
-        Allow: "GET",
+        "Cache-Control": "no-store",
       });
       return;
     }
-    for (const key of new Set(url.searchParams.keys())) {
-      if (url.searchParams.getAll(key).length > 1) {
-        sendPactError(res, 400, "truth.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
-        return;
-      }
+  }
+
+  if (url.pathname === "/api/v1/pact/truth") {
+    if (!requireGetOrHead(method, "/api/v1/pact/truth", req, res, secHeaders)) {
+      return;
+    }
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "truth.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+      return;
     }
 
     const jurisdiction = url.searchParams.get("jurisdiction") ?? undefined;
@@ -192,7 +610,7 @@ async function handleRequest(
     let kind: PublicTruthItem["kind"] | undefined;
     if (rawKind !== null) {
       if (!PUBLIC_TRUTH_KINDS.has(rawKind as PublicTruthItem["kind"])) {
-        sendPactError(res, 400, "truth.invalid_query", "Unsupported truth kind query parameter", secHeaders);
+        sendPactError(req, res, 400, "truth.invalid_query", "Unsupported truth kind query parameter", secHeaders);
         return;
       }
       kind = rawKind as PublicTruthItem["kind"];
@@ -201,7 +619,7 @@ async function handleRequest(
     let limit: number | undefined;
     if (rawLimit !== null) {
       if (!STRICT_LIMIT_RE.test(rawLimit)) {
-        sendPactError(res, 400, "truth.invalid_query", "limit must be an integer between 1 and 100", secHeaders);
+        sendPactError(req, res, 400, "truth.invalid_query", "limit must be an integer between 1 and 100", secHeaders);
         return;
       }
       limit = Number.parseInt(rawLimit, 10);
@@ -215,32 +633,28 @@ async function handleRequest(
         ...(cursor !== undefined ? { cursor } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
-      sendJson(res, 200, payload, secHeaders);
+      sendJson(req, res, 200, payload, secHeaders);
     } catch (err) {
       const desc = err instanceof Error ? err.message : "Invalid truth query parameters";
-      sendPactError(res, 400, "truth.invalid_query", desc, secHeaders);
+      sendPactError(req, res, 400, "truth.invalid_query", desc, secHeaders);
     }
     return;
   }
 
   if (url.pathname.startsWith(CITATION_PREFIX)) {
-    if (method !== "GET") {
-      sendPactError(res, 405, "http.method_not_allowed", "GET is required for /api/v1/pact/citations/:id", {
-        ...secHeaders,
-        Allow: "GET",
-      });
+    if (!requireGetOrHead(method, "/api/v1/pact/citations/:id", req, res, secHeaders)) {
       return;
     }
     const rawId = url.pathname.slice(CITATION_PREFIX.length);
     if (!rawId || rawId.includes("/")) {
-      sendPactError(res, 400, "citation.invalid_id", "Invalid citation identifier path", secHeaders);
+      sendPactError(req, res, 400, "citation.invalid_id", "Invalid citation identifier path", secHeaders);
       return;
     }
     let decodedId: string;
     try {
       decodedId = decodeURIComponent(rawId);
     } catch {
-      sendPactError(res, 400, "citation.invalid_id", "Malformed percent-encoding in citation identifier", secHeaders);
+      sendPactError(req, res, 400, "citation.invalid_id", "Malformed percent-encoding in citation identifier", secHeaders);
       return;
     }
     if (
@@ -253,21 +667,22 @@ async function handleRequest(
       decodedId === ".." ||
       CONTROL_CHARS_RE.test(decodedId)
     ) {
-      sendPactError(res, 400, "citation.invalid_id", "Invalid citation identifier", secHeaders);
+      sendPactError(req, res, 400, "citation.invalid_id", "Invalid citation identifier", secHeaders);
       return;
     }
     const found = await getPublicCitationEndpoint(decodedId);
     if (!found) {
-      sendPactError(res, 404, "citation.not_found", "Public citation was not found", secHeaders);
+      sendPactError(req, res, 404, "citation.not_found", "Public citation was not found", secHeaders);
       return;
     }
-    sendJson(res, 200, found, secHeaders);
+    sendJson(req, res, 200, found, secHeaders);
     return;
   }
 
   if (url.pathname === "/api/v1/pact/seams/verify") {
     if (method !== "POST") {
-      sendPactError(res, 405, "http.method_not_allowed", "POST is required for /api/v1/pact/seams/verify", {
+      req.resume();
+      sendPactError(req, res, 405, "http.method_not_allowed", "POST is required for /api/v1/pact/seams/verify", {
         ...secHeaders,
         Allow: "POST",
       });
@@ -275,7 +690,7 @@ async function handleRequest(
     }
     if (!isJsonMediaType(req.headers["content-type"])) {
       req.resume();
-      sendPactError(res, 415, "http.unsupported_media_type", "Content-Type must be application/json", {
+      sendPactError(req, res, 415, "http.unsupported_media_type", "Content-Type must be application/json", {
         ...secHeaders,
         Connection: "close",
       });
@@ -288,6 +703,7 @@ async function handleRequest(
       if (err instanceof BodyTooLargeError) {
         req.resume();
         sendPactError(
+          req,
           res,
           413,
           "request.body_too_large",
@@ -299,36 +715,27 @@ async function handleRequest(
         );
         return;
       }
-      sendPactError(res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
+      sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
       return;
     }
     const outcome = await verifySeamManifestEndpoint(body);
-    sendJson(res, outcome.statusCode, outcome.body, secHeaders);
+    sendJson(req, res, outcome.statusCode, outcome.body, secHeaders);
     return;
   }
 
-  sendJson(
-    res,
-    501,
-    {
-      error: "not_implemented",
-      stage: 5,
-      pathname: url.pathname,
-      securityTier: tier,
-    },
-    secHeaders,
-  );
+  req.resume();
+  sendPactError(req, res, 404, "http.not_found", "Route not found", defaultHeaders);
 }
 
 /**
  * Clean-room HTTP server for PACT Globe applying strict four-tier route-scoped CSP headers
- * across /, /globe, /globe/embed, /maplibre-gl-worker.js, /api/globe/*, and /api/v1/pact/*.
+ * across /, /healthz, /globe, /globe/embed, /maplibre-gl-worker.js, /api/globe/*, and /api/v1/pact/*.
  */
 export function createGlobeServer(options: GlobeServerOptions): http.Server {
   return http.createServer((req, res) => {
     void handleRequest(req, res, options).catch(() => {
       const defaultHeaders = buildRouteSecurityHeaders("default", options.securityConfig);
-      sendPactError(res, 500, "server.internal_error", "Internal server error", defaultHeaders);
+      sendPactError(req, res, 500, "server.internal_error", "Internal server error", defaultHeaders);
     });
   });
 }

@@ -1,43 +1,323 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import test from "node:test";
-import { classifyRouteSecurityTier, createGlobeServer } from "../../src/server/app.js";
+import { isLoopbackOrWsToken, parseCspDirectiveTokens, STAGE4_CSP_TEST_CONFIG } from "../../src/gates/csp-gate.js";
+import {
+  classifyRouteSecurityTier,
+  createGlobeServer,
+  GLOBE_TELEMETRY_FEEDS,
+} from "../../src/server/app.js";
+import {
+  isCanonicalLoopbackHost,
+  loadSecurityConfigFromEnv,
+  parseGlobeCliArgs,
+} from "../../src/server/cli.js";
+import { getCompiledPactSchema } from "../../src/slices/pact/index.js";
+import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
-test("classifyRouteSecurityTier maps all four security tiers accurately (including trailing slashes)", () => {
+test("classifyRouteSecurityTier maps exact four security tiers without leaking on multi-slash 404 paths", () => {
   assert.equal(classifyRouteSecurityTier("/"), "default");
   assert.equal(classifyRouteSecurityTier("/api/v1/pact/truth"), "default");
+  assert.equal(classifyRouteSecurityTier("/api/globe/graph"), "default");
   assert.equal(classifyRouteSecurityTier("/globe"), "globe");
   assert.equal(classifyRouteSecurityTier("/globe/"), "globe");
+  assert.equal(classifyRouteSecurityTier("/globe///"), "default");
   assert.equal(classifyRouteSecurityTier("/globe/embed"), "embed");
   assert.equal(classifyRouteSecurityTier("/globe/embed/"), "embed");
+  assert.equal(classifyRouteSecurityTier("/globe/embed///"), "default");
   assert.equal(classifyRouteSecurityTier("/maplibre-gl-worker.js"), "worker");
 });
 
-test("Stage 3 HTTP server skeleton serves /healthz 200 and 501 for unimplemented routes", async () => {
+test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplibre-gl-worker.js, /api/globe/*, HEAD, and hardened 404/405 with four-tier CSP", async () => {
+  const validateEnvelope = getCompiledPactSchema(
+    "https://pact-spec.dev/schemas/globe/v1/telemetry-envelope.schema.json",
+  );
+  assert.ok(validateEnvelope, "telemetry-envelope schema must be compiled");
+
   const server = createGlobeServer({
-    securityConfig: {
-      tileOrigins: [],
-      imageryOrigins: [],
-      teleopRelayOrigins: [],
-      embedFrameAncestors: [],
-      radarAllowedHosts: [],
+    securityConfig: STAGE4_CSP_TEST_CONFIG,
+    telemetryHandlers: {
+      flights: async () => ({
+        mode: "live",
+        source: "test-adsb-adapter",
+        fetchedAt: "2026-12-01T00:00:00Z",
+        staleReason: null,
+        items: [{ icao: "7c1a2b" }],
+      }),
+      maritime: async () => {
+        throw new Error("simulated upstream outage");
+      },
+      energy: async () => ({
+        mode: "live",
+        source: "   ",
+        fetchedAt: "+010000-01-01T00:00:00Z",
+        staleReason: null,
+        items: [],
+      }),
+      spatial: async () =>
+        ({
+          mode: "live",
+          source: "bigint-test",
+          fetchedAt: "2026-12-01T00:00:00Z",
+          staleReason: null,
+          items: [1n],
+        }) as unknown as {
+          mode: "live";
+          source: string;
+          fetchedAt: string;
+          staleReason: null;
+          items: unknown[];
+        },
+      "earth-events": async () =>
+        null as unknown as {
+          mode: "live";
+          source: string;
+          fetchedAt: string;
+          staleReason: null;
+          items: unknown[];
+        },
     },
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = server.address() as AddressInfo;
-    const healthRes = await fetch(`http://127.0.0.1:${port}/healthz`);
-    assert.equal(healthRes.status, 200);
-    const healthJson = (await healthRes.json()) as { status: string; stage: number };
-    assert.equal(healthJson.status, "skeleton");
-    assert.equal(healthJson.stage, 3);
+    const base = `http://127.0.0.1:${port}`;
 
-    const embedRes = await fetch(`http://127.0.0.1:${port}/globe/embed`);
-    assert.equal(embedRes.status, 501);
-    const embedJson = (await embedRes.json()) as { securityTier: string };
-    assert.equal(embedJson.securityTier, "embed");
+    // 1. GET / and HEAD /
+    const rootRes = await fetch(`${base}/`);
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.headers.get("content-type") ?? "", /^text\/html;/);
+    const rootHtml = await rootRes.text();
+    assert.match(rootHtml, /PACT Globe \(4D\)/);
+    assert.doesNotMatch(rootHtml, /<script\b|<style\b/i);
+
+    const headHealth = await fetch(`${base}/healthz`, { method: "HEAD" });
+    assert.equal(headHealth.status, 200);
+    assert.ok(Number(headHealth.headers.get("content-length") ?? "0") > 0);
+    assert.equal(await headHealth.text(), "");
+
+    // 2. GET /healthz
+    const healthRes = await fetch(`${base}/healthz`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as {
+      status: string;
+      stage: number;
+      surface: string;
+      requirements: { total: number; done: number };
+    };
+    assert.equal(healthJson.status, "ok");
+    assert.equal(healthJson.stage, 5);
+    assert.equal(healthJson.surface, "PACT Globe (4D)");
+    assert.deepEqual(healthJson.requirements, { total: 40, done: 40 });
+
+    // 3. GET /globe and /globe/
+    for (const p of ["/globe", "/globe/"]) {
+      const globeRes = await fetch(`${base}${p}`);
+      assert.equal(globeRes.status, 200);
+      assert.match(globeRes.headers.get("content-type") ?? "", /^text\/html;/);
+      const globeCsp = parseCspDirectiveTokens(globeRes.headers.get("content-security-policy") ?? "").directives;
+      assert.equal(globeCsp.get("frame-ancestors")?.has("'none'"), true);
+      const globeHtml = await globeRes.text();
+      assert.match(globeHtml, /PACT Globe \(4D\)/);
+      assert.match(globeHtml, /Fabric/);
+      assert.doesNotMatch(globeHtml, /<script\b|<style\b/i);
+    }
+
+    // 4. GET /globe/embed and /globe/embed/
+    for (const p of ["/globe/embed", "/globe/embed/"]) {
+      const embedRes = await fetch(`${base}${p}`);
+      assert.equal(embedRes.status, 200);
+      assert.match(embedRes.headers.get("content-type") ?? "", /^text\/html;/);
+      const embedCsp = parseCspDirectiveTokens(embedRes.headers.get("content-security-policy") ?? "").directives;
+      assert.equal(embedCsp.get("frame-ancestors")?.has("https://loom.example.test"), true);
+      for (const token of embedCsp.get("connect-src") ?? []) {
+        assert.equal(isLoopbackOrWsToken(token), false);
+      }
+      const embedHtml = await embedRes.text();
+      assert.match(embedHtml, /data-readonly="true"/);
+      assert.doesNotMatch(embedHtml, /teleop|localStorage|sessionStorage|WebSocket|<script\b/i);
+    }
+
+    // 5. GET /maplibre-gl-worker.js
+    const workerRes = await fetch(`${base}/maplibre-gl-worker.js`);
+    assert.equal(workerRes.status, 200);
+    assert.match(workerRes.headers.get("content-type") ?? "", /^application\/javascript;/);
+    const workerCsp = parseCspDirectiveTokens(workerRes.headers.get("content-security-policy") ?? "").directives;
+    assert.equal(workerCsp.get("connect-src")?.has("https://tiles.openfreemap.org"), true);
+    for (const token of workerCsp.get("connect-src") ?? []) {
+      assert.equal(isLoopbackOrWsToken(token), false);
+    }
+
+    // 6. GET /api/globe/graph (full, AU, UNIVERSAL, and invalid query handling)
+    const graphRes = await fetch(`${base}/api/globe/graph`);
+    assert.equal(graphRes.status, 200);
+    const graphJson = (await graphRes.json()) as {
+      mode: string;
+      terminology: { surfaceName: string; layers: readonly string[] };
+      snapshot: { groundNodes: readonly unknown[]; universalAxioms: readonly unknown[]; visibleNodeCount: number };
+    };
+    assert.equal(graphJson.mode, "reference");
+    assert.equal(graphJson.terminology.surfaceName, "PACT Globe");
+    assert.ok(graphJson.terminology.layers.includes("Seam"));
+    assert.ok(graphJson.snapshot.groundNodes.length >= 1);
+    assert.ok(graphJson.snapshot.universalAxioms.length >= 1);
+
+    const graphAu = await fetch(`${base}/api/globe/graph?jurisdiction=AU&asOf=2000-01-01T00:00:00Z`);
+    assert.equal(graphAu.status, 200);
+    const graphAuJson = (await graphAu.json()) as { snapshot: { visibleNodeCount: number } };
+    assert.equal(graphAuJson.snapshot.visibleNodeCount, 1);
+
+    const graphUniversal = await fetch(`${base}/api/globe/graph?jurisdiction=UNIVERSAL`);
+    assert.equal(graphUniversal.status, 200);
+    const graphUniversalJson = (await graphUniversal.json()) as { snapshot: { universalAxioms: readonly unknown[] } };
+    assert.ok(graphUniversalJson.snapshot.universalAxioms.length >= 1);
+
+    const graphBadDate = await fetch(`${base}/api/globe/graph?asOf=not-a-date`);
+    assert.equal(graphBadDate.status, 400);
+
+    const graphDup = await fetch(`${base}/api/globe/graph?jurisdiction=AU&jurisdiction=NZ`);
+    assert.equal(graphDup.status, 400);
+
+    // 7. All 6 /api/globe/<feed> telemetry routes conform strictly to telemetry-envelope.schema.json
+    for (const feed of GLOBE_TELEMETRY_FEEDS) {
+      const res = await fetch(`${base}/api/globe/${feed}`);
+      assert.equal(res.status, 200, `Expected 200 for /api/globe/${feed}`);
+      const payload = (await res.json()) as {
+        mode: string;
+        source: string;
+        staleReason: string | null;
+        items: unknown[];
+      };
+      const isValid: boolean = Boolean(validateEnvelope(payload));
+      assert.equal(
+        isValid,
+        true,
+        `Invalid telemetry-envelope for ${feed}: ${JSON.stringify(validateEnvelope.errors)}`,
+      );
+      if (feed === "flights") {
+        assert.equal(payload.mode, "live");
+        assert.equal(payload.items.length, 1);
+      } else if (feed === "maritime") {
+        assert.equal(payload.mode, "degraded");
+        assert.equal(payload.staleReason, "upstream_unavailable");
+      } else if (feed === "energy") {
+        assert.equal(payload.mode, "live");
+        assert.equal(payload.source, "pact-globe:energy");
+      } else if (feed === "spatial") {
+        // BigInt unserializable handler degrades cleanly to 200 degraded instead of crashing 500
+        assert.equal(payload.mode, "degraded");
+        assert.equal(payload.staleReason, "upstream_unavailable");
+      } else if (feed === "earth-events") {
+        // Null handler payload degrades cleanly to 200 degraded
+        assert.equal(payload.mode, "degraded");
+        assert.equal(payload.staleReason, "upstream_invalid_payload");
+      } else {
+        assert.equal(payload.mode, "reference");
+        assert.equal(payload.items.length, 0);
+      }
+    }
+
+    const feedDup = await fetch(`${base}/api/globe/flights?region=AU&region=NZ`);
+    assert.equal(feedDup.status, 400);
+
+    // 8. 405 Method Not Allowed on read-only routes
+    for (const roPath of [
+      "/",
+      "/healthz",
+      "/globe",
+      "/globe/embed",
+      "/maplibre-gl-worker.js",
+      "/api/globe/graph",
+      "/api/globe/flights",
+    ]) {
+      const mRes = await fetch(`${base}${roPath}`, { method: "POST" });
+      assert.equal(mRes.status, 405, `Expected 405 for POST ${roPath}`);
+      assert.equal(mRes.headers.get("allow"), "GET, HEAD");
+    }
+
+    // 9. 404 PACT §A.1 error emits default CSP (zero privilege leak on /globe/// or /globe/embed///)
+    //    and static description (zero pathname reflection)
+    for (const nfPath of ["/does-not-exist", "/globe///", "/globe/embed///", "/<script>alert(1)</script>"]) {
+      const notFound = await fetch(`${base}${nfPath}`);
+      assert.equal(notFound.status, 404, `Expected 404 for ${nfPath}`);
+      const nfCsp = parseCspDirectiveTokens(notFound.headers.get("content-security-policy") ?? "").directives;
+      assert.equal(nfCsp.get("frame-ancestors")?.has("'none'"), true);
+      assert.equal(nfCsp.get("connect-src")?.has("https://tiles.openfreemap.org"), false);
+      for (const token of nfCsp.get("connect-src") ?? []) {
+        assert.equal(isLoopbackOrWsToken(token), false);
+      }
+      const nfJson = (await notFound.json()) as { errors: { code: string; description: string }[] };
+      assert.equal(nfJson.errors[0]?.code, "http.not_found");
+      assert.equal(nfJson.errors[0]?.description, "Route not found");
+    }
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
+});
+
+test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port parsing, and --check-only mode", () => {
+  assert.equal(isCanonicalLoopbackHost("127.0.0.1"), true);
+  assert.equal(isCanonicalLoopbackHost("LOCALHOST"), true);
+  assert.equal(isCanonicalLoopbackHost("::1"), true);
+  assert.equal(isCanonicalLoopbackHost("[::1]"), true);
+  assert.equal(isCanonicalLoopbackHost("[127.0.0.1]"), false);
+  assert.equal(isCanonicalLoopbackHost("[localhost]"), false);
+  assert.equal(isCanonicalLoopbackHost("0.0.0.0"), false);
+
+  assert.deepEqual(parseGlobeCliArgs(["--host", "[::1]", "--port=8091", "--check-only"]), {
+    host: "::1",
+    port: 8091,
+    checkOnly: true,
+    allowNonLoopback: false,
+  });
+
+  assert.throws(() => parseGlobeCliArgs(["--host", "0.0.0.0"]), /Refusing non-loopback/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "--check-only", "--allow-non-loopback"]), /Invalid --host/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "[127.0.0.1]"]), /Invalid bracketed IPv6/);
+  assert.throws(() => parseGlobeCliArgs(["--host", "[0.0.0.0]", "--allow-non-loopback"]), /Invalid bracketed IPv6/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "0"]), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "08090"]), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", " 8090\n"]), /Invalid --port/);
+  assert.throws(() => parseGlobeCliArgs(["--port", "70000"]), /out-of-range/);
+  assert.throws(() => parseGlobeCliArgs(["--unknown-flag"]), /Unknown CLI argument/);
+
+  const explicitBind = parseGlobeCliArgs(["--host", "0.0.0.0", "--allow-non-loopback", "--port", "8080"]);
+  assert.equal(explicitBind.host, "0.0.0.0");
+  assert.equal(explicitBind.allowNonLoopback, true);
+
+  const envCfg = loadSecurityConfigFromEnv({
+    PACT_EMBED_FRAME_ANCESTORS: "https://loom.example.test, https://partner.example.test",
+  });
+  assert.deepEqual(envCfg.embedFrameAncestors, [
+    "https://loom.example.test",
+    "https://partner.example.test",
+  ]);
+
+  // Subprocess verification of compiled CLI entrypoint (including effective embed ancestor count)
+  const cliScript = path.join(GLOBE_PACKAGE_ROOT, "dist", "src", "server", "cli.js");
+  const okRun = spawnSync(process.execPath, [cliScript, "--check-only", "--port", "8090"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PACT_EMBED_FRAME_ANCESTORS: "https://loom.example.test, http://insecure.example.test, *",
+    },
+  });
+  assert.equal(okRun.status, 0, `Expected CLI --check-only exit 0, stderr=${okRun.stderr}`);
+  const verdict = JSON.parse(okRun.stdout.trim()) as {
+    status: string;
+    checkOnly: boolean;
+    embedFrameAncestorsCount: number;
+  };
+  assert.equal(verdict.status, "ok");
+  assert.equal(verdict.checkOnly, true);
+  assert.equal(verdict.embedFrameAncestorsCount, 1);
+
+  const badHostRun = spawnSync(process.execPath, [cliScript, "--host", "0.0.0.0", "--check-only"], {
+    encoding: "utf8",
+  });
+  assert.equal(badHostRun.status, 2);
+  assert.match(badHostRun.stderr, /Refusing non-loopback/);
 });

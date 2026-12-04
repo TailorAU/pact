@@ -109,7 +109,6 @@ export async function raceAviationUpstreams(
       }
     }
   }, timeoutMs);
-  timeoutHandle.unref?.();
 
   try {
     const winner = await Promise.any(racePromises);

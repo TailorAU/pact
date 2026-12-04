@@ -52,7 +52,6 @@ function runWithTimeout<T>(fn: () => Promise<T>, timeoutMs: number): Promise<T> 
         reject(new Error(`Spatial query exceeded ${timeoutMs} ms timeout`));
       }
     }, timeoutMs);
-    timer.unref?.();
 
     Promise.resolve()
       .then(() => fn())

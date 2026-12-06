@@ -115,3 +115,12 @@ export function sha256JcsDigest(value: unknown): string {
   const digestHex = crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
   return `sha256:${digestHex}`;
 }
+
+/**
+ * Computes unpadded 43-char base64url SHA-256 digest over RFC 8785 canonical JSON UTF-8 bytes
+ * (PACT v2.3 §17.6 / §25.7 `payload_hash`).
+ */
+export function sha256JcsBase64Url(value: unknown): string {
+  const canonical = canonicalizeJsonRfc8785(value);
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("base64url");
+}

@@ -7,7 +7,12 @@ import { evaluateSeamBoundaryGate } from "../../src/gates/seam-gate.js";
 import { createGlobeServer } from "../../src/server/app.js";
 import * as pact from "../../src/slices/pact/index.js";
 
-function makeFreshProof(side: "local" | "remote", seamId = "seam_alpha_beta_01", nowMs = Date.now()) {
+function makeFreshProof(
+  side: "local" | "remote",
+  seamId = "seam_alpha_beta_01",
+  nowMs = Date.now(),
+  payloadHash?: string,
+) {
   return {
     type: "fido2-assertion",
     principal_id: side === "local" ? "did:web:alpha-lead.example" : "did:web:beta-lead.example",
@@ -18,7 +23,17 @@ function makeFreshProof(side: "local" | "remote", seamId = "seam_alpha_beta_01",
     signature: `base64url-sig-${side}`,
     alg: "webauthn-es256",
     alg_version: "1",
-    payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    payload_hash:
+      payloadHash ??
+      pact.computeSeamManifestPayloadHash({
+        seam_id: seamId,
+        local_loom_ref: "loom:org-alpha",
+        local_fabric_ref: "fabric:project-a",
+        remote_loom_ref: "loom:org-beta",
+        remote_fabric_ref: "fabric:project-b",
+        scope: ["citations.read"],
+        status: "active",
+      }),
     scope: `pact.apply.seam:${seamId}`,
     effect_class: "external-irreversible" as const,
   };
@@ -112,6 +127,24 @@ test("M4 PACT-002 & PACT-003: Seam verifier rejects future skew, delegation chai
   );
   assert.equal(weakEffect.statusCode, 403);
 
+  // Placeholder "AAA..." payload_hash and tampered body -> 403 auth.payload_hash_mismatch (PGB-005)
+  const placeholderHash = await pact.verifySeamManifestEndpoint(
+    {
+      ...baseManifest,
+      local_proof: { ...baseManifest.local_proof, payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    },
+    now,
+  );
+  assert.equal(placeholderHash.statusCode, 403);
+  assert.equal("errors" in placeholderHash.body && placeholderHash.body.errors[0]?.code, "auth.payload_hash_mismatch");
+
+  const tamperedBody = await pact.verifySeamManifestEndpoint(
+    { ...baseManifest, scope: ["citations.read", "citations.write"] },
+    now,
+  );
+  assert.equal(tamperedBody.statusCode, 403);
+  assert.equal("errors" in tamperedBody.body && tamperedBody.body.errors[0]?.code, "auth.payload_hash_mismatch");
+
   // Revoked seam -> 403
   const revoked = await pact.verifySeamManifestEndpoint({ ...baseManifest, status: "revoked" }, now);
   assert.equal(revoked.statusCode, 403);
@@ -174,6 +207,17 @@ test("M4 live HTTP routes: /api/v1/pact/truth, /api/v1/pact/citations/:id, and /
     });
     assert.equal(verifyOk.status, 200);
     assert.equal(validateSeamRes(await verifyOk.json()), true);
+
+    const verifyPlaceholder = await fetch(`${base}/api/v1/pact/seams/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...validSeam,
+        local_proof: { ...validSeam.local_proof, payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+      }),
+    });
+    assert.equal(verifyPlaceholder.status, 403);
+    assert.equal(validateSeamRes(await verifyPlaceholder.json()), true);
 
     const verifyWildcard = await fetch(`${base}/api/v1/pact/seams/verify`, {
       method: "POST",

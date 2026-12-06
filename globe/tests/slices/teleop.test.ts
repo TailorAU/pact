@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { evaluatePact25TeleopGate } from "../../src/gates/pact25-gate.js";
 import { evaluatePrivacyBoundaryGate } from "../../src/gates/privacy-gate.js";
 import * as teleop from "../../src/slices/teleop/index.js";
+import { computeHardwareMandatePayloadHash } from "../../src/slices/teleop/pact25-gate.js";
 import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
 test("M5 TELEOP-002..008: real slices/teleop passes Stage 4 evaluatePact25TeleopGate with 0 faults", () => {
@@ -85,8 +87,31 @@ test("M5 regression: TS hash privacy strips encoded/uppercase/multi-param r:, st
     assert.equal(cleaned.includes("153."), false, `${dirty} -> ${cleaned}`);
   }
 
-  // Strict RFC 3339 asserted_at, DID whitespace, biometric bounds, and verifier_id validation
+  // Strict RFC 3339 asserted_at, DID whitespace, biometric bounds, verifier_id, and real JCS payload_hash validation (PGB-005)
   const now = Date.UTC(2026, 11, 3, 6, 0, 0);
+  const baseMandate = {
+    mandateId: "mnd_1",
+    robotId: "unitree-h1-01",
+    expiresAtMs: now + 60_000,
+    humanAttested: true,
+    maxVxMps: 0.3,
+    geofenceRadiusM: 50,
+  };
+  const computedHash = computeHardwareMandatePayloadHash(baseMandate);
+  const nodeCryptoHash = crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        geofence_radius_m: baseMandate.geofenceRadiusM,
+        mandate_id: baseMandate.mandateId,
+        max_vx_mps: baseMandate.maxVxMps,
+        robot_id: baseMandate.robotId,
+      }),
+      "utf8",
+    )
+    .digest("base64url");
+  assert.equal(computedHash, nodeCryptoHash, "Pure-TS SHA-256 JCS payload_hash must match node:crypto byte-for-byte");
+
   const validProof = {
     type: "fido2-assertion",
     principal_id: "did:web:operator.example",
@@ -97,19 +122,22 @@ test("M5 regression: TS hash privacy strips encoded/uppercase/multi-param r:, st
     signature: "sig-1",
     alg: "webauthn-es256",
     alg_version: "1",
-    payload_hash: "B".repeat(43),
+    payload_hash: computedHash,
     scope: "pact.apply.teleop:unitree-h1-01",
     effect_class: "external-irreversible" as const,
   };
-  const baseMandate = {
-    mandateId: "mnd_1",
-    robotId: "unitree-h1-01",
-    expiresAtMs: now + 60_000,
-    humanAttested: true,
-    maxVxMps: 0.3,
-    geofenceRadiusM: 50,
-  };
+  assert.equal(
+    teleop.evaluateHardwareAuthGate("hardware", "unitree-h1-01", { ...baseMandate, authorizationProof: validProof }, now).allowed,
+    true,
+  );
+  // Mutating speed limit without re-hashing fails closed (PGB-005)
+  assert.equal(
+    teleop.evaluateHardwareAuthGate("hardware", "unitree-h1-01", { ...baseMandate, maxVxMps: 0.4, authorizationProof: validProof }, now).allowed,
+    false,
+  );
   for (const badProof of [
+    { ...validProof, payload_hash: "B".repeat(43) },
+    { ...validProof, payload_hash: "A".repeat(43) },
     { ...validProof, asserted_at: "2026-12-03" },
     { ...validProof, principal_id: "did:web:   " },
     { ...validProof, verifier_signed_nonce: true, verifier_id: "not-a-did" },

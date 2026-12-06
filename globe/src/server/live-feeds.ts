@@ -1,13 +1,19 @@
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
 import {
+  collectMaritimeSocketWindow,
   createStaleGraceCache,
+  decodeMaritimeFramesSynchronously,
   extractBoundedPkzipCsv,
   invokeTelemetryAdapter,
+  MAX_SPATIAL_QUERY_TIMEOUT_MS,
   parseEnergyDispatchNer393,
   propagateOrbitTrack,
   quantizeSpatialCacheKey,
+  queryPublicSpatialTruth,
+  raceAviationUpstreams,
   readBoundedBytes,
-  resolveStationByPrefixFirst,
+  type MaritimeRawFrame,
+  type MaritimeSocketLike,
 } from "../slices/feeds/index.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
 import type { GlobeTelemetryFeedName } from "./app.js";
@@ -27,15 +33,20 @@ export interface LiveTelemetryOptions {
   readonly fetchImpl?: FetchLike;
   readonly timeoutMs?: number;
   readonly now?: () => number;
+  readonly maritimeFramesProvider?: (signal: AbortSignal) => Promise<readonly MaritimeRawFrame[]>;
+  readonly maritimeSocketFactory?: () => MaritimeSocketLike;
+  readonly spatialQueries?: readonly (() => Promise<readonly Record<string, unknown>[]>)[] ;
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
+const AVIATION_RACE_TIMEOUT_MS = 2_000;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_AIRCRAFT_ITEMS = 250;
 const MAX_EARTH_EVENTS = 80;
 const MAX_EONET_ITEMS = 40;
 const MAX_USGS_ITEMS = 40;
+const MAX_WEATHER_FRAMES = 16;
 const MAX_SPATIAL_QUERY_LEN = 64;
 const ORBIT_STEP_MINUTES = 3;
 const DIST_BUCKETS_NM = [25, 50, 100, 150, 200, 250] as const;
@@ -43,6 +54,7 @@ const FLIGHT_CELL_STEP_DEG = 0.5;
 const NEMWEB_DIR_URL = "https://nemweb.com.au/Reports/Current/DispatchIS_Reports/";
 const EONET_OPEN_URL = "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=40";
 const USGS_QUAKES_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson";
+const RAINVIEWER_MAPS_URL = "https://api.rainviewer.com/public/weather-maps.json";
 // Real AEMO NEMWEB DispatchIS filenames carry 12-digit timestamps and 16-digit sequence numbers (allow 14..18).
 const NEMWEB_ZIP_RE = /PUBLIC_DISPATCHIS_(\d{12})_(\d{14,18})\.zip/g;
 const FLIGHT_ICAO_RE = /^[0-9a-f]{6}$/i;
@@ -67,6 +79,15 @@ const CURATED_SPATIAL_STATIONS = [
   { id: "INTL-ISO-GENEVA", name: "ISO/IEC Geneva Standards Headquarters", kind: "authority-hq", jurisdiction: "INTL", lat: 46.2044, lon: 6.1432 },
   { id: "INTL-ICAO-MONTREAL", name: "ICAO Montreal Civil Aviation Headquarters", kind: "authority-hq", jurisdiction: "INTL", lat: 45.5008, lon: -73.5639 },
   { id: "INTL-IMO-LONDON", name: "IMO London Maritime Headquarters", kind: "authority-hq", jurisdiction: "INTL", lat: 51.4937, lon: -0.1217 },
+] as const;
+
+const CURATED_INFRA_REFERENCE = [
+  { id: "INFRA-AU-SYD-LANDING", name: "Sydney Trans-Pacific Submarine Cable Reference", kind: "submarine-cable", jurisdiction: "AU-NSW", lat: -33.8915, lon: 151.2767 },
+  { id: "INFRA-AU-PER-LANDING", name: "Perth Indian Ocean Submarine Cable Reference", kind: "submarine-cable", jurisdiction: "AU-WA", lat: -31.9505, lon: 115.8605 },
+  { id: "INFRA-AU-NEM-MURRAYLINK", name: "Victoria-South Australia HVDC Interconnector (V-S-MNSP1)", kind: "grid-interconnector", jurisdiction: "AU", lat: -34.262, lon: 141.615 },
+  { id: "INFRA-AU-NEM-BASSLINK", name: "Victoria-Tasmania HVDC Interconnector Reference", kind: "grid-interconnector", jurisdiction: "AU", lat: -39.85, lon: 146.75 },
+  { id: "INFRA-INTL-SGP-HUB", name: "Singapore Strait Maritime & Fiber Reference Hub", kind: "submarine-cable", jurisdiction: "SG", lat: 1.2644, lon: 103.822 },
+  { id: "INFRA-INTL-TYO-HUB", name: "Tokyo Trans-Pacific Fiber Landing Reference", kind: "submarine-cable", jurisdiction: "JP", lat: 35.6162, lon: 139.7755 },
 ] as const;
 
 function defaultFetch(): FetchLike {
@@ -261,7 +282,8 @@ function normalizeAircraftRecords(payload: unknown): readonly Record<string, unk
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("ADS-B payload is not an object");
   }
-  const ac = (payload as Record<string, unknown>)["ac"];
+  const recObj = payload as Record<string, unknown>;
+  const ac = Array.isArray(recObj["ac"]) ? recObj["ac"] : Array.isArray(recObj["aircraft"]) ? recObj["aircraft"] : null;
   if (!Array.isArray(ac)) {
     throw new Error("ADS-B payload missing aircraft array");
   }
@@ -468,6 +490,52 @@ function parseUsgsQuakes(payload: unknown): Record<string, unknown>[] {
   return out;
 }
 
+function parseRainViewerFrames(payload: unknown): Record<string, unknown>[] {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("Weather radar payload is not an object");
+  }
+  const root = payload as Record<string, unknown>;
+  const host = typeof root["host"] === "string" && validateExternalEntityUrl(root["host"]) ? root["host"] : null;
+  const radar = root["radar"];
+  if (!host || !radar || typeof radar !== "object" || Array.isArray(radar)) {
+    throw new Error("Weather radar payload missing host or radar frames");
+  }
+  const radarObj = radar as Record<string, unknown>;
+  const past = Array.isArray(radarObj["past"]) ? radarObj["past"] : [];
+  const nowcast = Array.isArray(radarObj["nowcast"]) ? radarObj["nowcast"] : [];
+  const combined = [
+    ...past.map((frame) => ({ kind: "observed", frame })),
+    ...nowcast.map((frame) => ({ kind: "nowcast", frame })),
+  ];
+  const out: Record<string, unknown>[] = [];
+  for (const entry of combined) {
+    if (!entry.frame || typeof entry.frame !== "object" || Array.isArray(entry.frame)) {
+      continue;
+    }
+    const rec = entry.frame as Record<string, unknown>;
+    const tsSec = typeof rec["time"] === "number" && Number.isFinite(rec["time"]) ? rec["time"] : Number.NaN;
+    const tilePath = typeof rec["path"] === "string" ? rec["path"].trim() : "";
+    if (!Number.isFinite(tsSec) || !tilePath.startsWith("/")) {
+      continue;
+    }
+    const timestamp = safeIsoOrNull(tsSec * 1000);
+    if (!timestamp) {
+      continue;
+    }
+    out.push({
+      id: `rainviewer:${entry.kind}:${Math.floor(tsSec)}`,
+      kind: entry.kind,
+      timestamp,
+      tilePath: tilePath.slice(0, 128),
+      host,
+    });
+    if (out.length >= MAX_WEATHER_FRAMES) {
+      break;
+    }
+  }
+  return out;
+}
+
 /**
  * Builds bounded, stale-grace-cached live public telemetry route handlers for /api/globe/*
  * reusing Stage 5 feeds slice adapters, PKZIP/stream guards, NER Clause 3.9.3 parser, and orbit guards.
@@ -482,6 +550,7 @@ export function createLiveTelemetryHandlers(
     typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? Math.max(1, Math.min(15_000, Math.floor(options.timeoutMs)))
       : DEFAULT_FETCH_TIMEOUT_MS;
+  const aviationTimeoutMs = Math.min(timeoutMs, AVIATION_RACE_TIMEOUT_MS);
   const rawNow = options.now ?? (() => Date.now());
   const safeNowMs = (): number => {
     const value = rawNow();
@@ -500,6 +569,10 @@ export function createLiveTelemetryHandlers(
     { namespace: "earth-events", maxEntries: 4, maxBytes: 2 * 1024 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
     safeNowMs,
   );
+  const weatherCache = createStaleGraceCache(
+    { namespace: "weather", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
 
   return {
     flights: async (url, reqSignal) => {
@@ -515,7 +588,7 @@ export function createLiveTelemetryHandlers(
 
       const endpoints = [
         { name: "adsb.lol", url: `https://api.adsb.lol/v2/point/${qLat}/${qLon}/${distBucket}` },
-        { name: "airplanes.live", url: `https://api.airplanes.live/v2/point/${qLat}/${qLon}/${distBucket}` },
+        { name: "adsb.fi", url: `https://opendata.adsb.fi/api/v3/lat/${qLat}/lon/${qLon}/dist/${distBucket}` },
       ] as const;
 
       const fallbackController = new AbortController();
@@ -525,30 +598,29 @@ export function createLiveTelemetryHandlers(
           adapterId: "pact-globe:flights",
           fetch: async () => {
             const cached = await flightsCache.getOrLoad(cacheKey, async () => {
-              // Detached per-miss AbortControllers prevent Client A disconnect from aborting Client B.
-              const controllers = endpoints.map(() => new AbortController());
-              try {
-                const attempts = endpoints.map(async (ep, idx) => {
-                  const sub = controllers[idx]!;
-                  const bytes = await fetchBoundedBuffer(fetchImpl, ep.url, MAX_JSON_STREAM_BYTES, timeoutMs, sub.signal);
-                  const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
-                  const items = normalizeAircraftRecords(parsed);
-                  return { source: ep.name, items };
-                });
-                let winner: { readonly source: string; readonly items: readonly Record<string, unknown>[] };
-                try {
-                  winner = await Promise.any(attempts);
-                } catch {
-                  throw new Error("All ADS-B aviation upstreams unavailable");
-                }
-                return { source: winner.source, items: winner.items, fetchedAtMs: safeNowMs() };
-              } finally {
-                for (const c of controllers) {
-                  if (!c.signal.aborted) {
-                    c.abort(new Error("Aviation upstream race settled"));
-                  }
-                }
-              }
+              // Detached per-miss race enforces <= 2,000 ms miss SLA (REQ-PG-FEEDS-004, PGB-002).
+              const raceResult = await raceAviationUpstreams(
+                endpoints.map(
+                  (ep) => async (signal: AbortSignal) => {
+                    const bytes = await fetchBoundedBuffer(
+                      fetchImpl,
+                      ep.url,
+                      MAX_JSON_STREAM_BYTES,
+                      aviationTimeoutMs,
+                      signal,
+                    );
+                    const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+                    return normalizeAircraftRecords(parsed);
+                  },
+                ),
+                { timeoutMs: aviationTimeoutMs },
+              );
+              const winnerEp = endpoints[raceResult.winnerIndex] ?? endpoints[0];
+              return {
+                source: winnerEp.name,
+                items: raceResult.records.map((r) => r.raw),
+                fetchedAtMs: safeNowMs(),
+              };
             });
 
             return {
@@ -720,17 +792,106 @@ export function createLiveTelemetryHandlers(
       };
     },
 
-    maritime: async () => ({
-      mode: "reference",
-      source: "pact-globe-reference:maritime",
-      fetchedAt: safeIsoTimestamp(safeNowMs()),
-      staleReason: null,
-      items: [],
-    }),
+    maritime: async (_url, reqSignal) => {
+      const nowMs = safeNowMs();
+      const fallbackController = new AbortController();
+      const effectiveSignal = reqSignal ?? fallbackController.signal;
+      if (options.maritimeSocketFactory) {
+        const socketFactory = options.maritimeSocketFactory;
+        return invokeTelemetryAdapter(
+          {
+            adapterId: "pact-globe:maritime",
+            fetch: async () => {
+              const decoded = await collectMaritimeSocketWindow(socketFactory());
+              if (decoded.serverError !== null) {
+                return {
+                  mode: "degraded",
+                  source: "ais-stream",
+                  fetchedAt: safeIsoTimestamp(safeNowMs()),
+                  staleReason: decoded.serverError,
+                  items: decoded.vessels,
+                };
+              }
+              return {
+                mode: decoded.vessels.length > 0 ? "live" : "reference",
+                source: decoded.vessels.length > 0 ? "ais-stream" : "pact-globe-reference:maritime",
+                fetchedAt: safeIsoTimestamp(safeNowMs()),
+                staleReason: null,
+                items: decoded.vessels,
+              };
+            },
+          },
+          {},
+          effectiveSignal,
+        );
+      }
+      if (options.maritimeFramesProvider) {
+        const provider = options.maritimeFramesProvider;
+        return invokeTelemetryAdapter(
+          {
+            adapterId: "pact-globe:maritime",
+            fetch: async (_params, signal) => {
+              const rawFrames = await provider(signal);
+              const decoded = decodeMaritimeFramesSynchronously(rawFrames);
+              if (decoded.serverError !== null) {
+                return {
+                  mode: "degraded",
+                  source: "ais-stream",
+                  fetchedAt: safeIsoTimestamp(safeNowMs()),
+                  staleReason: decoded.serverError,
+                  items: decoded.vessels,
+                };
+              }
+              return {
+                mode: decoded.vessels.length > 0 ? "live" : "reference",
+                source: decoded.vessels.length > 0 ? "ais-stream" : "pact-globe-reference:maritime",
+                fetchedAt: safeIsoTimestamp(safeNowMs()),
+                staleReason: null,
+                items: decoded.vessels,
+              };
+            },
+          },
+          {},
+          effectiveSignal,
+        );
+      }
+      const emptyDecoded = decodeMaritimeFramesSynchronously([]);
+      return {
+        mode: "reference",
+        source: "pact-globe-reference:maritime",
+        fetchedAt: safeIsoTimestamp(nowMs),
+        staleReason: emptyDecoded.serverError,
+        items: emptyDecoded.vessels,
+      };
+    },
 
     spatial: async (url) => {
       const nowMs = safeNowMs();
       const q = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SPATIAL_QUERY_LEN);
+      const stationIds = CURATED_SPATIAL_STATIONS.map((s) => s.id);
+      const liveRows: Record<string, unknown>[] = [];
+      const spatialQueries = (options.spatialQueries ?? []).map((queryFn) => async () => {
+        const rows = await queryFn();
+        if (Array.isArray(rows)) {
+          liveRows.push(...rows);
+        }
+        return rows;
+      });
+      const truth = await queryPublicSpatialTruth(
+        spatialQueries,
+        stationIds,
+        q,
+        Math.min(timeoutMs, MAX_SPATIAL_QUERY_TIMEOUT_MS),
+      );
+      if (truth.dbConnected) {
+        return {
+          mode: truth.mode,
+          source: "pact-globe-spatial-db",
+          fetchedAt: safeIsoTimestamp(nowMs),
+          staleReason: truth.mode === "degraded" ? "partial_spatial_query_failure" : null,
+          items: liveRows,
+        };
+      }
       if (!q) {
         return {
           mode: "reference",
@@ -740,13 +901,8 @@ export function createLiveTelemetryHandlers(
           items: CURATED_SPATIAL_STATIONS,
         };
       }
-      // Disambiguates exact station IDs by prefix first (REQ-PG-FEEDS-007); falls back to substring name match.
-      const matchedId = resolveStationByPrefixFirst(
-        CURATED_SPATIAL_STATIONS.map((s) => s.id),
-        q,
-      );
-      const items = matchedId
-        ? CURATED_SPATIAL_STATIONS.filter((s) => s.id === matchedId)
+      const items = truth.matchedStation
+        ? CURATED_SPATIAL_STATIONS.filter((s) => s.id === truth.matchedStation)
         : CURATED_SPATIAL_STATIONS.filter((s) => s.name.toLowerCase().includes(q.toLowerCase()));
       return {
         mode: "reference",
@@ -756,5 +912,47 @@ export function createLiveTelemetryHandlers(
         items,
       };
     },
+
+    weather: async (_url, reqSignal) => {
+      const fallbackController = new AbortController();
+      const effectiveSignal = reqSignal ?? fallbackController.signal;
+      return invokeTelemetryAdapter(
+        {
+          adapterId: "pact-globe:weather",
+          fetch: async () => {
+            const cached = await weatherCache.getOrLoad("rainviewer-global", async () => {
+              const sharedController = new AbortController();
+              const bytes = await fetchBoundedBuffer(
+                fetchImpl,
+                RAINVIEWER_MAPS_URL,
+                MAX_JSON_STREAM_BYTES,
+                timeoutMs,
+                sharedController.signal,
+              );
+              const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+              const items = parseRainViewerFrames(parsed);
+              return { items, fetchedAtMs: safeNowMs() };
+            });
+            return {
+              mode: cached.mode,
+              source: "rainviewer-public-radar",
+              fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+              staleReason: cached.mode === "degraded" ? (cached.staleReason ?? "stale_cache") : null,
+              items: cached.value.items,
+            };
+          },
+        },
+        {},
+        effectiveSignal,
+      );
+    },
+
+    infra: async () => ({
+      mode: "reference",
+      source: "pact-globe-infra-reference",
+      fetchedAt: safeIsoTimestamp(safeNowMs()),
+      staleReason: null,
+      items: CURATED_INFRA_REFERENCE,
+    }),
   };
 }

@@ -8,6 +8,7 @@ import * as map from "../../src/slices/map/index.js";
 import * as feeds from "../../src/slices/feeds/index.js";
 import * as pact from "../../src/slices/pact/index.js";
 import * as teleop from "../../src/slices/teleop/index.js";
+import { computeHardwareMandatePayloadHash } from "../../src/slices/teleop/pact25-gate.js";
 import * as ux from "../../src/slices/ux/index.js";
 import * as security from "../../src/slices/security/index.js";
 
@@ -29,7 +30,7 @@ const REFERENCE_H1_PROFILE = {
   sandboxOrigin: { lat: -35.2809, lon: 149.13 },
 } as const;
 
-function makeFreshSampleAuthProof(nowMs: number = Date.now()) {
+function makeFreshSampleAuthProof(nowMs: number = Date.now(), payloadHash?: string) {
   return {
     type: "fido2-assertion",
     principal_id: "did:web:human.example",
@@ -40,7 +41,17 @@ function makeFreshSampleAuthProof(nowMs: number = Date.now()) {
     signature: "base64url-signature-placeholder",
     alg: "webauthn-es256",
     alg_version: "1",
-    payload_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    payload_hash:
+      payloadHash ??
+      pact.computeSeamManifestPayloadHash({
+        seam_id: "seam_alpha_beta_01",
+        local_loom_ref: "loom:org-alpha",
+        local_fabric_ref: "fabric:alpha",
+        remote_loom_ref: "loom:org-beta",
+        remote_fabric_ref: "fabric:beta",
+        scope: ["citations.read"],
+        status: "active",
+      }),
     scope: "pact.apply.seam:seam_alpha_beta_01",
     effect_class: "external-irreversible" as const,
   };
@@ -678,7 +689,15 @@ export const STAGE2_SCENARIO_BINDINGS: ReadonlyMap<string, ScenarioBinding> = ne
           expiresAtMs: now + 60_000,
           humanAttested: true,
           authorizationProof: {
-            ...makeFreshSampleAuthProof(now),
+            ...makeFreshSampleAuthProof(
+              now,
+              computeHardwareMandatePayloadHash({
+                mandateId: "mnd_1",
+                robotId: "unitree-h1-01",
+                maxVxMps: 0.3,
+                geofenceRadiusM: 50,
+              }),
+            ),
             scope: "pact.apply.teleop:unitree-h1-01",
           },
           maxVxMps: 0.3,

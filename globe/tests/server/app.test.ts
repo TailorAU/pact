@@ -35,6 +35,10 @@ test("classifyRouteSecurityTier maps exact four security tiers without leaking o
   assert.equal(classifyRouteSecurityTier("/globe"), "globe");
   assert.equal(classifyRouteSecurityTier("/globe/"), "globe");
   assert.equal(classifyRouteSecurityTier("/globe///"), "default");
+  assert.equal(classifyRouteSecurityTier("/map"), "globe");
+  assert.equal(classifyRouteSecurityTier("/map/"), "globe");
+  assert.equal(classifyRouteSecurityTier("/map///"), "default");
+  assert.equal(classifyRouteSecurityTier("/favicon.ico"), "default");
   assert.equal(classifyRouteSecurityTier("/globe/embed"), "embed");
   assert.equal(classifyRouteSecurityTier("/globe/embed/"), "embed");
   assert.equal(classifyRouteSecurityTier("/globe/embed///"), "default");
@@ -124,10 +128,10 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
     assert.equal(healthJson.surface, "PACT Globe (4D)");
     assert.deepEqual(healthJson.requirements, { total: 40, done: 40 });
 
-    // 3. GET /globe and /globe/
-    for (const p of ["/globe", "/globe/"]) {
+    // 3. GET /globe, /globe/, /map, /map/ (PGB-002) and /favicon.ico (PGB-007)
+    for (const p of ["/globe", "/globe/", "/map", "/map/"]) {
       const globeRes = await fetch(`${base}${p}`);
-      assert.equal(globeRes.status, 200);
+      assert.equal(globeRes.status, 200, `Expected 200 for ${p}`);
       assert.match(globeRes.headers.get("content-type") ?? "", /^text\/html;/);
       const globeCsp = parseCspDirectiveTokens(globeRes.headers.get("content-security-policy") ?? "").directives;
       assert.equal(globeCsp.get("frame-ancestors")?.has("'none'"), true);
@@ -136,6 +140,19 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       assert.match(globeHtml, /Fabric/);
       assertExternalScriptsOnly(globeHtml, ["/assets/maplibre-gl-csp.js", "/assets/globe-app.js"]);
     }
+
+    const favRes = await fetch(`${base}/favicon.ico`);
+    assert.equal(favRes.status, 200);
+    assert.equal(favRes.headers.get("content-type"), "image/x-icon");
+    const favCsp = parseCspDirectiveTokens(favRes.headers.get("content-security-policy") ?? "").directives;
+    assert.equal(favCsp.get("frame-ancestors")?.has("'none'"), true);
+    assert.equal(favCsp.get("connect-src")?.has("https://tiles.openfreemap.org"), false);
+    const favBuf = new Uint8Array(await favRes.arrayBuffer());
+    assert.ok(favBuf.byteLength > 22, "Favicon ICO payload must be non-empty");
+    assert.deepEqual([...favBuf.slice(0, 6)], [0x00, 0x00, 0x01, 0x00, 0x01, 0x00], "Valid ICO header magic bytes");
+    const favHead = await fetch(`${base}/favicon.ico`, { method: "HEAD" });
+    assert.equal(favHead.status, 200);
+    assert.equal(await favHead.text(), "");
 
     // 4. GET /globe/embed and /globe/embed/
     for (const p of ["/globe/embed", "/globe/embed/"]) {
@@ -276,24 +293,45 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
     const feedDup = await fetch(`${base}/api/globe/flights?region=AU&region=NZ`);
     assert.equal(feedDup.status, 400);
 
+    // PG-DATA-04 route aliases: /api/globe/vessels -> maritime, /api/globe/earth -> earth-events
+    const vesselsRes = await fetch(`${base}/api/globe/vessels`);
+    assert.equal(vesselsRes.status, 200);
+    const vesselsJson = (await vesselsRes.json()) as { mode: string; staleReason: string | null };
+    assert.equal(Boolean(validateEnvelope(vesselsJson)), true);
+    assert.equal(vesselsJson.mode, "degraded");
+    assert.equal(vesselsJson.staleReason, "upstream_unavailable");
+
+    const earthAliasRes = await fetch(`${base}/api/globe/earth`);
+    assert.equal(earthAliasRes.status, 200);
+    const earthAliasJson = (await earthAliasRes.json()) as { mode: string; staleReason: string | null };
+    assert.equal(Boolean(validateEnvelope(earthAliasJson)), true);
+    assert.equal(earthAliasJson.mode, "degraded");
+    assert.equal(earthAliasJson.staleReason, "upstream_invalid_payload");
+
     // 8. 405 Method Not Allowed on read-only routes
     for (const roPath of [
       "/",
       "/healthz",
+      "/favicon.ico",
       "/globe",
+      "/map",
       "/globe/embed",
       "/maplibre-gl-worker.js",
       "/api/globe/graph",
       "/api/globe/flights",
+      "/api/globe/vessels",
+      "/api/globe/earth",
+      "/api/globe/weather",
+      "/api/globe/infra",
     ]) {
       const mRes = await fetch(`${base}${roPath}`, { method: "POST" });
       assert.equal(mRes.status, 405, `Expected 405 for POST ${roPath}`);
       assert.equal(mRes.headers.get("allow"), "GET, HEAD");
     }
 
-    // 9. 404 PACT §A.1 error emits default CSP (zero privilege leak on /globe/// or /globe/embed///)
+    // 9. 404 PACT §A.1 error emits default CSP (zero privilege leak on /globe///, /map///, or /globe/embed///)
     //    and static description (zero pathname reflection)
-    for (const nfPath of ["/does-not-exist", "/globe///", "/globe/embed///", "/<script>alert(1)</script>"]) {
+    for (const nfPath of ["/does-not-exist", "/globe///", "/map///", "/globe/embed///", "/<script>alert(1)</script>"]) {
       const notFound = await fetch(`${base}${nfPath}`);
       assert.equal(notFound.status, 404, `Expected 404 for ${nfPath}`);
       const nfCsp = parseCspDirectiveTokens(notFound.headers.get("content-security-policy") ?? "").directives;

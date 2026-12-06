@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import asyncio
+import base64
+import hashlib
 import json
 import math
+import os
+import struct
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
-from policy import TeleopBridgeConfig, TeleopSafetyController
+from policy import TeleopBridgeConfig, TeleopSafetyController, compute_hardware_mandate_payload_hash
+from server import TeleopWebSocketServer, WS_GUID
 
 
-def _make_proof(robot_id: str = "unitree-h1-01", asserted_at_s: float = 1_796_300_000.0) -> dict[str, object]:
+def _make_proof(
+    robot_id: str = "unitree-h1-01",
+    asserted_at_s: float = 1_796_300_000.0,
+    mandate_id: str = "mnd_hw_01",
+    max_vx_mps: float = 0.3,
+    geofence_radius_m: float = 50.0,
+) -> dict[str, object]:
     iso = datetime.fromtimestamp(asserted_at_s, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     return {
         "type": "fido2-assertion",
@@ -25,7 +38,7 @@ def _make_proof(robot_id: str = "unitree-h1-01", asserted_at_s: float = 1_796_30
         "signature": "base64url-hw-sig",
         "alg": "webauthn-es256",
         "alg_version": "1",
-        "payload_hash": "B" * 43,
+        "payload_hash": compute_hardware_mandate_payload_hash(mandate_id, robot_id, max_vx_mps, geofence_radius_m),
         "scope": f"pact.apply.teleop:{robot_id}",
         "effect_class": "external-irreversible",
     }
@@ -352,12 +365,312 @@ class TeleopSafetyControllerTests(unittest.TestCase):
                 },
                 wall,
             ),
+            ({"mandate_id": "mnd_hw_01", "mandate_attested": True, "authorization_proof": {**base_proof, "payload_hash": "B" * 43}}, wall),
             ({"mandate_id": "mnd_hw_01", "mandate_attested": True, "authorization_proof": base_proof}, math.nan),
         ]
         for extra, wall_ts in bad_hw_cases:
             payload = {"vx": 0.0, "vy": 0.0, "yaw": 0.0, "posture": "stand", "estop": False, "estop_release": True, **extra}
             self.assertFalse(hw.apply_command("pilot-1", payload, 1.0, now_wall_s=wall_ts))
             self.assertTrue(hw.estop_latched)
+
+
+class _RawWsClient:
+    """Minimal stdlib RFC 6455 WebSocket test client for real loopback TCP integration tests."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+
+    @classmethod
+    async def connect(
+        cls,
+        host: str,
+        port: int,
+        origin: str | None = "http://127.0.0.1:8080",
+        path: str = "/",
+        bearer_token: str | None = None,
+    ) -> _RawWsClient:
+        reader, writer = await asyncio.open_connection(host, port)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host}:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            req_lines.append(f"Origin: {origin}")
+        if bearer_token is not None:
+            req_lines.append(f"Authorization: Bearer {bearer_token}")
+        req_lines.extend(["", ""])
+        writer.write("\r\n".join(req_lines).encode("ascii"))
+        await writer.drain()
+
+        raw_resp = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+        resp_text = raw_resp.decode("iso-8859-1")
+        expected_accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if "101 Switching Protocols" not in resp_text or f"Sec-WebSocket-Accept: {expected_accept}" not in resp_text:
+            writer.close()
+            await writer.wait_closed()
+            raise RuntimeError(f"Unexpected WS handshake response: {resp_text!r}")
+        return cls(reader, writer)
+
+    async def send_json(self, obj: dict[str, object]) -> None:
+        payload = json.dumps(obj).encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.writer.write(bytes(header) + mask + masked)
+        await self.writer.drain()
+
+    async def recv_frame(self, timeout: float = 2.0) -> tuple[int, bytes]:
+        head = await asyncio.wait_for(self.reader.readexactly(2), timeout=timeout)
+        opcode = head[0] & 0x0F
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await asyncio.wait_for(self.reader.readexactly(2), timeout=timeout))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await asyncio.wait_for(self.reader.readexactly(8), timeout=timeout))[0]
+        payload = await asyncio.wait_for(self.reader.readexactly(length), timeout=timeout) if length else b""
+        return (opcode, payload)
+
+    async def recv_json(self, timeout: float = 2.0) -> dict[str, object]:
+        opcode, payload = await self.recv_frame(timeout=timeout)
+        if opcode != 0x1:
+            raise AssertionError(f"Expected text frame (0x1), got opcode 0x{opcode:x} payload={payload!r}")
+        return json.loads(payload.decode("utf-8"))
+
+    async def close(self) -> None:
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except OSError:
+            pass
+
+
+class LiveWebSocketBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_connect_prerelease_release_drive_limits_and_300ms_deadman(self) -> None:
+        emitted: list[tuple[float, float, float, str, bool]] = []
+        ctrl = TeleopSafetyController(
+            TeleopBridgeConfig(
+                robot_id="unitree-h1",
+                mode="sandbox",
+                allowed_origins=("http://127.0.0.1:8080",),
+                max_vx_mps=0.3,
+                geofence_radius_m=50.0,
+            ),
+            on_command=lambda vx, vy, yaw, posture, estop: emitted.append((vx, vy, yaw, posture, estop)),
+        )
+        srv = TeleopWebSocketServer("127.0.0.1", 0, ctrl)
+        await srv.start()
+        try:
+            pilot = await _RawWsClient.connect("127.0.0.1", srv.port, origin="http://127.0.0.1:8080")
+            try:
+                # 1. Immediate connect teleop.state boots E-Stop latched
+                init_state = await pilot.recv_json()
+                self.assertEqual(init_state["type"], "teleop.state")
+                self.assertTrue(init_state["estop"])
+                self.assertEqual(init_state["mode"], "sandbox")
+                self.assertEqual(init_state["robot_id"], "unitree-h1")
+                self.assertEqual(init_state["deadman_ms"], 300)
+                self.assertEqual(init_state["reason"], "connected")
+                self.assertIsInstance(init_state["cmd_ts"], int)
+                self.assertIsInstance(init_state["lat"], float)
+                self.assertIsInstance(init_state["lon"], float)
+
+                # 2. Pre-release drive fails closed (stays E-Stop latched)
+                now_ms = int(time.time() * 1000)
+                await pilot.send_json(
+                    {"type": "teleop.drive", "estop": False, "vx": 0.2, "vy": 0.0, "yaw": 0.0, "posture": "walk", "cmd_ts": now_ms}
+                )
+                pre_drive_state = await pilot.recv_json()
+                self.assertTrue(pre_drive_state["estop"])
+                self.assertEqual(pre_drive_state["reason"], "drive_rejected")
+                self.assertEqual(pre_drive_state["vx"], 0.0)
+
+                # 3. Explicit teleop.release unlatches E-Stop
+                rel_ts = int(time.time() * 1000) + 1
+                await pilot.send_json(
+                    {
+                        "type": "teleop.release",
+                        "estop": False,
+                        "estop_release": True,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "yaw": 0.0,
+                        "posture": "stand",
+                        "cmd_ts": rel_ts,
+                    }
+                )
+                released = await pilot.recv_json()
+                self.assertFalse(released["estop"])
+                self.assertEqual(released["reason"], "released")
+                self.assertGreaterEqual(int(released["cmd_ts"]), rel_ts)
+
+                # 4. Drive heartbeat accepted with Euclidean speed cap
+                await pilot.send_json(
+                    {
+                        "type": "teleop.drive",
+                        "estop": False,
+                        "vx": 0.3,
+                        "vy": 0.3,
+                        "yaw": 0.1,
+                        "posture": "walk",
+                        "cmd_ts": rel_ts + 20,
+                    }
+                )
+                driven = await pilot.recv_json()
+                self.assertFalse(driven["estop"])
+                self.assertEqual(driven["reason"], "drive")
+                self.assertLessEqual(math.hypot(float(driven["vx"]), float(driven["vy"])), 0.3 + 1e-9)
+                self.assertLessEqual(abs(float(driven["vy"])), 0.135 + 1e-9)
+
+                # 5. Limits update clamps to CLI ceiling
+                await pilot.send_json({"type": "teleop.limits", "max_vx_mps": 9.0, "geofence_radius_m": 25.0, "cmd_ts": rel_ts + 40})
+                lim_state = await pilot.recv_json()
+                self.assertEqual(lim_state["reason"], "limits_updated")
+                self.assertEqual(lim_state["max_vx_mps"], 0.3)
+                self.assertEqual(lim_state["geofence_radius_m"], 25.0)
+
+                # 6. Stop sending heartbeats -> 300 ms deadman trips automatically without client input
+                deadman_state = await pilot.recv_json(timeout=1.0)
+                self.assertTrue(deadman_state["estop"])
+                self.assertEqual(deadman_state["reason"], "deadman_timeout")
+                self.assertEqual(deadman_state["vx"], 0.0)
+                self.assertEqual(emitted[-1], (0.0, 0.0, 0.0, "stand", True))
+            finally:
+                await pilot.close()
+        finally:
+            await srv.stop()
+
+    async def test_live_observer_estop_and_cswsh_origin_token_rejection(self) -> None:
+        ctrl = TeleopSafetyController(
+            TeleopBridgeConfig(
+                robot_id="unitree-h1",
+                mode="sandbox",
+                allowed_origins=("http://127.0.0.1:8080",),
+                auth_token="loopback-secret-42",
+            )
+        )
+        srv = TeleopWebSocketServer("127.0.0.1", 0, ctrl)
+        await srv.start()
+        try:
+            # 1. CSWSH rejections: bad origin, missing origin, null origin, wrong token, missing token -> immediate WS close 1008
+            bad_cases = [
+                ("https://evil.example", "/?token=loopback-secret-42", None),
+                (None, "/?token=loopback-secret-42", None),
+                ("null", "/?token=loopback-secret-42", None),
+                ("http://127.0.0.1:8080", "/?token=wrong", None),
+                ("http://127.0.0.1:8080", "/", None),
+            ]
+            for origin, path, bearer in bad_cases:
+                bad_ws = await _RawWsClient.connect("127.0.0.1", srv.port, origin=origin, path=path, bearer_token=bearer)
+                try:
+                    opcode, payload = await bad_ws.recv_frame(timeout=1.0)
+                    self.assertEqual(opcode, 0x8, f"Expected close frame for origin={origin!r} path={path!r}")
+                    close_code = struct.unpack("!H", payload[:2])[0]
+                    self.assertEqual(close_code, 1008)
+                finally:
+                    await bad_ws.close()
+
+            # 2. Pilot connects via query ?token=, Observer connects via Authorization: Bearer header
+            pilot = await _RawWsClient.connect("127.0.0.1", srv.port, origin="http://127.0.0.1:8080", path="/?token=loopback-secret-42")
+            observer = await _RawWsClient.connect(
+                "127.0.0.1",
+                srv.port,
+                origin="http://127.0.0.1:8080",
+                path="/",
+                bearer_token="loopback-secret-42",
+            )
+            try:
+                _ = await pilot.recv_json()
+                _ = await observer.recv_json()
+
+                ts = int(time.time() * 1000)
+                await pilot.send_json({"type": "teleop.release", "estop": False, "estop_release": True, "cmd_ts": ts})
+                p_rel = await pilot.recv_json()
+                o_rel = await observer.recv_json()
+                self.assertFalse(p_rel["estop"])
+                self.assertFalse(o_rel["estop"])
+
+                # Observer drive rejected without unseating pilot
+                await observer.send_json(
+                    {"type": "teleop.drive", "estop": False, "vx": 0.2, "vy": 0.0, "yaw": 0.0, "posture": "walk", "cmd_ts": ts + 10}
+                )
+                o_rej = await observer.recv_json()
+                self.assertEqual(o_rej["reason"], "drive_rejected")
+
+                # Observer asserts emergency teleop.estop -> pilot immediately gets estop=True observer_estop!
+                await observer.send_json({"type": "teleop.estop", "estop": True, "estop_edge": True, "cmd_ts": ts + 20})
+                p_stop = await pilot.recv_json()
+                o_stop = await observer.recv_json()
+                self.assertTrue(p_stop["estop"])
+                self.assertEqual(p_stop["reason"], "observer_estop")
+                self.assertTrue(o_stop["estop"])
+                self.assertEqual(o_stop["reason"], "observer_estop")
+            finally:
+                await observer.close()
+                await pilot.close()
+        finally:
+            await srv.stop()
+
+    async def test_cli_live_server_subprocess_binds_and_serves_ws(self) -> None:
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_port = probe.getsockname()[1]
+
+        server_py = str(Path(__file__).resolve().parent / "server.py")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            server_py,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(free_port),
+            "--allowed-origin",
+            "http://127.0.0.1:18090",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert proc.stdout is not None
+            first_line = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
+            banner = json.loads(first_line.decode("utf-8"))
+            self.assertEqual(banner["status"], "listening")
+            self.assertEqual(banner["port"], free_port)
+            self.assertEqual(banner["mode"], "sandbox")
+            self.assertEqual(banner["robot_id"], "unitree-h1")
+            self.assertTrue(banner["estop_latched"])
+
+            ws = await _RawWsClient.connect("127.0.0.1", free_port, origin="http://127.0.0.1:18090")
+            try:
+                state = await ws.recv_json()
+                self.assertEqual(state["type"], "teleop.state")
+                self.assertTrue(state["estop"])
+                self.assertEqual(state["robot_id"], "unitree-h1")
+            finally:
+                await ws.close()
+        finally:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
 
 
 if __name__ == "__main__":

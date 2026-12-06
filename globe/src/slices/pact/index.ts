@@ -1,4 +1,4 @@
-export { canonicalizeJsonRfc8785, sha256JcsDigest } from "./jcs.js";
+export { canonicalizeJsonRfc8785, sha256JcsBase64Url, sha256JcsDigest } from "./jcs.js";
 export {
   containsPrivateTenantData,
   getCompiledPactSchema,
@@ -6,7 +6,11 @@ export {
   validateGlobePactBoundaryPayload,
   type BoundaryValidationResult,
 } from "./v23-conformance.js";
-export { PACT_AUTH_CLOCK_SKEW_MS, verifySeamManifestEndpoint } from "./seam-verifier.js";
+export {
+  computeSeamManifestPayloadHash,
+  PACT_AUTH_CLOCK_SKEW_MS,
+  verifySeamManifestEndpoint,
+} from "./seam-verifier.js";
 export {
   createLocalPactClient,
   decodeTruthCursor,

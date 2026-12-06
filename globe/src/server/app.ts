@@ -31,9 +31,16 @@ export const GLOBE_TELEMETRY_FEEDS = [
   "spatial",
   "earth-events",
   "satellites",
+  "weather",
+  "infra",
 ] as const;
 
 export type GlobeTelemetryFeedName = (typeof GLOBE_TELEMETRY_FEEDS)[number];
+
+const GLOBE_FEED_ALIASES: ReadonlyMap<string, GlobeTelemetryFeedName> = new Map([
+  ["vessels", "maritime"],
+  ["earth", "earth-events"],
+]);
 
 export interface GlobeServerOptions {
   readonly securityConfig: SecurityPolicyConfig;
@@ -224,14 +231,81 @@ const WORKER_FALLBACK_JS = Buffer.from(
 );
 
 /**
+ * Deterministic 16x16 32-bit RGBA ICO favicon (neutral teal globe emblem) served on GET /favicon.ico
+ * under restrictive default CSP so cold /globe loads emit zero 404 console errors (PGB-007).
+ */
+function buildGlobeFaviconIco(): Buffer {
+  const width = 16;
+  const height = 16;
+  const xorBytes = width * height * 4;
+  const andRowBytes = 4; // 16 bits padded to 32-bit boundary
+  const andBytes = height * andRowBytes;
+  const dibHeaderSize = 40;
+  const imageSize = dibHeaderSize + xorBytes + andBytes;
+  const ico = Buffer.alloc(6 + 16 + imageSize);
+
+  // ICONDIR (6 bytes)
+  ico.writeUInt16LE(0, 0); // reserved
+  ico.writeUInt16LE(1, 2); // type = 1 (ICO)
+  ico.writeUInt16LE(1, 4); // count = 1
+
+  // ICONDIRENTRY (16 bytes)
+  ico.writeUInt8(width, 6);
+  ico.writeUInt8(height, 7);
+  ico.writeUInt8(0, 8); // color count
+  ico.writeUInt8(0, 9); // reserved
+  ico.writeUInt16LE(1, 10); // planes
+  ico.writeUInt16LE(32, 12); // bit count
+  ico.writeUInt32LE(imageSize, 14);
+  ico.writeUInt32LE(22, 18); // offset to DIB
+
+  // BITMAPINFOHEADER (40 bytes)
+  let off = 22;
+  ico.writeUInt32LE(dibHeaderSize, off);
+  ico.writeInt32LE(width, off + 4);
+  ico.writeInt32LE(height * 2, off + 8); // XOR + AND height
+  ico.writeUInt16LE(1, off + 12); // planes
+  ico.writeUInt16LE(32, off + 14); // bpp
+  ico.writeUInt32LE(0, off + 16); // BI_RGB
+  ico.writeUInt32LE(xorBytes + andBytes, off + 20);
+  off += dibHeaderSize;
+
+  // Pixel data (bottom-up BGRA)
+  for (let y = height - 1; y >= 0; y -= 1) {
+    for (let x = 0; x < width; x += 1) {
+      const dx = x - 7.5;
+      const dy = y - 7.5;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= 6.8) {
+        const isMeridian = Math.abs(dx) <= 0.8 || Math.abs(dy) <= 0.8;
+        // Neutral teal/cyan globe disc with subtle equator & prime meridian
+        ico[off] = isMeridian ? 0xf8 : 0xd4; // B
+        ico[off + 1] = isMeridian ? 0xd8 : 0xb6; // G
+        ico[off + 2] = isMeridian ? 0x38 : 0x06; // R
+        ico[off + 3] = 0xff; // A
+      } else {
+        ico[off] = 0;
+        ico[off + 1] = 0;
+        ico[off + 2] = 0;
+        ico[off + 3] = 0;
+      }
+      off += 4;
+    }
+  }
+  return ico;
+}
+
+const FAVICON_ICO = buildGlobeFaviconIco();
+
+/**
  * Maps exact served route paths to their strict four-tier CSP security profile.
- * Unmatched paths (including multi-slash variants like /globe///) fall back to "default".
+ * Unmatched paths (including multi-slash variants like /globe/// or /map///) fall back to "default".
  */
 export function classifyRouteSecurityTier(pathname: string): RouteSecurityTier {
   if (pathname === "/maplibre-gl-worker.js") {
     return "worker";
   }
-  if (pathname === "/globe" || pathname === "/globe/") {
+  if (pathname === "/globe" || pathname === "/globe/" || pathname === "/map" || pathname === "/map/") {
     return "globe";
   }
   if (pathname === "/globe/embed" || pathname === "/globe/embed/") {
@@ -545,8 +619,19 @@ async function handleRequest(
     return;
   }
 
-  if (url.pathname === "/globe" || url.pathname === "/globe/") {
-    if (!requireGetOrHead(method, "/globe", req, res, secHeaders)) {
+  if (url.pathname === "/favicon.ico") {
+    if (!requireGetOrHead(method, "/favicon.ico", req, res, secHeaders)) {
+      return;
+    }
+    sendBody(req, res, 200, "image/x-icon", FAVICON_ICO, {
+      ...secHeaders,
+      "Cache-Control": "public, max-age=86400",
+    });
+    return;
+  }
+
+  if (url.pathname === "/globe" || url.pathname === "/globe/" || url.pathname === "/map" || url.pathname === "/map/") {
+    if (!requireGetOrHead(method, url.pathname === "/map" || url.pathname === "/map/" ? "/map" : "/globe", req, res, secHeaders)) {
       return;
     }
     sendBody(req, res, 200, "text/html; charset=utf-8", GLOBE_PAGE_HTML, {
@@ -656,10 +741,11 @@ async function handleRequest(
   }
 
   if (url.pathname.startsWith(GLOBE_FEED_PREFIX)) {
-    const feed = url.pathname.slice(GLOBE_FEED_PREFIX.length);
-    if (GLOBE_FEED_SET.has(feed)) {
-      const feedName = feed as GlobeTelemetryFeedName;
-      if (!requireGetOrHead(method, `/api/globe/${feedName}`, req, res, secHeaders)) {
+    const rawFeed = url.pathname.slice(GLOBE_FEED_PREFIX.length);
+    const resolvedFeed = GLOBE_FEED_ALIASES.get(rawFeed) ?? rawFeed;
+    if (GLOBE_FEED_SET.has(resolvedFeed)) {
+      const feedName = resolvedFeed as GlobeTelemetryFeedName;
+      if (!requireGetOrHead(method, `/api/globe/${rawFeed}`, req, res, secHeaders)) {
         return;
       }
       if (hasDuplicateSearchParams(url)) {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   HardwareMandateEnvelope,
   StaleEstopCheckInput,
@@ -6,6 +7,21 @@ import type {
 } from "../ports/embodiment-profile.js";
 import type { PactAuthorizationProof } from "../ports/pact-client.js";
 import { type GateFaultPacket, makeGateFault } from "./fault-packet.js";
+
+function computeCanonicalHardwareMandateHash(input: {
+  readonly mandateId: string;
+  readonly robotId: string;
+  readonly maxVxMps: number;
+  readonly geofenceRadiusM: number;
+}): string {
+  const canonical = JSON.stringify({
+    geofence_radius_m: input.geofenceRadiusM,
+    mandate_id: input.mandateId,
+    max_vx_mps: input.maxVxMps,
+    robot_id: input.robotId,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("base64url");
+}
 
 export interface Pact25GateSubject {
   readonly evaluateHardwareAuthGate: (
@@ -62,7 +78,12 @@ export const SAMPLE_HARDWARE_AUTH_PROOF: PactAuthorizationProof = {
   signature: "base64url-hw-signature-placeholder",
   alg: "webauthn-es256",
   alg_version: "1",
-  payload_hash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+  payload_hash: computeCanonicalHardwareMandateHash({
+    mandateId: "mnd_valid",
+    robotId: "unitree-h1-01",
+    maxVxMps: 0.3,
+    geofenceRadiusM: 50,
+  }),
   scope: "pact.apply.teleop:unitree-h1-01",
   effect_class: "external-irreversible",
 };

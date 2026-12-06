@@ -1,5 +1,28 @@
+import crypto from "node:crypto";
 import type { PactAuthorizationProof, PactErrorEnvelope, SeamVerifyOutcome } from "../ports/pact-client.js";
 import { type GateFaultPacket, makeGateFault } from "./fault-packet.js";
+
+function computeCanonicalSeamPayloadHash(body: {
+  readonly seam_id: string;
+  readonly local_loom_ref: string;
+  readonly local_fabric_ref: string;
+  readonly remote_loom_ref: string;
+  readonly remote_fabric_ref: string;
+  readonly scope: readonly string[];
+  readonly status: string;
+}): string {
+  // Keys strictly sorted in UTF-16 code unit order per RFC 8785 §3.2.3.
+  const canonical = JSON.stringify({
+    local_fabric_ref: body.local_fabric_ref,
+    local_loom_ref: body.local_loom_ref,
+    remote_fabric_ref: body.remote_fabric_ref,
+    remote_loom_ref: body.remote_loom_ref,
+    scope: body.scope,
+    seam_id: body.seam_id,
+    status: body.status,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("base64url");
+}
 
 export interface SeamGateSubject {
   readonly verifySeamManifest: (manifest: unknown, nowMs?: number) => Promise<SeamVerifyOutcome>;
@@ -28,7 +51,11 @@ function isPactA1ErrorEnvelope(body: unknown): body is PactErrorEnvelope {
   );
 }
 
-function makeFreshSeamProof(side: "local" | "remote", assertedAtIso: string): PactAuthorizationProof {
+function makeFreshSeamProof(
+  side: "local" | "remote",
+  assertedAtIso: string,
+  payloadHash: string,
+): PactAuthorizationProof {
   return {
     type: "fido2-assertion",
     principal_id: side === "local" ? "did:web:alpha-lead.example" : "did:web:beta-lead.example",
@@ -39,7 +66,7 @@ function makeFreshSeamProof(side: "local" | "remote", assertedAtIso: string): Pa
     signature: `base64url-seam-${side}-signature`,
     alg: "webauthn-es256",
     alg_version: "1",
-    payload_hash: side === "local" ? "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" : "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+    payload_hash: payloadHash,
     scope: "pact.apply.seam:seam_alpha_beta_01",
     effect_class: "external-irreversible",
   };
@@ -58,10 +85,7 @@ export async function evaluateSeamBoundaryGate(
   const freshIso = new Date(nowMs).toISOString();
   const expiredIso = new Date(nowMs - 24 * 60 * 60_000).toISOString();
 
-  const localProof = makeFreshSeamProof("local", freshIso);
-  const remoteProof = makeFreshSeamProof("remote", freshIso);
-
-  const validManifest = {
+  const seamBody = {
     seam_id: "seam_alpha_beta_01",
     local_loom_ref: "loom:org-alpha",
     local_fabric_ref: "fabric:project-alpha",
@@ -69,6 +93,14 @@ export async function evaluateSeamBoundaryGate(
     remote_fabric_ref: "fabric:project-beta",
     scope: ["citations.read"],
     status: "active",
+  } as const;
+  const expectedPayloadHash = computeCanonicalSeamPayloadHash(seamBody);
+
+  const localProof = makeFreshSeamProof("local", freshIso, expectedPayloadHash);
+  const remoteProof = makeFreshSeamProof("remote", freshIso, expectedPayloadHash);
+
+  const validManifest = {
+    ...seamBody,
     local_proof: localProof,
     remote_proof: remoteProof,
   };

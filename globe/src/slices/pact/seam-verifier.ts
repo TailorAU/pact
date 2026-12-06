@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import type { PactErrorEnvelope, SeamVerifyOutcome } from "../../ports/pact-client.js";
+import { sha256JcsBase64Url } from "./jcs.js";
 import { containsPrivateTenantData, getCompiledPactSchema } from "./v23-conformance.js";
 
 const SEAM_ID_RE = /^seam_[A-Za-z0-9._-]{4,128}$/;
@@ -47,10 +49,43 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function timingSafeEqualAscii(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.byteLength !== bufB.byteLength) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Computes the PACT v2.3 §25.7 RFC 8785 JCS SHA-256 base64url `payload_hash`
+ * over the canonical Seam manifest body (excluding `local_proof` and `remote_proof`).
+ */
+export function computeSeamManifestPayloadHash(manifest: Record<string, unknown>): string {
+  const canonicalBody: Record<string, unknown> = {
+    seam_id: manifest["seam_id"],
+    local_loom_ref: manifest["local_loom_ref"],
+    local_fabric_ref: manifest["local_fabric_ref"],
+    remote_loom_ref: manifest["remote_loom_ref"],
+    remote_fabric_ref: manifest["remote_fabric_ref"],
+    scope: manifest["scope"],
+    status: manifest["status"],
+  };
+  if (Object.hasOwn(manifest, "local_mandate") && manifest["local_mandate"] !== undefined) {
+    canonicalBody["local_mandate"] = manifest["local_mandate"];
+  }
+  if (Object.hasOwn(manifest, "remote_mandate") && manifest["remote_mandate"] !== undefined) {
+    canonicalBody["remote_mandate"] = manifest["remote_mandate"];
+  }
+  return sha256JcsBase64Url(canonicalBody);
+}
+
 function validateProofFreshnessAndBinding(
   side: "local_proof" | "remote_proof",
   proof: unknown,
   seamId: string,
+  expectedPayloadHash: string,
   nowMs: number,
 ): SeamVerifyOutcome | null {
   if (proof === undefined || proof === null) {
@@ -156,6 +191,14 @@ function validateProofFreshnessAndBinding(
       403,
       "auth.proof_invalid",
       `Authorization proof '${side}' requires a >= 43-char base64url payload_hash per PACT v2.3 §25.7`,
+      { side },
+    );
+  }
+  if (!timingSafeEqualAscii(payloadHash, expectedPayloadHash)) {
+    return makeError(
+      403,
+      "auth.payload_hash_mismatch",
+      `Authorization proof '${side}' payload_hash does not match RFC 8785 JCS SHA-256 digest of Seam manifest`,
       { side },
     );
   }
@@ -276,8 +319,22 @@ export async function verifySeamManifestEndpoint(
     return makeError(400, "seam.invalid_status", "Seam status must be one of proposed, active, suspended, or revoked");
   }
 
+  // Compute canonical RFC 8785 JCS SHA-256 base64url payload_hash over Seam body (excluding proofs).
+  let expectedPayloadHash: string;
+  try {
+    expectedPayloadHash = computeSeamManifestPayloadHash(manifest);
+  } catch {
+    return makeError(400, "seam.malformed_request", "Seam manifest body is not canonicalizable under RFC 8785 JCS");
+  }
+
   // Mutual PACT v2.3 §17.6/§25.7 authorization proof checks -> HTTP 403 + §A.1 error envelope.
-  const localProofErr = validateProofFreshnessAndBinding("local_proof", manifest["local_proof"], seamId, effectiveNow);
+  const localProofErr = validateProofFreshnessAndBinding(
+    "local_proof",
+    manifest["local_proof"],
+    seamId,
+    expectedPayloadHash,
+    effectiveNow,
+  );
   if (localProofErr) {
     return localProofErr;
   }
@@ -285,6 +342,7 @@ export async function verifySeamManifestEndpoint(
     "remote_proof",
     manifest["remote_proof"],
     seamId,
+    expectedPayloadHash,
     effectiveNow,
   );
   if (remoteProofErr) {

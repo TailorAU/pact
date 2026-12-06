@@ -21,8 +21,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import base64
+import hashlib
 import hmac
 import ipaddress
+import json
 import math
 import re
 from typing import Any, Callable
@@ -31,6 +34,9 @@ from urllib.parse import urlsplit
 MAX_DEADMAN_TIMEOUT_MS = 300
 PACT25_CLOCK_SKEW_S = 300.0
 LOOKAHEAD_DT_S = 0.25
+SANDBOX_ORIGIN_LAT = -35.2809
+SANDBOX_ORIGIN_LON = 149.13
+EARTH_RADIUS_M = 6_371_000.0
 VALID_POSTURES = frozenset({"stand", "walk", "damp"})
 FIDO2_ALLOWED_ALGS = frozenset({"webauthn-es256", "webauthn-es384", "webauthn-eddsa"})
 
@@ -60,6 +66,51 @@ def _is_non_empty_trimmed(value: Any) -> bool:
 
 def _normalize_zero(val: float) -> float:
     return 0.0 if val == 0.0 else val
+
+
+def _canonicalize_jcs_value(value: Any) -> str:
+    """Minimal deterministic RFC 8785 (JCS) canonical JSON serializer for hardware mandate payloads."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("RFC 8785 JCS forbids non-finite numbers")
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return json.dumps(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonicalize_jcs_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda kv: [ord(ch) for ch in str(kv[0])])
+        return "{" + ",".join(f"{json.dumps(str(k), ensure_ascii=False)}:{_canonicalize_jcs_value(v)}" for k, v in items) + "}"
+    raise TypeError(f"Unsupported JCS type: {type(value).__name__}")
+
+
+def compute_hardware_mandate_payload_hash(
+    mandate_id: str,
+    robot_id: str,
+    max_vx_mps: float,
+    geofence_radius_m: float,
+) -> str:
+    """Computes RFC 8785 JCS SHA-256 base64url (no padding) digest for PACT v2.3 §25.7 hardware actuation."""
+    canonical = _canonicalize_jcs_value(
+        {
+            "geofence_radius_m": float(geofence_radius_m),
+            "mandate_id": mandate_id,
+            "max_vx_mps": float(max_vx_mps),
+            "robot_id": robot_id,
+        }
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def _is_valid_canonical_hostname(host: str) -> bool:
@@ -169,7 +220,7 @@ def _parse_strict_rfc3339_s(raw: Any) -> float | None:
 @dataclass(frozen=True)
 class TeleopBridgeConfig:
     robot_id: str
-    mode: str  # "sim" | "hardware"
+    mode: str  # "sandbox" | "sim" | "hardware"
     allowed_origins: tuple[str, ...]
     max_vx_mps: float = 0.3
     max_vy_ratio: float = 0.45
@@ -177,6 +228,11 @@ class TeleopBridgeConfig:
     deadman_timeout_ms: int = 300
     expected_mandate_id: str | None = None
     auth_token: str | None = None
+    camera_url: str | None = None
+
+    @property
+    def wire_mode(self) -> str:
+        return "hardware" if self.mode == "hardware" else "sandbox"
 
 
 @dataclass(frozen=True)
@@ -201,8 +257,8 @@ class TeleopSafetyController:
     ) -> None:
         if not _is_non_empty_trimmed(config.robot_id):
             raise ValueError("robot_id must be a non-empty trimmed string")
-        if config.mode not in {"sim", "hardware"}:
-            raise ValueError("mode must be 'sim' or 'hardware'")
+        if config.mode not in {"sandbox", "sim", "hardware"}:
+            raise ValueError("mode must be 'sandbox', 'sim', or 'hardware'")
         if not _is_strict_finite_number(config.max_vx_mps) or config.max_vx_mps <= 0:
             raise ValueError("max_vx_mps must be finite and > 0")
         if not _is_strict_finite_number(config.max_vy_ratio) or not (0.0 < config.max_vy_ratio <= 0.45):
@@ -233,6 +289,8 @@ class TeleopSafetyController:
         self._on_command = on_command
         self._allowed_origins: frozenset[str] = frozenset(parsed_origins)
         self._deadman_timeout_s: float = min(MAX_DEADMAN_TIMEOUT_MS, config.deadman_timeout_ms) / 1000.0
+        self.effective_max_vx_mps: float = float(config.max_vx_mps)
+        self.effective_geofence_radius_m: float = float(config.geofence_radius_m)
 
         # Always boot E-Stop latched (REQ-PG-TELEOP-002).
         self.estop_latched: bool = True
@@ -246,6 +304,64 @@ class TeleopSafetyController:
         self._posture: str = "stand"
         self.pos_x_m: float = 0.0
         self.pos_y_m: float = 0.0
+        self.heading_rad: float = 0.0
+
+    @property
+    def deadman_ms(self) -> int:
+        return min(MAX_DEADMAN_TIMEOUT_MS, self.config.deadman_timeout_ms)
+
+    def current_geo_coords(self) -> tuple[float, float]:
+        """Projects local (pos_x_m north, pos_y_m east) around the public sandbox origin."""
+        delta_lat = (self.pos_x_m / EARTH_RADIUS_M) * (180.0 / math.pi)
+        lat = max(-90.0, min(90.0, SANDBOX_ORIGIN_LAT + delta_lat))
+        cos_lat = math.cos(math.radians(SANDBOX_ORIGIN_LAT))
+        delta_lon = (self.pos_y_m / (EARTH_RADIUS_M * cos_lat)) * (180.0 / math.pi) if abs(cos_lat) > 1e-6 else 0.0
+        lon = (((SANDBOX_ORIGIN_LON + delta_lon) + 180.0) % 360.0) - 180.0
+        return (round(_normalize_zero(lat), 6), round(_normalize_zero(lon), 6))
+
+    def step_sandbox_pose(self, dt_s: float) -> None:
+        """Integrates bounded sandbox pose when active and unlatched (zero idle drift)."""
+        if self.estop_latched or self.config.mode == "hardware":
+            return
+        if not _is_strict_finite_number(dt_s) or dt_s <= 0.0:
+            return
+        bounded_dt = min(float(dt_s), 0.25)
+        vx, vy = self._clamp_kinematics_and_geofence(self._vx, self._vy)
+        if vx == 0.0 and vy == 0.0 and self._yaw == 0.0:
+            return
+        self.heading_rad = (self.heading_rad + self._yaw * bounded_dt) % (2.0 * math.pi)
+        next_x = self.pos_x_m + vx * bounded_dt
+        next_y = self.pos_y_m + vy * bounded_dt
+        fence = self.effective_geofence_radius_m
+        dist = math.hypot(next_x, next_y)
+        if dist > fence and dist > 0.0:
+            scale = fence / dist
+            next_x *= scale
+            next_y *= scale
+        self.pos_x_m = _normalize_zero(next_x)
+        self.pos_y_m = _normalize_zero(next_y)
+
+    def update_limits(self, client_id: str, max_vx_mps: Any, geofence_radius_m: Any) -> bool:
+        """Tightens runtime speed/geofence caps up to CLI ceilings; latches E-Stop in hardware mode."""
+        if not _is_non_empty_trimmed(client_id):
+            return False
+        if self.active_pilot_id is not None and client_id != self.active_pilot_id:
+            return False
+        next_vx = self.effective_max_vx_mps
+        next_fence = self.effective_geofence_radius_m
+        if max_vx_mps is not None:
+            if not _is_strict_finite_number(max_vx_mps) or float(max_vx_mps) <= 0.0:
+                return False
+            next_vx = min(float(max_vx_mps), float(self.config.max_vx_mps))
+        if geofence_radius_m is not None:
+            if not _is_strict_finite_number(geofence_radius_m) or float(geofence_radius_m) <= 0.0:
+                return False
+            next_fence = min(float(geofence_radius_m), float(self.config.geofence_radius_m))
+        self.effective_max_vx_mps = next_vx
+        self.effective_geofence_radius_m = next_fence
+        if self.config.mode == "hardware":
+            self._latch_estop_and_zero()
+        return True
 
     def _emit_command(self, vx: float, vy: float, yaw: float, posture: str, estop: bool) -> None:
         if self._on_command is not None:
@@ -374,13 +490,21 @@ class TeleopSafetyController:
             return False
         if not isinstance(payload_hash, str) or len(payload_hash) < 43 or not BASE64URL_RE.match(payload_hash):
             return False
+        expected_hash = compute_hardware_mandate_payload_hash(
+            mandate_id=mandate_id,
+            robot_id=self.config.robot_id,
+            max_vx_mps=self.effective_max_vx_mps,
+            geofence_radius_m=self.effective_geofence_radius_m,
+        )
+        if not hmac.compare_digest(payload_hash.encode("ascii"), expected_hash.encode("ascii")):
+            return False
         if scope != f"pact.apply.teleop:{self.config.robot_id}":
             return False
 
         return True
 
     def _clamp_kinematics_and_geofence(self, raw_vx: float, raw_vy: float) -> tuple[float, float]:
-        max_vx = float(self.config.max_vx_mps)
+        max_vx = float(self.effective_max_vx_mps)
         max_vy = max_vx * float(self.config.max_vy_ratio)
         vx = max(-max_vx, min(max_vx, raw_vx))
         vy = max(-max_vy, min(max_vy, raw_vy))
@@ -394,7 +518,7 @@ class TeleopSafetyController:
         next_x = self.pos_x_m + vx * LOOKAHEAD_DT_S
         next_y = self.pos_y_m + vy * LOOKAHEAD_DT_S
         next_dist = math.hypot(next_x, next_y)
-        fence = float(self.config.geofence_radius_m)
+        fence = float(self.effective_geofence_radius_m)
 
         # Block outward geofence violations while allowing inward recovery (next_dist <= curr_dist).
         if next_dist > fence and next_dist >= curr_dist:

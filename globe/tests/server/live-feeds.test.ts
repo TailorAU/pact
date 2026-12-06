@@ -200,7 +200,7 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         }),
       );
     }
-    if (parsedUrl.hostname === "api.airplanes.live") {
+    if (parsedUrl.hostname === "opendata.adsb.fi") {
       return new Promise((_resolve, reject) => {
         init?.signal?.addEventListener(
           "abort",
@@ -211,6 +211,18 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
           { once: true },
         );
       });
+    }
+    if (parsedUrl.hostname === "api.rainviewer.com") {
+      return makeStreamingMockResponse(
+        200,
+        JSON.stringify({
+          host: "https://tilecache.rainviewer.com",
+          radar: {
+            past: [{ time: 1764820800, path: "/v2/radar/1764820800" }],
+            nowcast: [{ time: 1764821400, path: "/v2/radar/1764821400" }],
+          },
+        }),
+      );
     }
     if (parsedUrl.hostname === "nemweb.com.au" && parsedUrl.pathname.endsWith("/DispatchIS_Reports/")) {
       return makeStreamingMockResponse(
@@ -311,7 +323,7 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         assert.equal(body.items.length, 1);
         assert.equal(body.items[0]?.["icao"], "7c1a2b");
         assert.equal(body.items[0]?.["callsign"], null, "Whitespace callsign must normalize to null");
-        assert.ok(abortedLosers.includes("api.airplanes.live"), "Losing aviation upstream must be aborted immediately");
+        assert.ok(abortedLosers.includes("opendata.adsb.fi"), "Losing aviation upstream must be aborted immediately");
       } else if (feed === "energy") {
         assert.equal(body.mode, "live");
         const nsw = body.items.find((i) => i["kind"] === "region" && i["id"] === "NSW1");
@@ -340,8 +352,30 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
       } else if (feed === "spatial") {
         assert.equal(body.mode, "reference");
         assert.equal(body.items.length, 10);
+      } else if (feed === "weather") {
+        assert.equal(body.mode, "live");
+        assert.equal(body.source, "rainviewer-public-radar");
+        assert.equal(body.items.length, 2);
+      } else if (feed === "infra") {
+        assert.equal(body.mode, "reference");
+        assert.equal(body.source, "pact-globe-infra-reference");
+        assert.ok(body.items.length >= 4);
       }
     }
+
+    // PG-DATA-04 route aliases: /api/globe/vessels & /api/globe/earth
+    const vesselsRes = await fetch(`${base}/api/globe/vessels`);
+    assert.equal(vesselsRes.status, 200);
+    const vesselsBody = (await vesselsRes.json()) as { mode: string; items: unknown[] };
+    assert.equal(Boolean(validateEnvelope(vesselsBody)), true);
+    assert.equal(vesselsBody.mode, "reference");
+
+    const earthRes = await fetch(`${base}/api/globe/earth`);
+    assert.equal(earthRes.status, 200);
+    const earthBody = (await earthRes.json()) as { mode: string; items: unknown[] };
+    assert.equal(Boolean(validateEnvelope(earthBody)), true);
+    assert.equal(earthBody.mode, "live");
+    assert.equal(earthBody.items.length, 4);
 
     // Spatial prefix query
     const spRes = await fetch(`${base}/api/globe/spatial?q=AU-NEM-QLD1`);
@@ -484,4 +518,35 @@ test("M7 regressions: single-flight client disconnect isolation, stalled stream 
   const nanSats = await nanNowHandlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
   assert.equal(nanSats.mode, "reference");
   assert.match(nanSats.fetchedAt, /^\d{4}-\d{2}-\d{2}T/);
+
+  // 5. PGB-002: Hanging aviation upstreams abort within <= 2,000 ms even when default timeoutMs is 8,000 ms
+  const hangingAviationHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+  });
+  const tStart = Date.now();
+  const hungFlights = await hangingAviationHandlers.flights(new URL("http://127.0.0.1/api/globe/flights?lat=-33.8&lon=151.2"));
+  const elapsedMs = Date.now() - tStart;
+  assert.equal(hungFlights.mode, "reference");
+  assert.ok(elapsedMs < 2500, `Expected <= 2000ms aviation miss SLA (with jitter margin), took ${elapsedMs}ms`);
+
+  // 6. PGB-002: Maritime slice wiring (binary frame decode) & spatial-db slice wiring (concurrent queryPublicSpatialTruth)
+  const wiredHandlers = createLiveTelemetryHandlers({
+    maritimeFramesProvider: async () => [
+      new TextEncoder().encode(JSON.stringify({ mmsi: "503000111", lat: -33.85, lon: 151.22 })).buffer,
+    ],
+    spatialQueries: [
+      async () => [{ id: "DB-STATION-1", name: "Live Spatial Node", lat: -27.47, lon: 153.02 }],
+    ],
+  });
+  const liveMaritime = await wiredHandlers.maritime(new URL("http://127.0.0.1/api/globe/maritime"));
+  assert.equal(liveMaritime.mode, "live");
+  assert.equal(liveMaritime.items.length, 1);
+
+  const liveSpatial = await wiredHandlers.spatial(new URL("http://127.0.0.1/api/globe/spatial?q=AU-NEM"));
+  assert.equal(liveSpatial.mode, "live");
+  assert.equal(liveSpatial.source, "pact-globe-spatial-db");
+  assert.equal(liveSpatial.items.length, 1);
 });

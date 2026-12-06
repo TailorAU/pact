@@ -13,6 +13,7 @@ export interface AviationRaceResult {
   readonly trailMutationsPerAircraft: number;
   readonly winnerIndex: number;
   readonly abortedCount: number;
+  readonly records: readonly AviationAircraftRecord[];
 }
 
 const DEFAULT_AVIATION_TIMEOUT_MS = 2000;
@@ -66,7 +67,7 @@ export async function raceAviationUpstreams(
   options: AviationRaceOptions = {},
 ): Promise<AviationRaceResult> {
   if (fetchers.length === 0) {
-    return { aircraftCount: 0, trailMutationsPerAircraft: 0, winnerIndex: -1, abortedCount: 0 };
+    return { aircraftCount: 0, trailMutationsPerAircraft: 0, winnerIndex: -1, abortedCount: 0, records: [] };
   }
 
   const timeoutMs =
@@ -140,6 +141,7 @@ export async function raceAviationUpstreams(
       trailMutationsPerAircraft: maxMutations,
       winnerIndex: winner.index,
       abortedCount,
+      records: winner.records,
     };
   } catch (err) {
     for (const c of controllers) {

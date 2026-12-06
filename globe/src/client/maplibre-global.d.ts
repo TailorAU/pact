@@ -15,17 +15,42 @@ interface MapLibreMapEvent {
   readonly lngLat?: MapLibreLngLat;
 }
 
+interface MapLibreStyleLayerSummary {
+  readonly id: string;
+}
+
+interface MapLibreStyleSummary {
+  readonly layers?: readonly MapLibreStyleLayerSummary[];
+}
+
+interface MapLibreCustomLayerInterface {
+  readonly id: string;
+  readonly type: "custom";
+  readonly renderingMode?: "2d" | "3d";
+  onAdd?(map: MapLibreMapInstance, gl: WebGLRenderingContext | WebGL2RenderingContext): void;
+  render(gl: WebGLRenderingContext | WebGL2RenderingContext, options: unknown): void;
+  onRemove?(map: MapLibreMapInstance, gl: WebGLRenderingContext | WebGL2RenderingContext): void;
+}
+
+interface MapLibreAttributionControlOptions {
+  readonly compact?: boolean;
+  readonly customAttribution?: string | readonly string[];
+}
+
 interface MapLibreMapInstance {
   on(event: string, listener: (ev?: MapLibreMapEvent) => void): void;
   on(event: string, layerId: string, listener: (ev: MapLibreMapEvent) => void): void;
+  once(event: string, listener: (ev?: MapLibreMapEvent) => void): void;
   setProjection(spec: { readonly type: "globe" | "mercator" }): void;
   setStyle(style: string | Record<string, unknown>): void;
+  getStyle(): MapLibreStyleSummary | undefined;
   addSource(id: string, spec: Record<string, unknown>): void;
   getSource(id: string): MapLibreGeoJsonSource | undefined;
   removeSource(id: string): void;
-  addLayer(spec: Record<string, unknown>, beforeId?: string): void;
+  addLayer(spec: Record<string, unknown> | MapLibreCustomLayerInterface, beforeId?: string): void;
   getLayer(id: string): unknown;
   removeLayer(id: string): void;
+  moveLayer(id: string, beforeId?: string): void;
   setLayoutProperty(layerId: string, name: string, value: unknown): void;
   flyTo(options: {
     readonly center?: readonly [number, number];
@@ -36,7 +61,9 @@ interface MapLibreMapInstance {
   }): void;
   getZoom(): number;
   getCenter(): MapLibreLngLat;
+  project(lngLat: readonly [number, number]): { readonly x: number; readonly y: number };
   getCanvas(): HTMLCanvasElement;
+  triggerRepaint(): void;
   resize(): void;
   remove(): void;
 }
@@ -50,7 +77,7 @@ interface MapLibreGlobalNamespace {
     readonly zoom?: number;
     readonly pitch?: number;
     readonly bearing?: number;
-    readonly attributionControl?: boolean;
+    readonly attributionControl?: boolean | MapLibreAttributionControlOptions;
   }) => MapLibreMapInstance;
 }
 

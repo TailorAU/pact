@@ -1,22 +1,25 @@
 /**
  * Full interactive PACT Globe (4D) client for /globe:
- * - Real MapLibre GL 3D/2D globe with OpenFreeMap dark vector basemap & NASA GIBS UTC satellite imagery.
- * - 4D epistemic nodes, antimeridian dependency arcs, Universal Axioms drawer, T time scrubber + Live (All T).
+ * - Real MapLibre GL 3D/2D globe with OpenFreeMap Dark/Light vector basemaps & NASA GIBS UTC satellite imagery.
+ * - 4D epistemic nodes with dense jurisdiction pillar layout (layoutDenseJurisdictionPillar),
+ *   antimeridian dependency arcs, WebGL2 custom layer (orderCustomLayerAfterBasemap + VAO restore + context recovery),
+ *   Universal Axioms drawer, and T time scrubber + Live (All T).
  * - Live telemetry overlays (/api/globe/flights, energy, earth-events, satellites) with AbortController cancellation.
  * - Keyboard shortcuts & Search modal guarded by evaluateShortcutAndModalA11y (Ctrl/Meta/Alt/AltGraph/IME).
- * - Local-only Teleop Cockpit (/globe ONLY) with Private Local-Frame Mode, fail-closed PACT §25 hardware gate,
- *   fail-closed latched E-Stop on boot + exact bridge/policy.py wire schema, Spacebar E-Stop priority,
- *   POV 220 ms error-halt reticle, and race-safe loopback WebSocket client.
+ * - Local-only Teleop Cockpit (/globe ONLY) with fail-closed E-Stop, full inbound teleop.state parsing,
+ *   20 Hz Sandbox Drive loop (WASD/Arrows + D-Pad), Private Local-Frame Mode, PACT §25 hardware mandate/proof
+ *   inputs + Speed/Geofence sliders (onMandateLimitEdited), Spacebar E-Stop priority, POV 220 ms error-halt
+ *   reticle, and race-safe loopback WebSocket client.
  * - Strict #gv= URL hash sanitization on boot & hashchange (zero private robot coords).
  */
 import type { ProjectedNode4D } from "../ports/epistemic-graph.js";
-import { recoverWebGlContextLoss } from "../slices/map/projection-and-layer.js";
+import type { PactAuthorizationProof } from "../ports/pact-client.js";
 import { validateExternalEntityUrl, validateLocalCameraUrl } from "../slices/security/csp-and-urls.js";
 import {
-  areTargetModeButtonsDisabled,
-  evaluateHardwareAuthGate,
   listEmbodimentProfiles,
   shouldSpacebarTriggerEstop,
+  STALE_ESTOP_SUPPRESS_WINDOW_MS,
+  UNITREE_H1_REFERENCE_PROFILE,
 } from "../slices/teleop/index.js";
 import {
   evaluateShortcutAndModalA11y,
@@ -29,9 +32,11 @@ import {
   type PovPollState,
 } from "../slices/ux/index.js";
 import {
+  type BasemapMode,
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
   buildGibsTileUrl,
+  createEpistemicWebGl2CustomLayer,
   createTextElement,
   EARTH_SOURCE_ID,
   EPISTEMIC_EDGES_SOURCE_ID,
@@ -43,9 +48,36 @@ import {
   type GraphMetaEntry,
   installPactDataLayers,
   OPENFREEMAP_DARK_STYLE,
+  OPENFREEMAP_LIGHT_STYLE,
+  PACT_WEBGL2_LAYER_ID,
+  performWebGlContextLossTeardown,
+  pickForegroundEpistemicFeatureId,
   SATELLITES_SOURCE_ID,
   setMapProjectionSafe,
 } from "./globe-shared.js";
+import {
+  applyInboundTeleopState,
+  applyMandateLimitEdit,
+  applyTeleopConnecting,
+  applyTeleopDisconnectOrClose,
+  applyTeleopSocketOpen,
+  buildLoopbackBridgeWsUrl,
+  buildMandateJcsPayloadJson,
+  buildTeleopDriveStep,
+  buildTeleopEstopAction,
+  canReleaseTeleopEstop,
+  canSendDriveHeartbeat,
+  createInitialTeleopState,
+  evaluateClientHardwareUnlock,
+  expirePendingReleaseIfTimedOut,
+  isModeSelectorDisabled,
+  requestTeleopEstopRelease,
+  resolveActiveProfile,
+  TELEOP_DRIVE_INTERVAL_MS,
+  type TeleopClientState,
+  type TeleopDriveInput,
+  type TeleopPosture,
+} from "./teleop-state.js";
 
 interface TelemetryResponse {
   readonly mode: "live" | "degraded" | "reference";
@@ -88,6 +120,19 @@ function parseYearFromTimeHorizon(horizon: string | null): number | null {
   return Number.isInteger(yr) && yr >= 1850 && yr <= 2026 ? yr : null;
 }
 
+async function computeSha256Base64Url(text: string): Promise<string | null> {
+  if (typeof window === "undefined" || !window.crypto?.subtle) {
+    return null;
+  }
+  const bytes = new TextEncoder().encode(text);
+  const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", bytes));
+  let binary = "";
+  for (let i = 0; i < digest.length; i += 1) {
+    binary += String.fromCharCode(digest[i]!);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 function bootGlobeApp(): void {
   const container = document.getElementById("pact-globe-viewport");
   const maplibregl = window.maplibregl;
@@ -99,7 +144,8 @@ function bootGlobeApp(): void {
 
   const initialHash = parseGlobeHash(window.location.hash);
   let projectionMode: "globe" | "mercator" = "globe";
-  let satelliteEnabled = false;
+  let basemapMode: BasemapMode = "dark";
+  let vectorBaseStyle: "dark" | "light" = "dark";
   let utcImageryDate = initialHash.utcImageryDate ?? defaultUtcImageryDate();
   let selectedJurisdiction = initialHash.jurisdiction ?? "";
   let selectedYear: number | null = parseYearFromTimeHorizon(initialHash.timeHorizon);
@@ -115,7 +161,10 @@ function bootGlobeApp(): void {
   let detailOpen = false;
   let searchOpen = false;
   let mapLoaded = false;
+  let lastLayoutZoom = 2.1;
+  let activeCustomLayerCount = 0;
   let lastFocusedBeforeSearch: HTMLElement | null = null;
+  const webgl2LayerHandle = createEpistemicWebGl2CustomLayer();
 
   // Per-channel fetch cancellation & sequencing (prevents stale async races)
   let graphAbort: AbortController | null = null;
@@ -133,13 +182,25 @@ function bootGlobeApp(): void {
     orbits: 0,
   };
 
+  // Cached GeoJSON for re-hydration across Dark/Light basemap style switches
+  let cachedFlightsGeoJson: Record<string, unknown> | null = null;
+  let cachedEarthGeoJson: Record<string, unknown> | null = null;
+  let cachedSatellitesGeoJson: Record<string, unknown> | null = null;
+
   // Teleop local state (fail-closed E-Stop latched on boot; Private Local-Frame enforced)
-  let teleopEstop = true;
-  let teleopMode: "sim" | "hardware" = "sim";
-  let bridgeConnState: "disconnected" | "connecting" | "connected" = "disconnected";
+  let teleopState: TeleopClientState = createInitialTeleopState(UNITREE_H1_REFERENCE_PROFILE);
   let teleopWs: WebSocket | null = null;
   const closingSockets = new WeakSet<WebSocket>();
   let povTimer: number | null = null;
+  let driveHeartbeatTimer: number | null = null;
+  let releasePendingTimer: number | null = null;
+  let selectedPosture: TeleopPosture = "stand";
+  const heldDriveKeys = new Set<string>();
+  let dpadInput: { forward: -1 | 0 | 1; strafe: -1 | 0 | 1; yaw: -1 | 0 | 1 } = {
+    forward: 0,
+    strafe: 0,
+    yaw: 0,
+  };
   let povState: PovPollState = {
     activeUrl: null,
     povErrorUrl: null,
@@ -202,9 +263,20 @@ function bootGlobeApp(): void {
   btnProjection.type = "button";
   btnProjection.setAttribute("aria-pressed", "true");
 
-  const btnSatellite = createTextElement("button", "pg-btn pg-btn-compact", "Dark");
-  btnSatellite.type = "button";
-  btnSatellite.setAttribute("aria-pressed", "false");
+  const btnBasemapDark = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Dark");
+  btnBasemapDark.type = "button";
+  btnBasemapDark.dataset["basemap"] = "dark";
+  btnBasemapDark.setAttribute("aria-pressed", "true");
+
+  const btnBasemapLight = createTextElement("button", "pg-btn pg-btn-compact", "Light");
+  btnBasemapLight.type = "button";
+  btnBasemapLight.dataset["basemap"] = "light";
+  btnBasemapLight.setAttribute("aria-pressed", "false");
+
+  const btnBasemapSatellite = createTextElement("button", "pg-btn pg-btn-compact", "Satellite");
+  btnBasemapSatellite.type = "button";
+  btnBasemapSatellite.dataset["basemap"] = "satellite";
+  btnBasemapSatellite.setAttribute("aria-pressed", "false");
 
   const btnFlights = createTextElement("button", "pg-btn pg-btn-compact", "Flights");
   btnFlights.type = "button";
@@ -232,7 +304,17 @@ function bootGlobeApp(): void {
     orbits: btnOrbits,
   };
 
-  modePill.append(btnProjection, btnSatellite, btnFlights, btnEnergy, btnEarth, btnOrbits, btnSearch);
+  modePill.append(
+    btnProjection,
+    btnBasemapDark,
+    btnBasemapLight,
+    btnBasemapSatellite,
+    btnFlights,
+    btnEnergy,
+    btnEarth,
+    btnOrbits,
+    btnSearch,
+  );
 
   // 3. Top Right Controls (desktop >= 640px)
   const topRight = createTextElement("div", "pg-surface pg-top-right");
@@ -335,7 +417,7 @@ function bootGlobeApp(): void {
   mobileZoom.id = "hud-mobile-zoom";
   mobileZoom.dataset["hud"] = "compact-zoom-badge";
 
-  // 8. Imagery Date Popover (bounded strictly above bottom bar)
+  // 8. Imagery Date Popover (bounded strictly above bottom bar & attribution)
   const datePopover = createTextElement("section", "pg-surface pg-date-popover");
   datePopover.id = "hud-date-popover";
   datePopover.dataset["hud"] = "imagery-date-popover";
@@ -401,9 +483,10 @@ function bootGlobeApp(): void {
 
   const teleopBody = createTextElement("div", "pg-drawer-body");
 
+  // 11a. Status & Embodiment Profile Card
   const teleopStatusCard = createTextElement("div", "pg-card");
   const teleopModeRow = createTextElement("div", "pg-meta-row");
-  const teleopModeBadge = createTextElement("span", "pg-badge pg-badge-estop", "SIM SANDBOX");
+  const teleopModeBadge = createTextElement("span", "pg-badge pg-badge-estop", "SANDBOX");
   const teleopPrivBadge = createTextElement("span", "pg-badge pg-badge-live", "PRIVATE FRAME ON");
   teleopModeRow.append(teleopModeBadge, teleopPrivBadge);
 
@@ -416,28 +499,181 @@ function bootGlobeApp(): void {
     const opt = document.createElement("option");
     opt.value = prof.profileId;
     opt.textContent = `${prof.displayName} (vMax ${prof.maxVxMps} m/s)`;
+    if (prof.profileId === UNITREE_H1_REFERENCE_PROFILE.profileId) {
+      opt.selected = true;
+    }
     embodimentSelect.append(opt);
   }
+
+  const telemetryReadout = createTextElement(
+    "div",
+    "pg-meta-row",
+    `Robot: ${teleopState.robotId} · Pos: ${teleopState.lat.toFixed(4)}, ${teleopState.lon.toFixed(4)} · Vel: 0.00 m/s`,
+  );
+  telemetryReadout.id = "pg-teleop-telemetry";
+  teleopStatusCard.append(teleopModeRow, embodimentSelect, telemetryReadout);
+
+  // 11b. Fail-Closed E-Stop Card
+  const estopCard = createTextElement("div", "pg-card");
+  const estopRow = createTextElement("div", "pg-meta-row");
+  const btnEstop = createTextElement("button", "pg-btn pg-btn-danger", "E-STOP (Space)");
+  btnEstop.id = "pg-btn-estop";
+  btnEstop.type = "button";
+  const btnReleaseEstop = createTextElement("button", "pg-btn pg-btn-compact", "Release E-Stop");
+  btnReleaseEstop.id = "pg-btn-release-estop";
+  btnReleaseEstop.type = "button";
+  btnReleaseEstop.disabled = true;
+  estopRow.append(btnEstop, btnReleaseEstop);
+  const estopStatus = createTextElement(
+    "div",
+    "pg-meta-row",
+    "E-Stop: ENGAGED (connect loopback bridge & await teleop.state)",
+  );
+  estopStatus.id = "pg-estop-status";
+  estopCard.append(estopRow, estopStatus);
+
+  // 11c. Sandbox Drive Controls (WASD/Arrows + Clickable D-Pad + 20 Hz heartbeat)
+  const driveCard = createTextElement("div", "pg-card");
+  const driveHeader = createTextElement("div", "pg-meta-row", "Drive Controls (WASD / Arrows / D-Pad · 20 Hz)");
+  const dpadGrid = createTextElement("div", "pg-dpad-grid");
+
+  const dpadSpacer1 = createTextElement("span", "pg-dpad-spacer", ".");
+  const btnDriveFwd = createTextElement("button", "pg-btn pg-btn-compact", "▲");
+  btnDriveFwd.type = "button";
+  btnDriveFwd.id = "pg-dpad-fwd";
+  btnDriveFwd.setAttribute("aria-label", "Drive forward");
+  const dpadSpacer2 = createTextElement("span", "pg-dpad-spacer", ".");
+
+  const btnDriveLeft = createTextElement("button", "pg-btn pg-btn-compact", "◀");
+  btnDriveLeft.type = "button";
+  btnDriveLeft.id = "pg-dpad-left";
+  btnDriveLeft.setAttribute("aria-label", "Turn left");
+
+  const btnDriveStop = createTextElement("button", "pg-btn pg-btn-compact", "■");
+  btnDriveStop.type = "button";
+  btnDriveStop.id = "pg-dpad-stop";
+  btnDriveStop.setAttribute("aria-label", "Zero drive velocity");
+
+  const btnDriveRight = createTextElement("button", "pg-btn pg-btn-compact", "▶");
+  btnDriveRight.type = "button";
+  btnDriveRight.id = "pg-dpad-right";
+  btnDriveRight.setAttribute("aria-label", "Turn right");
+
+  const dpadSpacer3 = createTextElement("span", "pg-dpad-spacer", ".");
+  const btnDriveRev = createTextElement("button", "pg-btn pg-btn-compact", "▼");
+  btnDriveRev.type = "button";
+  btnDriveRev.id = "pg-dpad-rev";
+  btnDriveRev.setAttribute("aria-label", "Drive reverse");
+  const dpadSpacer4 = createTextElement("span", "pg-dpad-spacer", ".");
+
+  dpadGrid.append(
+    dpadSpacer1,
+    btnDriveFwd,
+    dpadSpacer2,
+    btnDriveLeft,
+    btnDriveStop,
+    btnDriveRight,
+    dpadSpacer3,
+    btnDriveRev,
+    dpadSpacer4,
+  );
+
+  const postureRow = createTextElement("div", "pg-meta-row");
+  const postureButtons: Record<TeleopPosture, HTMLButtonElement> = {
+    stand: createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Stand"),
+    walk: createTextElement("button", "pg-btn pg-btn-compact", "Walk"),
+    damp: createTextElement("button", "pg-btn pg-btn-compact", "Damp"),
+  };
+  for (const posture of ["stand", "walk", "damp"] as const) {
+    postureButtons[posture].type = "button";
+    postureButtons[posture].setAttribute("aria-pressed", String(posture === selectedPosture));
+    postureRow.append(postureButtons[posture]);
+  }
+  driveCard.append(driveHeader, dpadGrid, postureRow);
+
+  // 11d. Speed & Geofence Limits + PACT §25 Hardware Mandate/Proof Controls
+  const mandateCard = createTextElement("div", "pg-card");
+  const speedSliderRow = createTextElement("div", "pg-slider-row");
+  const speedSliderLabel = createTextElement(
+    "label",
+    "pg-meta-row",
+    `Speed Cap: ${teleopState.mandate.maxVxMps.toFixed(2)} m/s`,
+  );
+  speedSliderLabel.htmlFor = "pg-teleop-speed-slider";
+  const speedSlider = document.createElement("input");
+  speedSlider.id = "pg-teleop-speed-slider";
+  speedSlider.type = "range";
+  speedSlider.className = "pg-range";
+  speedSlider.min = "0.05";
+  speedSlider.max = "1.50";
+  speedSlider.step = "0.05";
+  speedSlider.value = teleopState.mandate.maxVxMps.toFixed(2);
+  speedSliderRow.append(speedSliderLabel, speedSlider);
+
+  const fenceSliderRow = createTextElement("div", "pg-slider-row");
+  const fenceSliderLabel = createTextElement(
+    "label",
+    "pg-meta-row",
+    `Geofence Radius: ${teleopState.mandate.geofenceRadiusM.toFixed(0)} m`,
+  );
+  fenceSliderLabel.htmlFor = "pg-teleop-geofence-slider";
+  const fenceSlider = document.createElement("input");
+  fenceSlider.id = "pg-teleop-geofence-slider";
+  fenceSlider.type = "range";
+  fenceSlider.className = "pg-range";
+  fenceSlider.min = "2";
+  fenceSlider.max = "100";
+  fenceSlider.step = "1";
+  fenceSlider.value = String(teleopState.mandate.geofenceRadiusM);
+  fenceSliderRow.append(fenceSliderLabel, fenceSlider);
+
+  const mandateIdInput = document.createElement("input");
+  mandateIdInput.id = "pg-mandate-id";
+  mandateIdInput.type = "text";
+  mandateIdInput.className = "pg-input";
+  mandateIdInput.placeholder = "PACT §25 Mandate ID (e.g. urn:pact:mandate:...)";
+  mandateIdInput.setAttribute("aria-label", "PACT Section 25 mandate ID");
+
+  const proofJsonInput = document.createElement("textarea");
+  proofJsonInput.id = "pg-mandate-proof-json";
+  proofJsonInput.className = "pg-textarea";
+  proofJsonInput.placeholder = "Paste signed §17.6 external-irreversible authorization_proof JSON...";
+  proofJsonInput.setAttribute("aria-label", "PACT Section 17.6 authorization proof JSON");
+
+  const attestedLabel = createTextElement("label", "pg-checkbox-row");
+  const attestedCheckbox = document.createElement("input");
+  attestedCheckbox.id = "pg-mandate-attested";
+  attestedCheckbox.type = "checkbox";
+  const attestedText = createTextElement("span", undefined, "Human operator attested current speed & geofence limits");
+  attestedLabel.append(attestedCheckbox, attestedText);
+
+  const mandateActions = createTextElement("div", "pg-meta-row");
+  const btnTryHw = createTextElement("button", "pg-btn pg-btn-compact", "Check PACT §25 Unlock");
+  btnTryHw.id = "pg-btn-try-hw";
+  btnTryHw.type = "button";
+  const btnComputeJcs = createTextElement("button", "pg-btn pg-btn-compact", "JCS Hash");
+  btnComputeJcs.id = "pg-btn-jcs-hash";
+  btnComputeJcs.type = "button";
+  mandateActions.append(btnTryHw, btnComputeJcs);
 
   const hwGateMsg = createTextElement(
     "div",
     "pg-meta-row",
     "PACT §25 Hardware Gate: locked (valid signed mandate proof required)",
   );
-  const btnTryHw = createTextElement("button", "pg-btn pg-btn-compact", "Check PACT §25 Hardware Unlock");
-  btnTryHw.type = "button";
-  teleopStatusCard.append(teleopModeRow, embodimentSelect, hwGateMsg, btnTryHw);
+  hwGateMsg.id = "pg-hw-gate-msg";
 
-  const estopCard = createTextElement("div", "pg-card");
-  const estopRow = createTextElement("div", "pg-meta-row");
-  const btnEstop = createTextElement("button", "pg-btn pg-btn-danger", "E-STOP (Space)");
-  btnEstop.type = "button";
-  const btnReleaseEstop = createTextElement("button", "pg-btn pg-btn-compact", "Release E-Stop");
-  btnReleaseEstop.type = "button";
-  estopRow.append(btnEstop, btnReleaseEstop);
-  const estopStatus = createTextElement("div", "pg-meta-row", "E-Stop: LATCHED — explicit Release E-Stop required");
-  estopCard.append(estopRow, estopStatus);
+  mandateCard.append(
+    speedSliderRow,
+    fenceSliderRow,
+    mandateIdInput,
+    proofJsonInput,
+    attestedLabel,
+    mandateActions,
+    hwGateMsg,
+  );
 
+  // 11e. Loopback POV Camera Card
   const povCard = createTextElement("div", "pg-card");
   const povLabel = createTextElement("div", "pg-meta-row", "Loopback POV Camera (127.0.0.1 only)");
   const povBox = createTextElement("div", "pg-pov-box");
@@ -454,13 +690,23 @@ function bootGlobeApp(): void {
   povBox.append(povImg, povReticle);
   povCard.append(povLabel, povBox);
 
+  // 11f. Loopback Bridge Connection Card
   const bridgeCard = createTextElement("div", "pg-card");
+  const bridgeTokenInput = document.createElement("input");
+  bridgeTokenInput.id = "pg-bridge-token";
+  bridgeTokenInput.type = "password";
+  bridgeTokenInput.className = "pg-input";
+  bridgeTokenInput.placeholder = "Optional bridge --auth-token (memory only)";
+  bridgeTokenInput.autocomplete = "off";
+  bridgeTokenInput.setAttribute("aria-label", "Optional loopback bridge authentication token");
   const bridgeStatus = createTextElement("div", "pg-meta-row", "Bridge: ws://127.0.0.1:8765 (disconnected)");
+  bridgeStatus.id = "pg-bridge-status";
   const btnBridgeToggle = createTextElement("button", "pg-btn pg-btn-compact", "Connect Loopback Bridge");
+  btnBridgeToggle.id = "pg-btn-bridge-toggle";
   btnBridgeToggle.type = "button";
-  bridgeCard.append(bridgeStatus, btnBridgeToggle);
+  bridgeCard.append(bridgeTokenInput, bridgeStatus, btnBridgeToggle);
 
-  teleopBody.append(teleopStatusCard, estopCard, povCard, bridgeCard);
+  teleopBody.append(teleopStatusCard, estopCard, driveCard, mandateCard, povCard, bridgeCard);
   teleopDrawer.append(teleopHead, teleopBody);
 
   // 12. Accessible Search Modal (role="dialog", aria-modal="true", focus trap, Escape dismissal)
@@ -536,18 +782,41 @@ function bootGlobeApp(): void {
     datePopoverOpen = false;
   }
 
-  function syncBridgeModeLock(): void {
-    const locked = areTargetModeButtonsDisabled(bridgeConnState);
-    btnTryHw.disabled = locked;
-    embodimentSelect.disabled = locked;
-  }
-
   // --- POV Camera polling state machine (REQ-PG-UX-003, REQ-PG-XSEC-003) ---
   function stopPovTimer(): void {
     if (povTimer !== null) {
       window.clearInterval(povTimer);
       povTimer = null;
     }
+  }
+
+  function stopDriveHeartbeat(): void {
+    if (driveHeartbeatTimer !== null) {
+      window.clearInterval(driveHeartbeatTimer);
+      driveHeartbeatTimer = null;
+    }
+  }
+
+  function clearReleasePendingTimer(): void {
+    if (releasePendingTimer !== null) {
+      window.clearTimeout(releasePendingTimer);
+      releasePendingTimer = null;
+    }
+  }
+
+  function clearActiveDriveInputs(): void {
+    heldDriveKeys.clear();
+    dpadInput = { forward: 0, strafe: 0, yaw: 0 };
+  }
+
+  function countActiveTimers(): number {
+    return (povTimer !== null ? 1 : 0) + (driveHeartbeatTimer !== null ? 1 : 0) + (releasePendingTimer !== null ? 1 : 0);
+  }
+
+  function stopAllClientTimers(): void {
+    stopPovTimer();
+    stopDriveHeartbeat();
+    clearReleasePendingTimer();
   }
 
   function renderPovState(): void {
@@ -609,38 +878,130 @@ function bootGlobeApp(): void {
     applyPovState(stepPovCameraPollState(povState, { type: "retry" }));
   });
 
-  // --- Teleop E-Stop & Race-Safe Loopback WS Lifecycle (REQ-PG-TELEOP-002..007) ---
-  function syncEstopUi(): void {
-    btnReleaseEstop.disabled = !teleopEstop;
-    estopStatus.textContent = teleopEstop
-      ? "E-Stop: LATCHED — explicit Release E-Stop required"
-      : "E-Stop: CLEAR (300 ms deadman armed)";
-    teleopModeBadge.className = teleopEstop ? "pg-badge pg-badge-estop" : "pg-badge pg-badge-reference";
-  }
-
-  function triggerEstop(): void {
-    teleopEstop = true;
-    syncEstopUi();
-    if (teleopWs && !closingSockets.has(teleopWs) && teleopWs.readyState === WebSocket.OPEN) {
-      teleopWs.send(
-        JSON.stringify({
-          estop: true,
-          estop_edge: true,
-          vx: 0,
-          vy: 0,
-          yaw: 0,
-          posture: "stand",
-          cmd_ts: Date.now() / 1000,
-        }),
-      );
+  // --- Teleop UI & 20 Hz Drive Loop ---
+  function sendWireFrame(frame: unknown): boolean {
+    if (!teleopWs || closingSockets.has(teleopWs) || teleopWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      teleopWs.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  function disconnectBridge(): void {
+  function readCurrentDriveInput(): TeleopDriveInput {
+    let forward: -1 | 0 | 1 = dpadInput.forward;
+    let strafe: -1 | 0 | 1 = dpadInput.strafe;
+    let yaw: -1 | 0 | 1 = dpadInput.yaw;
+    if (heldDriveKeys.has("KeyW") || heldDriveKeys.has("ArrowUp")) {
+      forward = 1;
+    } else if (heldDriveKeys.has("KeyS") || heldDriveKeys.has("ArrowDown")) {
+      forward = -1;
+    }
+    if (heldDriveKeys.has("KeyA") || heldDriveKeys.has("ArrowLeft")) {
+      yaw = 1;
+    } else if (heldDriveKeys.has("KeyD") || heldDriveKeys.has("ArrowRight")) {
+      yaw = -1;
+    }
+    if (heldDriveKeys.has("KeyQ")) {
+      strafe = 1;
+    } else if (heldDriveKeys.has("KeyE")) {
+      strafe = -1;
+    }
+    return { forward, strafe, yaw, posture: selectedPosture };
+  }
+
+  function syncTeleopUi(): void {
+    const canRelease = canReleaseTeleopEstop(teleopState);
+    const modeLocked = isModeSelectorDisabled(teleopState);
+    const driveEnabled = canSendDriveHeartbeat(teleopState);
+
+    btnReleaseEstop.disabled = !canRelease;
+    embodimentSelect.disabled = modeLocked;
+    btnTryHw.disabled = modeLocked;
+    bridgeTokenInput.disabled = modeLocked;
+
+    for (const btn of [btnDriveFwd, btnDriveRev, btnDriveLeft, btnDriveRight, btnDriveStop]) {
+      btn.disabled = !driveEnabled;
+    }
+
+    if (teleopState.estop) {
+      if (teleopState.connState !== "connected") {
+        estopStatus.textContent = "E-Stop: ENGAGED (connect loopback bridge & await teleop.state)";
+      } else if (!teleopState.receivedFirstTelemetry) {
+        estopStatus.textContent = "E-Stop: ENGAGED (awaiting initial bridge teleop.state)";
+      } else if (teleopState.releasePendingAtMs > 0) {
+        estopStatus.textContent = "E-Stop: ENGAGED (release requested — awaiting bridge confirmation)";
+      } else {
+        estopStatus.textContent = `E-Stop: ENGAGED (${teleopState.lastReason})`;
+      }
+      teleopModeBadge.className = "pg-badge pg-badge-estop";
+    } else {
+      estopStatus.textContent = `E-Stop: CLEAR (${teleopState.deadmanMs} ms deadman armed)`;
+      teleopModeBadge.className =
+        teleopState.mode === "hardware" ? "pg-badge pg-badge-degraded" : "pg-badge pg-badge-reference";
+    }
+
+    teleopModeBadge.textContent = teleopState.mode === "hardware" ? "HARDWARE" : "SANDBOX";
+    telemetryReadout.textContent = `Robot: ${teleopState.robotId} · Pos: ${teleopState.lat.toFixed(4)}, ${teleopState.lon.toFixed(4)} · Vel: ${teleopState.vx.toFixed(2)} m/s`;
+    attestedCheckbox.checked = teleopState.mandate.humanAttested;
+
+    if (driveEnabled && driveHeartbeatTimer === null) {
+      startDriveHeartbeat();
+    } else if (!driveEnabled && driveHeartbeatTimer !== null) {
+      stopDriveHeartbeat();
+    }
+  }
+
+  function startDriveHeartbeat(): void {
+    stopDriveHeartbeat();
+    if (!canSendDriveHeartbeat(teleopState)) {
+      return;
+    }
+    const tickDrive = (): void => {
+      if (!canSendDriveHeartbeat(teleopState) || document.hidden) {
+        stopDriveHeartbeat();
+        return;
+      }
+      const step = buildTeleopDriveStep(teleopState, readCurrentDriveInput(), Date.now());
+      teleopState = step.state;
+      if (step.estopRequired) {
+        triggerEstop("hardware_mandate_expired");
+        return;
+      }
+      if (step.frame) {
+        sendWireFrame(step.frame);
+      }
+      telemetryReadout.textContent = `Robot: ${teleopState.robotId} · Pos: ${teleopState.lat.toFixed(4)}, ${teleopState.lon.toFixed(4)} · Vel: ${teleopState.vx.toFixed(2)} m/s`;
+    };
+    driveHeartbeatTimer = window.setInterval(tickDrive, TELEOP_DRIVE_INTERVAL_MS);
+  }
+
+  function triggerEstop(reason = "pilot_estop"): void {
+    clearActiveDriveInputs();
+    stopDriveHeartbeat();
+    clearReleasePendingTimer();
+    const action = buildTeleopEstopAction(teleopState, Date.now(), reason);
+    teleopState = action.state;
+    sendWireFrame(action.frame);
+    syncTeleopUi();
+  }
+
+  function disconnectBridge(topBarCloseRequested = false): void {
+    clearActiveDriveInputs();
     stopPovTimer();
+    stopDriveHeartbeat();
+    clearReleasePendingTimer();
     applyPovState(stepPovCameraPollState(povState, { type: "urlChanged", cameraUrl: null }));
+    const transition = applyTeleopDisconnectOrClose(teleopState, {
+      topBarCloseRequested,
+      reason: topBarCloseRequested ? "cockpit_closed" : "disconnected",
+    });
+    teleopState = transition.state;
     if (teleopWs && !closingSockets.has(teleopWs)) {
-      // REQ-PG-TELEOP-007: preserve ws ref across ws.close() while ignoring late frames until onclose
+      // REQ-PG-TELEOP-007: preserve wsRef intact across ws.close() while ignoring late frames until onclose
       const wsToClose = teleopWs;
       closingSockets.add(wsToClose);
       try {
@@ -651,15 +1012,12 @@ function bootGlobeApp(): void {
         }
       }
     }
-    bridgeConnState = "disconnected";
-    teleopEstop = true;
-    syncEstopUi();
-    syncBridgeModeLock();
     bridgeStatus.textContent = "Bridge: ws://127.0.0.1:8765 (disconnected)";
     btnBridgeToggle.textContent = "Connect Loopback Bridge";
+    syncTeleopUi();
   }
 
-  // --- MapLibre GL Initialization ---
+  // --- MapLibre GL Initialization (PGB-006: compact attributionControl) ---
   const map = new maplibregl.Map({
     container,
     style: OPENFREEMAP_DARK_STYLE,
@@ -667,39 +1025,65 @@ function bootGlobeApp(): void {
     zoom: 2.1,
     pitch: 22,
     bearing: 0,
-    attributionControl: true,
+    attributionControl: { compact: true },
   });
 
   function applyVisibleTelemetryLayers(): void {
     if (map.getLayer("pact-live-flights-layer")) {
       map.setLayoutProperty("pact-live-flights-layer", "visibility", activeLayers.has("flights") ? "visible" : "none");
+      if (cachedFlightsGeoJson) {
+        map.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
+      }
     }
     if (map.getLayer("pact-live-earth-layer")) {
       map.setLayoutProperty("pact-live-earth-layer", "visibility", activeLayers.has("earth") ? "visible" : "none");
+      if (cachedEarthGeoJson) {
+        map.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
+      }
     }
     for (const lid of ["pact-ref-satellites-track", "pact-ref-satellites-pos"]) {
       if (map.getLayer(lid)) {
         map.setLayoutProperty(lid, "visibility", activeLayers.has("orbits") ? "visible" : "none");
       }
     }
+    if (cachedSatellitesGeoJson) {
+      map.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
+    }
+  }
+
+  function hydrateMapLayers(): void {
+    mapLoaded = true;
+    setMapProjectionSafe(map, projectionMode);
+    activeCustomLayerCount = installPactDataLayers(
+      map,
+      basemapMode === "satellite",
+      utcImageryDate,
+      webgl2LayerHandle.layer,
+    );
+    applyVisibleTelemetryLayers();
+    if (graphData) {
+      renderGraphOnMap(graphData);
+    }
+    updateZoomBadges();
   }
 
   const canvas = map.getCanvas();
   canvas.addEventListener("webglcontextlost", (ev) => {
     ev.preventDefault();
     mapLoaded = false;
-    recoverWebGlContextLoss(1, povTimer !== null ? 1 : 0);
-    stopPovTimer();
+    performWebGlContextLossTeardown(
+      map,
+      PACT_WEBGL2_LAYER_ID,
+      activeCustomLayerCount,
+      countActiveTimers(),
+      stopAllClientTimers,
+    );
+    activeCustomLayerCount = 0;
   });
   canvas.addEventListener("webglcontextrestored", () => {
-    mapLoaded = true;
-    setMapProjectionSafe(map, projectionMode);
-    installPactDataLayers(map, satelliteEnabled, utcImageryDate);
-    applyVisibleTelemetryLayers();
-    if (graphData) {
-      renderGraphOnMap(graphData);
-    }
+    hydrateMapLayers();
     renderPovState();
+    syncTeleopUi();
   });
 
   function updateZoomBadges(): void {
@@ -710,14 +1094,17 @@ function bootGlobeApp(): void {
   }
 
   function renderGraphOnMap(data: GlobeGraphApiResponse): void {
+    const zoom = map.getZoom();
+    lastLayoutZoom = zoom;
     const nodesSrc = map.getSource(EPISTEMIC_NODES_SOURCE_ID);
     const edgesSrc = map.getSource(EPISTEMIC_EDGES_SOURCE_ID);
     if (nodesSrc) {
-      nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata));
+      nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata, zoom));
     }
     if (edgesSrc) {
-      edgesSrc.setData(buildEpistemicEdgesGeoJson(data.snapshot.groundNodes, data.edges));
+      edgesSrc.setData(buildEpistemicEdgesGeoJson(data.snapshot.groundNodes, data.edges, zoom));
     }
+    webgl2LayerHandle.setNodes(data.snapshot.groundNodes, zoom);
     const axiomCount = data.snapshot.universalAxioms.length;
     btnAxioms.textContent = `Axioms (${axiomCount})`;
     btnMobileAxioms.textContent = `Axioms (${axiomCount})`;
@@ -920,7 +1307,8 @@ function bootGlobeApp(): void {
             geometry: { type: "Point", coordinates: [i["lon"], i["lat"]] },
             properties: { icao: i["icao"], callsign: i["callsign"] ?? i["icao"] },
           }));
-        map.getSource(FLIGHTS_SOURCE_ID)?.setData({ type: "FeatureCollection", features });
+        cachedFlightsGeoJson = { type: "FeatureCollection", features };
+        map.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -958,7 +1346,8 @@ function bootGlobeApp(): void {
             geometry: { type: "Point", coordinates: [i["lon"], i["lat"]] },
             properties: { id: i["id"], title: i["title"], category: i["category"] },
           }));
-        map.getSource(EARTH_SOURCE_ID)?.setData({ type: "FeatureCollection", features });
+        cachedEarthGeoJson = { type: "FeatureCollection", features };
+        map.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -1026,7 +1415,8 @@ function bootGlobeApp(): void {
             }
           }
         }
-        map.getSource(SATELLITES_SOURCE_ID)?.setData({ type: "FeatureCollection", features });
+        cachedSatellitesGeoJson = { type: "FeatureCollection", features };
+        map.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -1059,36 +1449,72 @@ function bootGlobeApp(): void {
     }
   }
 
-  function applySatelliteState(): void {
-    btnSatellite.textContent = satelliteEnabled ? "Satellite" : "Dark";
-    btnSatellite.setAttribute("aria-pressed", String(satelliteEnabled));
-    btnSatellite.classList.toggle("pg-btn-active", satelliteEnabled);
+  function syncBasemapButtons(): void {
+    const modes: readonly [BasemapMode, HTMLButtonElement][] = [
+      ["dark", btnBasemapDark],
+      ["light", btnBasemapLight],
+      ["satellite", btnBasemapSatellite],
+    ];
+    for (const [m, btn] of modes) {
+      const active = basemapMode === m;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("pg-btn-active", active);
+    }
+    document.body.dataset["basemap"] = basemapMode;
+  }
+
+  function applyBasemapMode(nextMode: BasemapMode, forceSatelliteRefresh = false): void {
+    const prevMode = basemapMode;
+    basemapMode = nextMode;
+    syncBasemapButtons();
+
+    if (nextMode === "dark" || nextMode === "light") {
+      if (vectorBaseStyle !== nextMode) {
+        vectorBaseStyle = nextMode;
+        mapLoaded = false;
+        map.once("style.load", () => {
+          hydrateMapLayers();
+        });
+        map.setStyle(nextMode === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE);
+        return;
+      }
+      if (mapLoaded && map.getLayer(GIBS_LAYER_ID)) {
+        map.setLayoutProperty(GIBS_LAYER_ID, "visibility", "none");
+      }
+      return;
+    }
+
+    // satellite mode
     if (!mapLoaded) {
       return;
     }
-    if (map.getLayer(GIBS_LAYER_ID)) {
-      map.removeLayer(GIBS_LAYER_ID);
-    }
-    if (map.getSource(GIBS_SOURCE_ID)) {
-      map.removeSource(GIBS_SOURCE_ID);
-    }
-    map.addSource(GIBS_SOURCE_ID, {
-      type: "raster",
-      tiles: [buildGibsTileUrl(utcImageryDate)],
-      tileSize: 256,
-      maxzoom: 9,
-      attribution: "NASA GIBS VIIRS",
-    });
-    map.addLayer(
-      {
-        id: GIBS_LAYER_ID,
+    if (forceSatelliteRefresh || prevMode !== "satellite" || !map.getLayer(GIBS_LAYER_ID)) {
+      if (map.getLayer(GIBS_LAYER_ID)) {
+        map.removeLayer(GIBS_LAYER_ID);
+      }
+      if (map.getSource(GIBS_SOURCE_ID)) {
+        map.removeSource(GIBS_SOURCE_ID);
+      }
+      map.addSource(GIBS_SOURCE_ID, {
         type: "raster",
-        source: GIBS_SOURCE_ID,
-        layout: { visibility: satelliteEnabled ? "visible" : "none" },
-        paint: { "raster-opacity": 0.88 },
-      },
-      map.getLayer("pact-4d-edges-solid") ? "pact-4d-edges-solid" : undefined,
-    );
+        tiles: [buildGibsTileUrl(utcImageryDate)],
+        tileSize: 256,
+        maxzoom: 9,
+        attribution: "NASA GIBS VIIRS",
+      });
+      map.addLayer(
+        {
+          id: GIBS_LAYER_ID,
+          type: "raster",
+          source: GIBS_SOURCE_ID,
+          layout: { visibility: "visible" },
+          paint: { "raster-opacity": 0.88 },
+        },
+        map.getLayer("pact-4d-edges-solid") ? "pact-4d-edges-solid" : undefined,
+      );
+    } else {
+      map.setLayoutProperty(GIBS_LAYER_ID, "visibility", "visible");
+    }
   }
 
   // --- Search Modal Rendering & Focus Trap (REQ-PG-UX-002) ---
@@ -1172,10 +1598,9 @@ function bootGlobeApp(): void {
     updateZoomBadges();
   });
 
-  btnSatellite.addEventListener("click", () => {
-    satelliteEnabled = !satelliteEnabled;
-    applySatelliteState();
-  });
+  btnBasemapDark.addEventListener("click", () => applyBasemapMode("dark"));
+  btnBasemapLight.addEventListener("click", () => applyBasemapMode("light"));
+  btnBasemapSatellite.addEventListener("click", () => applyBasemapMode("satellite"));
 
   btnFlights.addEventListener("click", () => void setTelemetryLayerState("flights", !activeLayers.has("flights"), true));
   btnEnergy.addEventListener("click", () => void setTelemetryLayerState("energy", !activeLayers.has("energy"), true));
@@ -1201,8 +1626,8 @@ function bootGlobeApp(): void {
         detailMode = "none";
       }
     } else {
-      // Closing cockpit always disconnects any active bridge and halts POV polling!
-      disconnectBridge();
+      // Closing cockpit always disconnects any active bridge and halts POV + drive polling!
+      disconnectBridge(true);
     }
     syncPanels();
   };
@@ -1257,8 +1682,7 @@ function bootGlobeApp(): void {
     }
     utcImageryDate = valid;
     dateStatus.textContent = `UTC ${utcImageryDate}`;
-    satelliteEnabled = true;
-    applySatelliteState();
+    applyBasemapMode("satellite", true);
     syncUrlHash();
     datePopoverOpen = false;
     syncPanels();
@@ -1287,69 +1711,188 @@ function bootGlobeApp(): void {
     void fetchAndRenderGraph();
   });
 
-  // Teleop PACT §25 Hardware Gate, E-Stop & Loopback WS bridge controls
-  btnTryHw.addEventListener("click", () => {
-    const selectedProfileId = embodimentSelect.value || "unitree-h1-01";
-    const verdict = evaluateHardwareAuthGate(
-      "hardware",
-      selectedProfileId,
-      {
-        mandateId: "",
-        robotId: selectedProfileId,
-        expiresAtMs: 0,
-        humanAttested: false,
-        maxVxMps: 0.3,
-        geofenceRadiusM: 3.0,
-      },
-      Date.now(),
-    );
-    teleopMode = verdict.allowed ? "hardware" : "sim";
-    teleopModeBadge.textContent = verdict.allowed ? "HARDWARE ARMED" : "SIM SANDBOX";
-    hwGateMsg.textContent = verdict.allowed
-      ? "PACT §25 Gate: authorized"
-      : "PACT §25 Gate: denied (signed §17.6 external-irreversible proof required)";
+  // --- Teleop D-Pad & Posture Controls ---
+  function bindDpadButton(
+    btn: HTMLButtonElement,
+    patch: { forward?: -1 | 0 | 1; strafe?: -1 | 0 | 1; yaw?: -1 | 0 | 1 },
+  ): void {
+    const engage = (): void => {
+      if (!canSendDriveHeartbeat(teleopState)) {
+        return;
+      }
+      dpadInput = {
+        forward: patch.forward ?? 0,
+        strafe: patch.strafe ?? 0,
+        yaw: patch.yaw ?? 0,
+      };
+    };
+    const release = (): void => {
+      dpadInput = { forward: 0, strafe: 0, yaw: 0 };
+    };
+    btn.addEventListener("pointerdown", engage);
+    btn.addEventListener("pointerup", release);
+    btn.addEventListener("pointerleave", release);
+    btn.addEventListener("pointercancel", release);
+    btn.addEventListener("blur", release);
+  }
+
+  bindDpadButton(btnDriveFwd, { forward: 1 });
+  bindDpadButton(btnDriveRev, { forward: -1 });
+  bindDpadButton(btnDriveLeft, { yaw: 1 });
+  bindDpadButton(btnDriveRight, { yaw: -1 });
+  btnDriveStop.addEventListener("click", () => {
+    clearActiveDriveInputs();
   });
 
-  btnEstop.addEventListener("click", triggerEstop);
-  btnReleaseEstop.addEventListener("click", () => {
-    teleopEstop = false;
-    syncEstopUi();
-    if (teleopWs && !closingSockets.has(teleopWs) && teleopWs.readyState === WebSocket.OPEN) {
-      teleopWs.send(
-        JSON.stringify({
-          estop: false,
-          estop_release: true,
-          vx: 0,
-          vy: 0,
-          yaw: 0,
-          posture: "stand",
-          cmd_ts: Date.now() / 1000,
-        }),
-      );
+  for (const posture of ["stand", "walk", "damp"] as const) {
+    postureButtons[posture].addEventListener("click", () => {
+      selectedPosture = posture;
+      for (const p of ["stand", "walk", "damp"] as const) {
+        const active = p === selectedPosture;
+        postureButtons[p].setAttribute("aria-pressed", String(active));
+        postureButtons[p].classList.toggle("pg-btn-active", active);
+      }
+    });
+  }
+
+  // --- Teleop Embodiment, Speed/Geofence Sliders & PACT §25 Hardware Gate ---
+  embodimentSelect.addEventListener("change", () => {
+    if (isModeSelectorDisabled(teleopState)) {
+      return;
     }
+    const profile = resolveActiveProfile(embodimentSelect.value || UNITREE_H1_REFERENCE_PROFILE.profileId);
+    teleopState = createInitialTeleopState(profile);
+    speedSlider.value = profile.maxVxMps.toFixed(2);
+    speedSliderLabel.textContent = `Speed Cap: ${profile.maxVxMps.toFixed(2)} m/s`;
+    fenceSlider.value = String(profile.defaultGeofenceRadiusM);
+    fenceSliderLabel.textContent = `Geofence Radius: ${profile.defaultGeofenceRadiusM.toFixed(0)} m`;
+    syncTeleopUi();
+  });
+
+  function handleMandateLimitsSliderEdit(): void {
+    const nextMaxVx = Number(speedSlider.value);
+    const nextFence = Number(fenceSlider.value);
+    speedSliderLabel.textContent = `Speed Cap: ${nextMaxVx.toFixed(2)} m/s`;
+    fenceSliderLabel.textContent = `Geofence Radius: ${nextFence.toFixed(0)} m`;
+    const edited = applyMandateLimitEdit(
+      teleopState,
+      { maxVxMps: nextMaxVx, geofenceRadiusM: nextFence },
+      Date.now(),
+    );
+    teleopState = edited.state;
+    hwGateMsg.textContent = "PACT §25 Gate: limits edited — attestation revoked, re-attest required";
+    if (teleopState.connState === "connected") {
+      sendWireFrame(edited.limitsFrame);
+    }
+    syncTeleopUi();
+  }
+
+  speedSlider.addEventListener("input", handleMandateLimitsSliderEdit);
+  fenceSlider.addEventListener("input", handleMandateLimitsSliderEdit);
+
+  attestedCheckbox.addEventListener("change", () => {
+    teleopState = {
+      ...teleopState,
+      mandate: {
+        ...teleopState.mandate,
+        humanAttested: attestedCheckbox.checked,
+      },
+      hardwareGateAllowed: attestedCheckbox.checked ? teleopState.hardwareGateAllowed : false,
+    };
+    syncTeleopUi();
+  });
+
+  btnComputeJcs.addEventListener("click", () => {
+    const mandateId = mandateIdInput.value.trim();
+    const canonicalJson = buildMandateJcsPayloadJson({
+      mandateId,
+      robotId: teleopState.robotId,
+      maxVxMps: teleopState.mandate.maxVxMps,
+      geofenceRadiusM: teleopState.mandate.geofenceRadiusM,
+    });
+    void computeSha256Base64Url(canonicalJson).then((hash) => {
+      if (hash) {
+        hwGateMsg.textContent = `JCS SHA-256 payload_hash: ${hash}`;
+      } else {
+        hwGateMsg.textContent = "WebCrypto unavailable for JCS SHA-256 digest";
+      }
+    });
+  });
+
+  btnTryHw.addEventListener("click", () => {
+    const selectedProfileId = embodimentSelect.value || UNITREE_H1_REFERENCE_PROFILE.profileId;
+    if (teleopState.robotId !== selectedProfileId && teleopState.connState === "disconnected") {
+      teleopState = { ...teleopState, robotId: selectedProfileId };
+    }
+    let parsedProof: PactAuthorizationProof | undefined;
+    const rawProofText = proofJsonInput.value.trim();
+    if (rawProofText) {
+      try {
+        const candidate = JSON.parse(rawProofText) as unknown;
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsedProof = candidate as PactAuthorizationProof;
+        }
+      } catch {
+        parsedProof = undefined;
+      }
+    }
+    const nowMs = Date.now();
+    const res = evaluateClientHardwareUnlock(
+      teleopState,
+      {
+        mandateId: mandateIdInput.value.trim(),
+        humanAttested: attestedCheckbox.checked,
+        expiresAtMs: nowMs + 5 * 60 * 1000,
+        ...(parsedProof !== undefined ? { authorizationProof: parsedProof } : {}),
+      },
+      nowMs,
+    );
+    teleopState = res.state;
+    hwGateMsg.textContent = res.message;
+    syncTeleopUi();
+  });
+
+  btnEstop.addEventListener("click", () => triggerEstop("pilot_estop"));
+  btnReleaseEstop.addEventListener("click", () => {
+    const nowMs = Date.now();
+    const req = requestTeleopEstopRelease(teleopState, nowMs);
+    teleopState = req.state;
+    if (!req.accepted || !req.frame) {
+      syncTeleopUi();
+      return;
+    }
+    sendWireFrame(req.frame);
+    clearReleasePendingTimer();
+    releasePendingTimer = window.setTimeout(() => {
+      releasePendingTimer = null;
+      teleopState = expirePendingReleaseIfTimedOut(teleopState, Date.now());
+      syncTeleopUi();
+    }, STALE_ESTOP_SUPPRESS_WINDOW_MS + 10);
+    syncTeleopUi();
   });
 
   btnBridgeToggle.addEventListener("click", () => {
     if (teleopWs && !closingSockets.has(teleopWs)) {
-      disconnectBridge();
+      disconnectBridge(false);
       return;
     }
-    bridgeConnState = "connecting";
-    syncBridgeModeLock();
+    teleopState = applyTeleopConnecting(teleopState);
     bridgeStatus.textContent = "Bridge: connecting ws://127.0.0.1:8765...";
     btnBridgeToggle.textContent = "Cancel Connection";
+    syncTeleopUi();
     try {
-      const ws = new WebSocket("ws://127.0.0.1:8765");
+      const wsUrl = buildLoopbackBridgeWsUrl(bridgeTokenInput.value);
+      const ws = new WebSocket(wsUrl);
       let hadError = false;
       teleopWs = ws;
       ws.addEventListener("open", () => {
         if (teleopWs !== ws || closingSockets.has(ws)) {
           return;
         }
-        bridgeConnState = "connected";
-        syncBridgeModeLock();
-        bridgeStatus.textContent = `Bridge: connected (${teleopMode.toUpperCase()}, Private Frame ON)`;
+        teleopState = applyTeleopSocketOpen(teleopState);
+        bridgeStatus.textContent = "Bridge: connected — awaiting initial teleop.state...";
         btnBridgeToggle.textContent = "Disconnect Bridge";
+        syncTeleopUi();
       });
       ws.addEventListener("message", (ev) => {
         if (teleopWs !== ws || closingSockets.has(ws)) {
@@ -1357,14 +1900,24 @@ function bootGlobeApp(): void {
         }
         try {
           const parsed = JSON.parse(String(ev.data)) as unknown;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const prevCamUrl = teleopState.cameraUrl;
+          const res = applyInboundTeleopState(teleopState, parsed, Date.now());
+          if (!res.accepted) {
             return;
           }
-          const msg = parsed as Record<string, unknown>;
-          if (Object.hasOwn(msg, "camera_url")) {
-            const nextCamUrl = typeof msg["camera_url"] === "string" ? msg["camera_url"] : null;
-            applyPovState(stepPovCameraPollState(povState, { type: "urlChanged", cameraUrl: nextCamUrl }));
+          teleopState = res.state;
+          if (res.estopTripped || teleopState.estop) {
+            clearActiveDriveInputs();
+            stopDriveHeartbeat();
           }
+          if (!teleopState.estop || teleopState.releasePendingAtMs === 0) {
+            clearReleasePendingTimer();
+          }
+          if (teleopState.cameraUrl !== prevCamUrl) {
+            applyPovState(stepPovCameraPollState(povState, { type: "urlChanged", cameraUrl: teleopState.cameraUrl }));
+          }
+          bridgeStatus.textContent = `Bridge: connected (${teleopState.mode.toUpperCase()} · ${teleopState.robotId} · Private Frame ON)`;
+          syncTeleopUi();
         } catch {
           // Ignore malformed frame.
         }
@@ -1380,26 +1933,47 @@ function bootGlobeApp(): void {
         if (teleopWs !== ws) {
           return;
         }
+        const wasIntentionalClose = closingSockets.has(ws);
         teleopWs = null;
-        bridgeConnState = "disconnected";
-        teleopEstop = true;
-        syncEstopUi();
-        syncBridgeModeLock();
+        clearActiveDriveInputs();
+        stopDriveHeartbeat();
+        clearReleasePendingTimer();
+        const disconnected = applyTeleopDisconnectOrClose(teleopState, {
+          topBarCloseRequested: wasIntentionalClose,
+          reason: "ws_closed",
+        });
+        teleopState = disconnected.state;
         applyPovState(stepPovCameraPollState(povState, { type: "urlChanged", cameraUrl: null }));
-        if (!hadError && !closingSockets.has(ws)) {
+        if (!hadError && !wasIntentionalClose) {
           bridgeStatus.textContent = "Bridge: ws://127.0.0.1:8765 (disconnected)";
         }
         btnBridgeToggle.textContent = "Connect Loopback Bridge";
+        syncTeleopUi();
       });
     } catch {
-      bridgeConnState = "disconnected";
-      syncBridgeModeLock();
+      const disconnected = applyTeleopDisconnectOrClose(teleopState, { reason: "ws_blocked" });
+      teleopState = disconnected.state;
       bridgeStatus.textContent = "Bridge: connection blocked";
       btnBridgeToggle.textContent = "Connect Loopback Bridge";
+      syncTeleopUi();
     }
   });
 
-  // Global keyboard handler: REQ-PG-UX-002 modifier guards + focus trap + REQ-PG-TELEOP-003 Spacebar E-Stop
+  // Stop driving cleanly on window blur / tab hidden
+  window.addEventListener("blur", () => {
+    clearActiveDriveInputs();
+    stopDriveHeartbeat();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearActiveDriveInputs();
+      stopDriveHeartbeat();
+    }
+  });
+
+  const DRIVE_KEY_CODES = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+
+  // Global keyboard handler: REQ-PG-UX-002 modifier guards + focus trap + REQ-PG-TELEOP-003 Spacebar E-Stop + WASD/Arrows
   window.addEventListener("keydown", (ev: KeyboardEvent) => {
     if (teleopOpen && !searchOpen && (ev.code === "Space" || ev.key === " " || ev.key === "Spacebar")) {
       const targetEl = ev.target instanceof HTMLElement ? ev.target : null;
@@ -1407,9 +1981,24 @@ function bootGlobeApp(): void {
       const targetType = targetEl instanceof HTMLInputElement ? targetEl.type : undefined;
       if (shouldSpacebarTriggerEstop(ev.key, targetTag, targetType, Boolean(targetEl?.isContentEditable))) {
         ev.preventDefault();
-        triggerEstop();
+        triggerEstop("spacebar_estop");
         return;
       }
+    }
+
+    if (
+      teleopOpen &&
+      !searchOpen &&
+      canSendDriveHeartbeat(teleopState) &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !isEditableElement(ev.target) &&
+      DRIVE_KEY_CODES.has(ev.code)
+    ) {
+      ev.preventDefault();
+      heldDriveKeys.add(ev.code);
+      return;
     }
 
     if (searchOpen && ev.key === "Tab") {
@@ -1478,12 +2067,15 @@ function bootGlobeApp(): void {
     }
   });
 
+  window.addEventListener("keyup", (ev: KeyboardEvent) => {
+    if (DRIVE_KEY_CODES.has(ev.code)) {
+      heldDriveKeys.delete(ev.code);
+    }
+  });
+
   // Map lifecycle
   map.on("load", () => {
-    mapLoaded = true;
-    setMapProjectionSafe(map, projectionMode);
-    installPactDataLayers(map, satelliteEnabled, utcImageryDate);
-    updateZoomBadges();
+    hydrateMapLayers();
     void fetchAndRenderGraph();
     for (const layerKey of initialToggleLayers) {
       void setTelemetryLayerState(layerKey, true, false);
@@ -1491,11 +2083,26 @@ function bootGlobeApp(): void {
   });
 
   map.on("zoom", updateZoomBadges);
+  map.on("zoomend", () => {
+    if (!graphData || !mapLoaded) {
+      return;
+    }
+    const nextZoom = map.getZoom();
+    if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
+      renderGraphOnMap(graphData);
+    }
+  });
 
   map.on("click", "pact-4d-nodes-core", (ev) => {
-    const props = ev.features?.[0]?.properties;
-    const id = typeof props?.["id"] === "string" ? props["id"] : null;
+    const id = pickForegroundEpistemicFeatureId(ev.features);
     if (!id || !graphData) {
+      return;
+    }
+    if (id.startsWith("cluster:")) {
+      const coords = ev.features?.[0]?.geometry?.coordinates;
+      if (Array.isArray(coords) && typeof coords[0] === "number" && typeof coords[1] === "number") {
+        map.flyTo({ center: [coords[0], coords[1]], zoom: Math.max(7, map.getZoom() + 2), duration: 500 });
+      }
       return;
     }
     const found = graphData.snapshot.groundNodes.find((n) => n.id === id);
@@ -1515,12 +2122,12 @@ function bootGlobeApp(): void {
     for (const k of ["flights", "energy", "earth", "orbits"] as const) {
       layerAbort[k]?.abort();
     }
-    disconnectBridge();
+    disconnectBridge(true);
   });
 
+  syncBasemapButtons();
   syncPanels();
-  syncEstopUi();
-  syncBridgeModeLock();
+  syncTeleopUi();
   renderPovState();
 }
 

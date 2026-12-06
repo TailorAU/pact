@@ -81,9 +81,14 @@ body {
   transition: background 120ms ease, border-color 120ms ease;
 }
 
-.pg-btn:hover {
+.pg-btn:hover:not(:disabled) {
   background: rgba(30, 41, 59, 0.92);
   border-color: var(--pg-border-strong);
+}
+
+.pg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .pg-btn:focus-visible,
@@ -244,7 +249,8 @@ body {
 }
 
 .pg-select,
-.pg-input {
+.pg-input,
+.pg-textarea {
   min-height: 36px;
   padding: 4px 8px;
   border: 1px solid var(--pg-border);
@@ -253,6 +259,41 @@ body {
   color: var(--pg-text);
   font-family: inherit;
   font-size: 12px;
+}
+
+.pg-textarea {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+  font-family: var(--pg-mono);
+  font-size: 11px;
+}
+
+.pg-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--pg-text);
+  cursor: pointer;
+}
+
+.pg-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pg-dpad-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  max-width: 192px;
+  margin: 2px auto 0;
+}
+
+.pg-dpad-spacer {
+  visibility: hidden;
 }
 
 .pg-zoom-badge {
@@ -275,10 +316,10 @@ body {
   display: none;
 }
 
-/* Drawers & popovers — strictly bounded between top (64px) and bottom (72px) bars */
+/* Drawers & popovers — strictly bounded above bottom bars + attribution band (96px) */
 .pg-drawer-left {
   top: 64px;
-  bottom: 72px;
+  bottom: 96px;
   left: 12px;
   width: min(352px, calc(100vw - 24px));
   display: flex;
@@ -289,7 +330,7 @@ body {
 
 .pg-drawer-right {
   top: 64px;
-  bottom: 72px;
+  bottom: 96px;
   right: 12px;
   width: min(332px, calc(100vw - 24px));
   display: flex;
@@ -299,7 +340,7 @@ body {
 }
 
 .pg-date-popover {
-  bottom: 72px;
+  bottom: 96px;
   left: 12px;
   width: min(272px, calc(100vw - 24px));
   padding: 12px;
@@ -446,7 +487,7 @@ body {
   gap: 6px;
 }
 
-/* Embed-specific subtle badge */
+/* Embed-specific subtle badge & opaque sandbox fallback */
 .pg-embed-badge {
   top: 10px;
   left: 10px;
@@ -459,23 +500,45 @@ body {
   font-weight: 600;
 }
 
-/* Dark-themed OSM/MapLibre attribution tucked cleanly above bottom-right controls */
+.pg-embed-sandbox-fallback {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100vw - 32px));
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--pg-panel-strong);
+}
+
+/* Compact OSM/MapLibre attribution parked in dedicated band above 4D dock & below drawers */
 .maplibregl-ctrl-bottom-right {
-  bottom: 58px !important;
+  bottom: 64px !important;
   right: 12px !important;
   z-index: 10;
 }
 
+.maplibregl-ctrl-bottom-right .maplibregl-ctrl {
+  margin: 0 !important;
+}
+
+body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
+  bottom: 10px !important;
+  right: 10px !important;
+}
+
 .maplibregl-ctrl-attrib {
-  background: rgba(10, 17, 30, 0.72) !important;
-  color: rgba(148, 163, 184, 0.8) !important;
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(10, 17, 30, 0.78) !important;
+  color: rgba(148, 163, 184, 0.85) !important;
+  border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 6px !important;
   font-size: 10px !important;
 }
 
 .maplibregl-ctrl-attrib a {
-  color: rgba(125, 211, 252, 0.85) !important;
+  color: rgba(125, 211, 252, 0.9) !important;
 }
 
 /* Narrow desktop (640px..1120px) — preserve >= 24px dock clearance from bottom corners */
@@ -497,6 +560,10 @@ body {
   }
   .pg-4d-dock {
     width: min(480px, calc(100vw - 416px));
+  }
+  .maplibregl-ctrl-bottom-right {
+    bottom: 64px !important;
+    right: 12px !important;
   }
 }
 
@@ -562,7 +629,7 @@ body {
   .pg-drawer-left,
   .pg-drawer-right {
     top: 56px;
-    bottom: 64px;
+    bottom: 96px;
     left: 8px;
     right: 8px;
     width: calc(100vw - 16px);
@@ -570,12 +637,12 @@ body {
 
   .pg-date-popover {
     left: 8px;
-    bottom: 64px;
+    bottom: 96px;
     width: min(280px, calc(100vw - 16px));
   }
 
   .maplibregl-ctrl-bottom-right {
-    bottom: 60px !important;
+    bottom: 62px !important;
     right: 8px !important;
   }
 }

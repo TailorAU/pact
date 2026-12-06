@@ -1,23 +1,31 @@
 /**
  * Strictly read-only /globe/embed viewport client (REQ-PG-MAP-005, DEF-PG-01):
  * - Zero teleop imports, zero WS sockets, zero browser storage/cookies.
+ * - Initializes verifiedParentOrigin on boot via resolveHandshakeReadyOrigin(policy.allowedParentOrigins)
+ *   so pre-handshake node clicks deliver entitySelected to an exact allowlisted parent origin (never "*").
+ * - Gracefully handles opaque-origin <iframe sandbox="allow-scripts"> (without allow-same-origin)
+ *   so browsers never throw an uncaught cross-origin Worker SecurityError.
  * - Validates every inbound postMessage against window.parent !== window, event.source === window.parent,
  *   exact allowed origin, and embed-postmessage.schema.json via handleEmbedPostMessage.
  * - Queues pre-load setLayers/selectEntity commands until map load/graph hydration completes.
- * - Posts outbound ready/entitySelected messages strictly to an exact verified targetOrigin.
  */
 import type { EmbedOriginPolicy } from "../ports/embed-bridge.js";
 import { handleEmbedPostMessage } from "../slices/map/embed-viewport.js";
-import { recoverWebGlContextLoss } from "../slices/map/projection-and-layer.js";
 import {
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
+  createEpistemicWebGl2CustomLayer,
   createTextElement,
   EPISTEMIC_EDGES_SOURCE_ID,
   EPISTEMIC_NODES_SOURCE_ID,
   type GlobeGraphApiResponse,
   installPactDataLayers,
+  isOpaqueSandboxedOrigin,
   OPENFREEMAP_DARK_STYLE,
+  PACT_WEBGL2_LAYER_ID,
+  performWebGlContextLossTeardown,
+  pickForegroundEpistemicFeatureId,
+  resolveHandshakeReadyOrigin,
   setMapProjectionSafe,
 } from "./globe-shared.js";
 
@@ -29,7 +37,7 @@ function parseAllowedParentOrigins(): readonly string[] {
   return raw
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    .filter((s) => s.length > 0 && s !== "*" && s.toLowerCase() !== "null");
 }
 
 function defaultUtcImageryDate(): string {
@@ -40,31 +48,24 @@ function defaultUtcImageryDate(): string {
   return `${y}-${m}-${day}`;
 }
 
-function resolveHandshakeReadyOrigin(allowedParentOrigins: readonly string[]): string | null {
-  if (allowedParentOrigins.length === 0) {
-    return null;
-  }
-  if (document.referrer) {
-    try {
-      const refOrigin = new URL(document.referrer).origin;
-      if (allowedParentOrigins.includes(refOrigin)) {
-        return refOrigin;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return allowedParentOrigins.length === 1 ? allowedParentOrigins[0]! : null;
+function renderOpaqueSandboxFallback(container: HTMLElement): void {
+  const fallback = createTextElement("section", "pg-surface pg-embed-sandbox-fallback");
+  fallback.setAttribute("aria-label", "PACT Globe opaque sandbox fallback");
+  const heading = createTextElement("strong", undefined, "PACT Globe (4D) — Read-Only Sandboxed Embed");
+  const detail = createTextElement(
+    "p",
+    "pg-meta-row",
+    "Running in opaque-origin sandbox mode (allow-scripts without allow-same-origin). WebGL Worker tile loading is isolated by browser origin policy; enable allow-same-origin for full vector map tiles.",
+  );
+  fallback.append(heading, detail);
+  container.replaceChildren(fallback);
 }
 
 function bootEmbed(): void {
   const container = document.getElementById("pact-globe-embed-viewport");
-  const maplibregl = window.maplibregl;
-  if (!container || !maplibregl) {
+  if (!container) {
     return;
   }
-
-  maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
 
   const badge = createTextElement("div", "pg-surface pg-embed-badge");
   const titleEl = createTextElement("span", undefined, "PACT Globe (4D)");
@@ -76,24 +77,58 @@ function bootEmbed(): void {
     allowedParentOrigins: parseAllowedParentOrigins(),
   };
 
-  let verifiedParentOrigin: string | null = null;
+  // PGB-004: initialize verifiedParentOrigin on boot from exact allowlisted parent origin (never "*").
+  let verifiedParentOrigin: string | null = resolveHandshakeReadyOrigin(
+    policy.allowedParentOrigins,
+    document.referrer,
+  );
   let graphData: GlobeGraphApiResponse | null = null;
   let mapLoaded = false;
   let pendingLayers: readonly string[] | null = null;
   let pendingEntityId: string | null = null;
+  let activeCustomLayerCount = 0;
+  let lastLayoutZoom = 2.0;
   const satelliteDateUtc = defaultUtcImageryDate();
 
-  const map = new maplibregl.Map({
-    container,
-    style: OPENFREEMAP_DARK_STYLE,
-    center: [135, -24],
-    zoom: 2.0,
-    pitch: 18,
-    bearing: 0,
-    attributionControl: true,
-  });
+  function postToVerifiedParent(payload: Record<string, unknown>): void {
+    if (!verifiedParentOrigin || verifiedParentOrigin === "*" || window.parent === window) {
+      return;
+    }
+    window.parent.postMessage(payload, verifiedParentOrigin);
+  }
+
+  const maplibregl = window.maplibregl;
+  const opaqueOrigin = isOpaqueSandboxedOrigin();
+  let map: MapLibreMapInstance | null = null;
+  const webgl2LayerHandle = createEpistemicWebGl2CustomLayer();
+
+  if (opaqueOrigin || !maplibregl) {
+    // PGB-004: gracefully degrade under opaque-origin sandbox="allow-scripts" without throwing Worker SecurityError.
+    renderOpaqueSandboxFallback(container);
+    postToVerifiedParent({ type: "ready", version: "1.0" });
+  } else {
+    try {
+      maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
+      map = new maplibregl.Map({
+        container,
+        style: OPENFREEMAP_DARK_STYLE,
+        center: [135, -24],
+        zoom: 2.0,
+        pitch: 18,
+        bearing: 0,
+        attributionControl: { compact: true },
+      });
+    } catch {
+      map = null;
+      renderOpaqueSandboxFallback(container);
+      postToVerifiedParent({ type: "ready", version: "1.0" });
+    }
+  }
 
   function applyLayerSelection(layers: readonly string[]): void {
+    if (!map) {
+      return;
+    }
     const showNodes = layers.includes("epistemic") || layers.includes("axioms");
     const vis = showNodes ? "visible" : "none";
     for (const layerId of ["pact-4d-nodes-core", "pact-4d-nodes-halo", "pact-4d-edges-solid", "pact-4d-edges-dashed"]) {
@@ -104,6 +139,9 @@ function bootEmbed(): void {
   }
 
   function flyToEntityIfPresent(entityId: string): void {
+    if (!map) {
+      return;
+    }
     const target = graphData?.snapshot.groundNodes.find((n) => n.id === entityId);
     if (
       target &&
@@ -117,17 +155,26 @@ function bootEmbed(): void {
   }
 
   function renderGraph(data: GlobeGraphApiResponse): void {
+    if (!map) {
+      return;
+    }
+    const zoom = map.getZoom();
+    lastLayoutZoom = zoom;
     const nodesSrc = map.getSource(EPISTEMIC_NODES_SOURCE_ID);
     const edgesSrc = map.getSource(EPISTEMIC_EDGES_SOURCE_ID);
     if (nodesSrc) {
-      nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata));
+      nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata, zoom));
     }
     if (edgesSrc) {
-      edgesSrc.setData(buildEpistemicEdgesGeoJson(data.snapshot.groundNodes, data.edges));
+      edgesSrc.setData(buildEpistemicEdgesGeoJson(data.snapshot.groundNodes, data.edges, zoom));
     }
+    webgl2LayerHandle.setNodes(data.snapshot.groundNodes, zoom);
   }
 
   async function loadGraph(): Promise<void> {
+    if (opaqueOrigin) {
+      return;
+    }
     try {
       const res = await fetch("/api/globe/graph");
       if (!res.ok) {
@@ -147,54 +194,58 @@ function bootEmbed(): void {
     }
   }
 
-  function postToVerifiedParent(payload: Record<string, unknown>): void {
-    if (!verifiedParentOrigin || window.parent === window) {
-      return;
-    }
-    window.parent.postMessage(payload, verifiedParentOrigin);
-  }
-
-  const canvas = map.getCanvas();
-  canvas.addEventListener("webglcontextlost", (ev) => {
-    ev.preventDefault();
-    mapLoaded = false;
-    recoverWebGlContextLoss(1, 0);
-  });
-  canvas.addEventListener("webglcontextrestored", () => {
-    mapLoaded = true;
-    setMapProjectionSafe(map, "globe");
-    installPactDataLayers(map, false, satelliteDateUtc);
-    if (graphData) {
-      renderGraph(graphData);
-    }
-    if (pendingLayers) {
-      applyLayerSelection(pendingLayers);
-    }
-  });
-
-  map.on("load", () => {
-    mapLoaded = true;
-    setMapProjectionSafe(map, "globe");
-    installPactDataLayers(map, false, satelliteDateUtc);
-    if (pendingLayers) {
-      applyLayerSelection(pendingLayers);
-    }
-    void loadGraph();
-    if (window.parent !== window) {
-      const readyTarget = resolveHandshakeReadyOrigin(policy.allowedParentOrigins);
-      if (readyTarget) {
-        window.parent.postMessage({ type: "ready", version: "1.0" }, readyTarget);
+  if (map) {
+    const activeMap = map;
+    const canvas = activeMap.getCanvas();
+    canvas.addEventListener("webglcontextlost", (ev) => {
+      ev.preventDefault();
+      mapLoaded = false;
+      performWebGlContextLossTeardown(activeMap, PACT_WEBGL2_LAYER_ID, activeCustomLayerCount, 0, () => {});
+      activeCustomLayerCount = 0;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      mapLoaded = true;
+      setMapProjectionSafe(activeMap, "globe");
+      activeCustomLayerCount = installPactDataLayers(activeMap, false, satelliteDateUtc, webgl2LayerHandle.layer);
+      if (graphData) {
+        renderGraph(graphData);
       }
-    }
-  });
+      if (pendingLayers) {
+        applyLayerSelection(pendingLayers);
+      }
+    });
 
-  map.on("click", "pact-4d-nodes-core", (ev) => {
-    const props = ev.features?.[0]?.properties;
-    const entityId = typeof props?.["id"] === "string" ? props["id"] : null;
-    if (entityId) {
-      postToVerifiedParent({ type: "entitySelected", entityId });
-    }
-  });
+    activeMap.on("load", () => {
+      mapLoaded = true;
+      setMapProjectionSafe(activeMap, "globe");
+      activeCustomLayerCount = installPactDataLayers(activeMap, false, satelliteDateUtc, webgl2LayerHandle.layer);
+      if (pendingLayers) {
+        applyLayerSelection(pendingLayers);
+      }
+      void loadGraph();
+      if (!verifiedParentOrigin) {
+        verifiedParentOrigin = resolveHandshakeReadyOrigin(policy.allowedParentOrigins, document.referrer);
+      }
+      postToVerifiedParent({ type: "ready", version: "1.0" });
+    });
+
+    activeMap.on("zoomend", () => {
+      if (!graphData || !mapLoaded) {
+        return;
+      }
+      const nextZoom = activeMap.getZoom();
+      if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
+        renderGraph(graphData);
+      }
+    });
+
+    activeMap.on("click", "pact-4d-nodes-core", (ev) => {
+      const entityId = pickForegroundEpistemicFeatureId(ev.features);
+      if (entityId && !entityId.startsWith("cluster:")) {
+        postToVerifiedParent({ type: "entitySelected", entityId });
+      }
+    });
+  }
 
   window.addEventListener("message", (event: MessageEvent) => {
     if (window.parent === window || event.source !== window.parent) {
@@ -211,7 +262,7 @@ function bootEmbed(): void {
     verifiedParentOrigin = result.outbound.targetOrigin;
     const cmd = result.command;
 
-    if (cmd.type === "flyTo") {
+    if (cmd.type === "flyTo" && map) {
       map.flyTo({
         center: [cmd.lon, cmd.lat],
         zoom: cmd.zoom,
@@ -236,8 +287,10 @@ function bootEmbed(): void {
   });
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", bootEmbed, { once: true });
-} else {
-  bootEmbed();
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootEmbed, { once: true });
+  } else {
+    bootEmbed();
+  }
 }

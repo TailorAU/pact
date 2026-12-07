@@ -39,53 +39,89 @@ body {
   display: none !important;
 }
 
-/* Full-bleed MapLibre GL canvas */
+/* Full-bleed single-canvas 3D WebGL2 Digital Twin viewport (and /globe/embed MapLibre viewport) */
 .pg-viewport {
   position: fixed;
   inset: 0;
   width: 100vw;
   height: 100vh;
-  background: radial-gradient(circle at 50% 45%, #0c182e 0%, #050a14 72%);
-}
-
-body[data-body="system"] .pg-viewport {
-  visibility: hidden;
-  pointer-events: none;
-}
-
-body[data-body="system"] .maplibregl-ctrl-bottom-right {
-  display: none !important;
-}
-
-.pg-solar-viewport {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  z-index: 5;
-  background: radial-gradient(circle at 50% 48%, #071126 0%, #02050d 72%, #000208 100%);
+  background: radial-gradient(circle at 50% 45%, #071126 0%, #02050d 72%, #000208 100%);
   touch-action: none;
   user-select: none;
   overflow: hidden;
 }
 
-.pg-solar-canvas {
+.pg-twin-canvas {
   display: block;
   width: 100%;
   height: 100%;
   cursor: grab;
 }
 
-.pg-solar-canvas:active {
+.pg-twin-canvas:active {
   cursor: grabbing;
 }
 
-body[data-body="moon"] .pg-viewport {
-  background: radial-gradient(circle at 50% 45%, #0b1120 0%, #02060f 75%);
+.pg-label-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 6;
 }
 
-body[data-body="mars"] .pg-viewport {
-  background: radial-gradient(circle at 50% 45%, #1d0c09 0%, #080406 75%);
+.pg-3d-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(2, 6, 23, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+  font-family: var(--pg-font);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  will-change: transform;
+}
+
+.pg-3d-label-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #f0f9ff;
+  font-weight: 700;
+}
+
+.pg-3d-label-probe {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.pg-3d-label-lighttime {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #bae6fd;
+  background: rgba(8, 15, 30, 0.88);
+  border-color: rgba(56, 189, 248, 0.6);
+}
+
+.pg-scale-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(14, 116, 144, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+  font-family: var(--pg-mono);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 /* Base floating glass HUD surface */
@@ -226,7 +262,7 @@ body[data-body="mars"] .pg-viewport {
   left: 50%;
   transform: translateX(-50%);
   height: 40px;
-  max-width: calc(100vw - 472px);
+  max-width: calc(100vw - 492px);
   padding: 2px 6px;
   display: flex;
   align-items: center;
@@ -364,7 +400,7 @@ body[data-body="mars"] .pg-viewport {
   left: 50%;
   transform: translateX(-50%);
   height: 48px;
-  width: min(580px, calc(100vw - 416px));
+  width: min(560px, calc(100vw - 540px));
   padding: 4px 10px;
   display: flex;
   align-items: center;
@@ -472,7 +508,7 @@ body[data-body="mars"] .pg-viewport {
   top: 12px;
   right: 12px;
   height: 40px;
-  max-width: 196px;
+  max-width: 224px;
   padding: 2px 6px;
   display: flex;
   align-items: center;
@@ -485,7 +521,7 @@ body[data-body="mars"] .pg-viewport {
   left: 12px;
   height: 40px;
   width: fit-content;
-  max-width: 196px;
+  max-width: 248px;
   padding: 2px 6px;
   display: flex;
   align-items: center;
@@ -571,14 +607,17 @@ body[data-body="mars"] .pg-viewport {
   bottom: 12px;
   right: 12px;
   height: 40px;
-  width: 120px;
+  width: 148px;
   padding: 0 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   font-family: var(--pg-mono);
   font-size: 11px;
   color: var(--pg-muted);
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 /* Mobile bottom utility bar (hidden on desktop) */
@@ -818,20 +857,20 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
     max-width: 184px;
   }
   .pg-top-right {
-    max-width: 164px;
+    max-width: 196px;
   }
   .pg-mode-pill {
-    max-width: calc(100vw - 416px);
+    max-width: calc(100vw - 420px);
   }
   .pg-bottom-left {
-    max-width: 172px;
+    max-width: 218px;
   }
   .pg-zoom-badge {
-    width: 104px;
+    width: 124px;
   }
   .pg-4d-dock,
   .pg-solar-dock {
-    width: min(480px, calc(100vw - 416px));
+    width: min(460px, calc(100vw - 492px));
   }
   .maplibregl-ctrl-bottom-right {
     bottom: 64px !important;
@@ -839,8 +878,8 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
   }
 }
 
-/* Tight landscape / tablet (640px..779px) — hide bottom 4D dock when available span < 200px */
-@media (max-width: 779px) and (min-width: 640px) {
+/* Tight landscape / tablet (640px..860px) — hide bottom 4D dock when available span < 280px */
+@media (max-width: 860px) and (min-width: 640px) {
   .pg-4d-dock,
   .pg-solar-dock {
     display: none !important;

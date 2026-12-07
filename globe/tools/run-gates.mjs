@@ -47,6 +47,7 @@ async function main() {
     "dist/tests/slices/teleop.test.js",
     "dist/tests/slices/ux.test.js",
     "dist/tests/slices/solar.test.js",
+    "dist/tests/client/digital-twin.test.js",
     "dist/tests/schemas/schemas.test.js",
     "dist/tests/architecture/boundaries.test.js",
     "dist/tests/server/app.test.js",

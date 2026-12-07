@@ -52,12 +52,13 @@ test("SOLAR_SYSTEM_BODIES includes Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 
   }
   assert.equal(getSolarBodyMetadata("nonexistent-body"), null);
 
-  const earth = getSolarBodyMetadata("earth")!;
-  assert.equal(earth.hasSurfaceGlobe, true);
+  const surfaceBodies = new Set(["earth", "moon", "mars"]);
   for (const body of SOLAR_SYSTEM_BODIES) {
-    if (body.id !== "earth") {
-      assert.equal(body.hasSurfaceGlobe, false, `Only Earth drills into MapLibre surface globe (${body.id})`);
-    }
+    assert.equal(
+      body.hasSurfaceGlobe,
+      surfaceBodies.has(body.id),
+      `Expected hasSurfaceGlobe=${surfaceBodies.has(body.id)} for ${body.id}`,
+    );
   }
 
   const saturn = getSolarBodyMetadata("saturn")!;

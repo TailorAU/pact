@@ -150,7 +150,7 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
         assert.match(globeHtml, /<title>PACT System \(4D\)<\/title>/);
         assert.match(globeHtml, /data-default-body="system"/);
       }
-      assertExternalScriptsOnly(globeHtml, ["/assets/maplibre-gl-csp.js", "/assets/globe-app.js"]);
+      assertExternalScriptsOnly(globeHtml, ["/assets/globe-app.js"]);
     }
 
     const favRes = await fetch(`${base}/favicon.ico`);
@@ -478,10 +478,13 @@ test("Celestial CSP allowlist: default imagery origins permit Moon & Mars tiles 
     const { port } = server.address() as AddressInfo;
     const base = `http://127.0.0.1:${port}`;
     const celestialOrigin = "https://cartocdn-gusc.global.ssl.fastly.net";
+    const worldTileOrigin = "https://server.arcgisonline.com";
 
     const rootCsp = parseCspDirectiveTokens((await fetch(`${base}/`)).headers.get("content-security-policy") ?? "").directives;
     assert.equal(rootCsp.get("connect-src")?.has(celestialOrigin), false);
     assert.equal(rootCsp.get("img-src")?.has(celestialOrigin), false);
+    assert.equal(rootCsp.get("connect-src")?.has(worldTileOrigin), false);
+    assert.equal(rootCsp.get("img-src")?.has(worldTileOrigin), false);
 
     for (const route of ["/globe", "/globe/system", "/map", "/maplibre-gl-worker.js", "/globe/embed"]) {
       const res = await fetch(`${base}${route}`);
@@ -489,6 +492,8 @@ test("Celestial CSP allowlist: default imagery origins permit Moon & Mars tiles 
       const csp = parseCspDirectiveTokens(res.headers.get("content-security-policy") ?? "").directives;
       assert.equal(csp.get("connect-src")?.has(celestialOrigin), true, `Expected ${celestialOrigin} in ${route} connect-src`);
       assert.equal(csp.get("img-src")?.has(celestialOrigin), true, `Expected ${celestialOrigin} in ${route} img-src`);
+      assert.equal(csp.get("connect-src")?.has(worldTileOrigin), true, `Expected ${worldTileOrigin} in ${route} connect-src`);
+      assert.equal(csp.get("img-src")?.has(worldTileOrigin), true, `Expected ${worldTileOrigin} in ${route} img-src`);
       if (route === "/maplibre-gl-worker.js" || route === "/globe/embed") {
         for (const token of csp.get("connect-src") ?? []) {
           assert.equal(isLoopbackOrWsToken(token), false, `Leaked WS/loopback token ${token} in ${route}`);

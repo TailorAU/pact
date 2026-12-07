@@ -36,7 +36,10 @@ function splitCsvEnv(value: string | undefined, fallback: readonly string[]): re
     .filter((entry) => entry.length > 0);
 }
 
-export const DEFAULT_TILE_ORIGINS: readonly string[] = ["https://tiles.openfreemap.org"];
+export const DEFAULT_TILE_ORIGINS: readonly string[] = [
+  "https://tiles.openfreemap.org",
+  "https://server.arcgisonline.com",
+];
 export const DEFAULT_IMAGERY_ORIGINS: readonly string[] = [
   "https://gibs.earthdata.nasa.gov",
   "https://cartocdn-gusc.global.ssl.fastly.net",

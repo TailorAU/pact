@@ -3,10 +3,10 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const ICAO_HEX_RE = /^[0-9a-f]{6}$/i;
 const STRICT_UTC_DATE_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const VALID_MODES = new Set(["epistemic", "telemetry", "hybrid"]);
-const VALID_BODIES = new Set<CelestialBodyId>(["earth", "moon", "mars"]);
+const VALID_BODIES = new Set<CelestialBodyId>(["system", "earth", "moon", "mars"]);
 const VALID_JURISDICTION_RE = /^(?:UNIVERSAL|[A-Z]{2,4}(?:-[A-Z0-9]{1,8})?)$/;
 
-export type CelestialBodyId = "earth" | "moon" | "mars";
+export type CelestialBodyId = "system" | "earth" | "moon" | "mars";
 const VALID_LAYER_TOKEN_RE = /^[a-z][a-z0-9-]{0,23}$/;
 const VALID_TIME_PRESET_RE = /^(?:now|past|ahead|\d{4}-\d{2}-\d{2})$/;
 const PRIVATE_ROBOT_KEY_RE = /^(?:r|robot)$/i;
@@ -298,7 +298,7 @@ export function serializeGlobeHash(state: ParsedGlobeHashState): string {
   }
   if (typeof state.body === "string") {
     const lowerBody = state.body.trim().toLowerCase() as CelestialBodyId;
-    if (lowerBody === "moon" || lowerBody === "mars") {
+    if (VALID_BODIES.has(lowerBody)) {
       outTokens.push(`b:${lowerBody}`);
     }
   }

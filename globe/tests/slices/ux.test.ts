@@ -281,7 +281,11 @@ test("M6 UX-004: strict ICAO hex, UTC imagery dates, UNIVERSAL jurisdiction, cas
   assert.equal(univ.jurisdiction, "UNIVERSAL");
   assert.equal(univ.serializedHash, "#gv=q:UNIVERSAL");
 
-  // Celestial body deep-link tokens (b:moon / b:mars) normalize cleanly, omit default earth, reject invalid bodies, and never weaken r: stripping
+  // Celestial body / solar-system deep-link tokens (b:system / b:earth / b:moon / b:mars) normalize cleanly, reject invalid bodies, and never weaken r: stripping
+  const systemHash = ux.parseAndSerializeGlobeHash("#gv=b:SYSTEM;r:-27.47,153.02", true);
+  assert.equal(systemHash.body, "system");
+  assert.equal(systemHash.serializedHash, "#gv=b:system");
+
   const moonHash = ux.parseAndSerializeGlobeHash("#gv=b:MOON;r:-27.12345,153.54321", true);
   assert.equal(moonHash.body, "moon");
   assert.equal(moonHash.serializedHash, "#gv=b:moon");
@@ -290,9 +294,9 @@ test("M6 UX-004: strict ICAO hex, UTC imagery dates, UNIVERSAL jurisdiction, cas
   assert.equal(marsHash.body, "mars");
   assert.equal(marsHash.serializedHash, "#gv=m:epistemic;b:mars");
 
-  const earthHash = ux.parseAndSerializeGlobeHash("#gv=b:earth", false);
+  const earthHash = ux.parseAndSerializeGlobeHash("#gv=b:earth;r:-27.47,153.02", true);
   assert.equal(earthHash.body, "earth");
-  assert.equal(earthHash.serializedHash, "");
+  assert.equal(earthHash.serializedHash, "#gv=b:earth");
 
   const invalidBodyHash = ux.parseAndSerializeGlobeHash("#gv=b:pluto", false);
   assert.equal(invalidBodyHash.body, null);

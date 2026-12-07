@@ -16,6 +16,12 @@ import type { ProjectedNode4D } from "../ports/epistemic-graph.js";
 import type { PactAuthorizationProof } from "../ports/pact-client.js";
 import { validateExternalEntityUrl, validateLocalCameraUrl } from "../slices/security/csp-and-urls.js";
 import {
+  getSolarBodyMetadata,
+  SOLAR_SYSTEM_BODIES,
+  type SolarBodyMetadata,
+  type SolarBodyState,
+} from "../slices/solar/ephemeris.js";
+import {
   listEmbodimentProfiles,
   shouldSpacebarTriggerEstop,
   STALE_ESTOP_SUPPRESS_WINDOW_MS,
@@ -29,30 +35,25 @@ import {
   POV_REFRESH_INTERVAL_MS,
   serializeGlobeHash,
   stepPovCameraPollState,
+  type CelestialBodyId,
   type PovPollState,
 } from "../slices/ux/index.js";
 import {
   type BasemapMode,
-  buildCelestialGraphData,
-  buildCelestialMapStyle,
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
   buildGibsTileUrl,
-  CELESTIAL_BODIES,
-  type CelestialBodyId,
   createEpistemicWebGl2CustomLayer,
   createTextElement,
   EARTH_SOURCE_ID,
   EPISTEMIC_EDGES_SOURCE_ID,
   EPISTEMIC_NODES_SOURCE_ID,
   FLIGHTS_SOURCE_ID,
-  getCelestialBodySpec,
   GIBS_LAYER_ID,
   GIBS_SOURCE_ID,
   type GlobeGraphApiResponse,
   type GraphMetaEntry,
   installPactDataLayers,
-  isEarthOnlyTelemetryAllowed,
   OPENFREEMAP_DARK_STYLE,
   OPENFREEMAP_LIGHT_STYLE,
   PACT_WEBGL2_LAYER_ID,
@@ -61,6 +62,23 @@ import {
   SATELLITES_SOURCE_ID,
   setMapProjectionSafe,
 } from "./globe-shared.js";
+import {
+  describePactAutonomyTier,
+  extractSpaceWeatherFromSolarEnvelope,
+  formatEarthDistance,
+  formatHeliocentricAu,
+  formatLightTimeSeconds,
+  formatSpaceWeatherPill,
+  formatUtcClockTimestamp,
+  resolveInitialGlobeView,
+  resolveVisualParentId,
+  SOLAR_TIME_WARP_PRESETS,
+  type GlobeViewMode,
+  type SolarApiEnvelopeLike,
+  type SolarScaleMode,
+  type SolarSpaceWeatherSummaryLike,
+} from "./solar-state.js";
+import { createSolarSystemRenderer, type SolarSystemController } from "./solar-system.js";
 import {
   applyInboundTeleopState,
   applyMandateLimitEdit,
@@ -140,16 +158,15 @@ async function computeSha256Base64Url(text: string): Promise<string | null> {
 }
 
 function bootGlobeApp(): void {
-  const container = document.getElementById("pact-globe-viewport");
-  const maplibregl = window.maplibregl;
-  if (!container || !maplibregl) {
+  const rawContainer = document.getElementById("pact-globe-viewport");
+  if (!rawContainer) {
     return;
   }
-
-  maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
+  const container: HTMLElement = rawContainer;
 
   const initialHash = parseGlobeHash(window.location.hash);
-  let activeBody: CelestialBodyId = initialHash.body ?? "earth";
+  const initialResolution = resolveInitialGlobeView(document.body.dataset["defaultBody"], initialHash.body);
+  let activeView: GlobeViewMode = initialResolution.viewMode;
   let projectionMode: "globe" | "mercator" = "globe";
   let basemapMode: BasemapMode = "dark";
   let vectorBaseStyle: "dark" | "light" = "dark";
@@ -159,6 +176,12 @@ function bootGlobeApp(): void {
   let earthGraphData: GlobeGraphApiResponse | null = null;
   let lastEarthModeBadgeText = "REFERENCE";
   let lastEarthModeBadgeClass = "pg-badge pg-badge-reference";
+  let lastSolarModeBadgeText = "LIVE 4D";
+  let lastSolarModeBadgeClass = "pg-badge pg-badge-system";
+  let solarWeather: SolarSpaceWeatherSummaryLike | null = null;
+  let solarInspectorOpen = initialResolution.openInspector;
+  let solarInspectorMode: "body" | "weather" = "body";
+  let activeSolarBodyId = initialResolution.focusBodyId;
   let detailMode: "none" | "entity" | "energy" = "none";
   const initialToggleLayers: TelemetryLayerKey[] = initialHash.layers.filter((l): l is TelemetryLayerKey =>
     TOGGLEABLE_LAYERS.has(l as TelemetryLayerKey),
@@ -175,12 +198,12 @@ function bootGlobeApp(): void {
   let activeCustomLayerCount = 0;
   let lastFocusedBeforeSearch: HTMLElement | null = null;
   const webgl2LayerHandle = createEpistemicWebGl2CustomLayer();
+  let map: MapLibreMapInstance | null = null;
+  let solarAbort: AbortController | null = null;
+  let solarWeatherPollTimer: number | null = null;
 
   function getActiveGraphData(): GlobeGraphApiResponse | null {
-    if (activeBody === "earth") {
-      return earthGraphData;
-    }
-    return buildCelestialGraphData(activeBody);
+    return activeView === "earth" ? earthGraphData : null;
   }
 
   // Per-channel fetch cancellation & sequencing (prevents stale async races)
@@ -227,6 +250,12 @@ function bootGlobeApp(): void {
   };
 
   function buildCanonicalHash(): string {
+    const hashBody: CelestialBodyId =
+      activeView === "earth"
+        ? "earth"
+        : activeSolarBodyId === "moon" || activeSolarBodyId === "mars"
+          ? activeSolarBodyId
+          : "system";
     return serializeGlobeHash({
       validFlightIcao: initialHash.validFlightIcao,
       utcImageryDate,
@@ -234,7 +263,7 @@ function bootGlobeApp(): void {
       jurisdiction: selectedJurisdiction || null,
       layers: [...activeLayers],
       timeHorizon: selectedYear !== null ? `${String(selectedYear).padStart(4, "0")}-12-31` : "now",
-      body: activeBody,
+      body: hashBody,
     });
   }
 
@@ -262,45 +291,108 @@ function bootGlobeApp(): void {
     }
   });
 
+  // 0. Full-viewport 3D Solar System Orrery host container
+  const solarViewport = createTextElement("div", "pg-solar-viewport");
+  solarViewport.id = "pact-solar-viewport";
+  solarViewport.setAttribute("role", "application");
+  solarViewport.setAttribute("aria-label", "PACT System 4D live interactive 3D Solar System");
+  solarViewport.hidden = activeView !== "system";
+
   // --- Build Responsive HUD DOM ---
   // 1. Top Brand (desktop >= 640px)
   const brandBar = createTextElement("header", "pg-surface pg-brand");
   brandBar.id = "hud-brand";
   brandBar.dataset["hud"] = "header-brand";
-  const brandTitle = createTextElement("span", "pg-brand-title", "PACT Globe · 4D");
-  const modeBadge = createTextElement("span", "pg-badge pg-badge-reference", "REFERENCE");
+  const brandTitle = createTextElement(
+    "span",
+    "pg-brand-title",
+    activeView === "system" ? "PACT System (4D)" : "PACT Globe · 4D",
+  );
+  const modeBadge = createTextElement(
+    "span",
+    activeView === "system" ? lastSolarModeBadgeClass : lastEarthModeBadgeClass,
+    activeView === "system" ? lastSolarModeBadgeText : lastEarthModeBadgeText,
+  );
   brandBar.append(brandTitle, modeBadge);
 
   // 2. Top Mode Pill (desktop + mobile)
   const modePill = createTextElement("nav", "pg-surface pg-mode-pill");
   modePill.id = "hud-mode-pill";
   modePill.dataset["hud"] = "top-mode-pill";
-  modePill.setAttribute("aria-label", "PACT Globe planetary body, view, and layer controls");
+  modePill.setAttribute("aria-label", "PACT System view switcher and layer controls");
 
   const bodyGroup = createTextElement("div", "pg-body-group");
   bodyGroup.id = "hud-body-switcher";
   bodyGroup.setAttribute("role", "group");
-  bodyGroup.setAttribute("aria-label", "Planetary body switcher");
+  bodyGroup.setAttribute("aria-label", "Solar System and Earth 4D view switcher");
 
-  const bodyButtonMap = {} as Record<CelestialBodyId, HTMLButtonElement>;
-  for (const bodyId of CELESTIAL_BODIES) {
-    const spec = getCelestialBodySpec(bodyId);
-    const isInitial = bodyId === activeBody;
-    const btn = createTextElement(
-      "button",
-      isInitial ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
-      spec.label,
-    );
-    btn.type = "button";
-    btn.dataset["body"] = bodyId;
-    btn.setAttribute("aria-pressed", String(isInitial));
-    bodyButtonMap[bodyId] = btn;
-    bodyGroup.append(btn);
-  }
+  const btnViewSystem = createTextElement(
+    "button",
+    activeView === "system" ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
+    "Solar System",
+  );
+  btnViewSystem.type = "button";
+  btnViewSystem.dataset["body"] = "system";
+  btnViewSystem.setAttribute("aria-pressed", String(activeView === "system"));
+
+  const btnViewEarth = createTextElement(
+    "button",
+    activeView === "earth" ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
+    "Earth 4D",
+  );
+  btnViewEarth.type = "button";
+  btnViewEarth.dataset["body"] = "earth";
+  btnViewEarth.setAttribute("aria-pressed", String(activeView === "earth"));
+
+  bodyGroup.append(btnViewSystem, btnViewEarth);
 
   const pillDivider = createTextElement("span", "pg-pill-divider");
   pillDivider.setAttribute("aria-hidden", "true");
 
+  // Solar System mode pill controls
+  const btnSolarScale = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orrery");
+  btnSolarScale.id = "pg-solar-scale-btn";
+  btnSolarScale.type = "button";
+  btnSolarScale.title = "Toggle Orrery vs True AU physical scale";
+  btnSolarScale.setAttribute("aria-pressed", "false");
+
+  const btnSolarOrbits = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orbits");
+  btnSolarOrbits.id = "pg-solar-orbits-btn";
+  btnSolarOrbits.type = "button";
+  btnSolarOrbits.setAttribute("aria-pressed", "true");
+
+  const solarJumpSelect = document.createElement("select");
+  solarJumpSelect.id = "pg-solar-jump-select";
+  solarJumpSelect.name = "solarFocusBody";
+  solarJumpSelect.className = "pg-select pg-solar-select";
+  solarJumpSelect.setAttribute("aria-label", "Focus Solar System body");
+  const jumpGroups: readonly { readonly label: string; readonly kinds: readonly string[] }[] = [
+    { label: "Star & Planets", kinds: ["star", "planet"] },
+    { label: "Moons", kinds: ["moon"] },
+    { label: "Dwarf Planets", kinds: ["dwarf"] },
+    { label: "Deep Space Probes", kinds: ["spacecraft"] },
+  ];
+  for (const grp of jumpGroups) {
+    const optGroup = document.createElement("optgroup");
+    optGroup.label = grp.label;
+    for (const meta of SOLAR_SYSTEM_BODIES) {
+      if (!grp.kinds.includes(meta.kind)) {
+        continue;
+      }
+      const opt = document.createElement("option");
+      opt.value = meta.id;
+      opt.textContent = meta.parentId && meta.parentId !== "sun" ? `${meta.name} (${meta.parentId})` : meta.name;
+      if (meta.id === activeSolarBodyId) {
+        opt.selected = true;
+      }
+      optGroup.append(opt);
+    }
+    solarJumpSelect.append(optGroup);
+  }
+
+  const solarOnlyControls: readonly HTMLElement[] = [btnSolarScale, btnSolarOrbits, solarJumpSelect];
+
+  // Earth 4D mode pill controls
   const btnProjection = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "3D");
   btnProjection.type = "button";
   btnProjection.setAttribute("aria-pressed", "true");
@@ -347,7 +439,8 @@ function bootGlobeApp(): void {
     orbits: btnOrbits,
   };
 
-  const earthOnlyControls: readonly HTMLButtonElement[] = [
+  const earthOnlyControls: readonly HTMLElement[] = [
+    btnProjection,
     btnBasemapDark,
     btnBasemapLight,
     btnBasemapSatellite,
@@ -360,6 +453,9 @@ function bootGlobeApp(): void {
   modePill.append(
     bodyGroup,
     pillDivider,
+    btnSolarScale,
+    btnSolarOrbits,
+    solarJumpSelect,
     btnProjection,
     btnBasemapDark,
     btnBasemapLight,
@@ -375,22 +471,74 @@ function bootGlobeApp(): void {
   const topRight = createTextElement("div", "pg-surface pg-top-right");
   topRight.id = "hud-top-right";
   topRight.dataset["hud"] = "top-right-controls";
+  const btnSolarWeather = createTextElement("button", "pg-btn pg-btn-compact pg-weather-btn");
+  btnSolarWeather.id = "hud-solar-weather";
+  btnSolarWeather.type = "button";
+  btnSolarWeather.setAttribute("aria-label", "Live NOAA SWPC space weather status");
+  const solarWeatherDot = createTextElement("span", "pg-weather-dot");
+  const solarWeatherLabel = createTextElement("span", undefined, "Kp — · Solar");
+  btnSolarWeather.append(solarWeatherDot, solarWeatherLabel);
+
   const btnTeleop = createTextElement("button", "pg-btn pg-btn-compact", "Teleop Cockpit");
   btnTeleop.type = "button";
   btnTeleop.setAttribute("aria-pressed", "false");
-  topRight.append(btnTeleop);
+  topRight.append(btnSolarWeather, btnTeleop);
 
   // 4. Bottom Left Controls (desktop >= 640px)
   const bottomLeft = createTextElement("div", "pg-surface pg-bottom-left");
   bottomLeft.id = "hud-bottom-left";
   bottomLeft.dataset["hud"] = "bottom-left-axioms-control";
+  const btnSolarOverview = createTextElement("button", "pg-btn pg-btn-compact", "Overview");
+  btnSolarOverview.id = "pg-solar-overview-btn";
+  btnSolarOverview.type = "button";
   const btnAxioms = createTextElement("button", "pg-btn pg-btn-compact", "Axioms (0)");
   btnAxioms.type = "button";
   btnAxioms.setAttribute("aria-pressed", "false");
   const btnDateDesktop = createTextElement("button", "pg-btn pg-btn-compact", "UTC Date");
   btnDateDesktop.type = "button";
   btnDateDesktop.setAttribute("aria-pressed", "false");
-  bottomLeft.append(btnAxioms, btnDateDesktop);
+  bottomLeft.append(btnSolarOverview, btnAxioms, btnDateDesktop);
+
+  // 4b. Bottom Center 4D Solar Time Warp Dock (System mode, desktop >= 640px)
+  const solarDock = createTextElement("section", "pg-surface pg-solar-dock");
+  solarDock.id = "hud-solar-dock";
+  solarDock.dataset["hud"] = "solar-4d-dock";
+  solarDock.setAttribute("aria-label", "4D Solar System live UTC clock and time-warp controls");
+
+  const btnSolarPlay = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "⏸");
+  btnSolarPlay.id = "pg-solar-play-btn";
+  btnSolarPlay.type = "button";
+  btnSolarPlay.setAttribute("aria-label", "Pause or resume orbital simulation");
+  btnSolarPlay.setAttribute("aria-pressed", "true");
+
+  const warpGroup = createTextElement("div", "pg-warp-group");
+  warpGroup.setAttribute("role", "group");
+  warpGroup.setAttribute("aria-label", "Time warp speed");
+  const warpButtons = new Map<string, HTMLButtonElement>();
+  for (const preset of SOLAR_TIME_WARP_PRESETS) {
+    const isLive = preset.id === "live";
+    const wb = createTextElement(
+      "button",
+      isLive ? "pg-btn pg-btn-compact pg-btn-active" : "pg-btn pg-btn-compact",
+      preset.shortLabel,
+    );
+    wb.type = "button";
+    wb.dataset["warp"] = preset.id;
+    wb.title = preset.label;
+    wb.setAttribute("aria-pressed", String(isLive));
+    warpButtons.set(preset.id, wb);
+    warpGroup.append(wb);
+  }
+
+  const btnSolarNow = createTextElement("button", "pg-btn pg-btn-compact", "Live");
+  btnSolarNow.id = "pg-solar-now-btn";
+  btnSolarNow.type = "button";
+  btnSolarNow.title = "Snap simulation clock to real-time UTC";
+
+  const solarClockText = createTextElement("span", "pg-solar-clock", formatUtcClockTimestamp(new Date()));
+  solarClockText.id = "pg-solar-clock";
+
+  solarDock.append(btnSolarPlay, warpGroup, btnSolarNow, solarClockText);
 
   // 5. Bottom 4D Dock (desktop >= 640px — hides automatically when Teleop Cockpit opens!)
   const dock4d = createTextElement("section", "pg-surface pg-4d-dock");
@@ -458,6 +606,18 @@ function bootGlobeApp(): void {
   const mobileBar = createTextElement("div", "pg-surface pg-mobile-bar");
   mobileBar.id = "hud-mobile-bar";
   mobileBar.dataset["hud"] = "mobile-utility-bar";
+  const btnMobileSolarPlay = createTextElement("button", "pg-btn pg-btn-active", "⏸");
+  btnMobileSolarPlay.type = "button";
+  btnMobileSolarPlay.setAttribute("aria-label", "Pause or resume orbital simulation");
+  const btnMobileSolarWarp = createTextElement("button", "pg-btn", "1×");
+  btnMobileSolarWarp.type = "button";
+  btnMobileSolarWarp.setAttribute("aria-label", "Cycle solar time-warp speed");
+  const btnMobileSolarWeather = createTextElement("button", "pg-btn", "☀ Kp");
+  btnMobileSolarWeather.type = "button";
+  btnMobileSolarWeather.setAttribute("aria-label", "Open live space weather");
+  const btnMobileSolarBodies = createTextElement("button", "pg-btn", "Bodies");
+  btnMobileSolarBodies.type = "button";
+
   const btnMobileAxioms = createTextElement("button", "pg-btn", "Axioms");
   btnMobileAxioms.type = "button";
   const btnMobileDate = createTextElement("button", "pg-btn", "UTC Date");
@@ -466,11 +626,37 @@ function bootGlobeApp(): void {
   btnMobileSearch.type = "button";
   const btnMobileTeleop = createTextElement("button", "pg-btn", "Teleop");
   btnMobileTeleop.type = "button";
-  mobileBar.append(btnMobileAxioms, btnMobileDate, btnMobileSearch, btnMobileTeleop);
+  mobileBar.append(
+    btnMobileSolarPlay,
+    btnMobileSolarWarp,
+    btnMobileSolarWeather,
+    btnMobileSolarBodies,
+    btnMobileAxioms,
+    btnMobileDate,
+    btnMobileSearch,
+    btnMobileTeleop,
+  );
 
-  const mobileZoom = createTextElement("div", "pg-surface pg-mobile-zoom", "z2.1");
+  const mobileZoom = createTextElement("div", "pg-surface pg-mobile-zoom", "1.0×");
   mobileZoom.id = "hud-mobile-zoom";
   mobileZoom.dataset["hud"] = "compact-zoom-badge";
+
+  // 7b. Solar System Body & Space Weather Inspector Drawer
+  const solarInspector = createTextElement("aside", "pg-surface pg-solar-inspector");
+  solarInspector.id = "hud-solar-inspector";
+  solarInspector.dataset["hud"] = "solar-body-inspector";
+  solarInspector.setAttribute("aria-label", "Solar System body telemetry and PACT autonomy latency");
+  solarInspector.hidden = true;
+  const solarInspectorHead = createTextElement("div", "pg-drawer-head");
+  const solarInspectorTitleWrap = createTextElement("div", "pg-meta-row");
+  const solarInspectorSwatch = createTextElement("span", "pg-solar-swatch");
+  const solarInspectorTitle = createTextElement("h2", "pg-drawer-title", "Sun");
+  solarInspectorTitleWrap.append(solarInspectorSwatch, solarInspectorTitle);
+  const btnCloseSolarInspector = createTextElement("button", "pg-btn pg-btn-compact", "Close");
+  btnCloseSolarInspector.type = "button";
+  solarInspectorHead.append(solarInspectorTitleWrap, btnCloseSolarInspector);
+  const solarInspectorBody = createTextElement("div", "pg-drawer-body");
+  solarInspector.append(solarInspectorHead, solarInspectorBody);
 
   // 8. Imagery Date Popover (bounded strictly above bottom bar & attribution)
   const datePopover = createTextElement("section", "pg-surface pg-date-popover");
@@ -796,14 +982,17 @@ function bootGlobeApp(): void {
   modalBackdrop.append(searchModal);
 
   document.body.append(
+    solarViewport,
     brandBar,
     modePill,
     topRight,
     bottomLeft,
+    solarDock,
     dock4d,
     zoomBadge,
     mobileBar,
     mobileZoom,
+    solarInspector,
     datePopover,
     axiomsDrawer,
     detailDrawer,
@@ -812,47 +1001,86 @@ function bootGlobeApp(): void {
   );
 
   // --- Panel visibility coordinator (guarantees zero overlap across viewports) ---
+  function syncSpaceWeatherUi(): void {
+    const formatted = formatSpaceWeatherPill(solarWeather);
+    solarWeatherLabel.textContent = formatted.compactText;
+    btnSolarWeather.title = formatted.fullText;
+    solarWeatherDot.className =
+      formatted.severity === "storm"
+        ? "pg-weather-dot pg-weather-dot-storm"
+        : formatted.severity === "elevated"
+          ? "pg-weather-dot pg-weather-dot-elevated"
+          : "pg-weather-dot";
+    btnMobileSolarWeather.textContent =
+      solarWeather && typeof solarWeather.kpIndex === "number"
+        ? `☀ Kp${solarWeather.kpIndex.toFixed(0)}`
+        : "☀ Kp";
+  }
+
   function syncBodyUi(): void {
-    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
-    const spec = getCelestialBodySpec(activeBody);
-    document.body.dataset["body"] = activeBody;
-    brandTitle.textContent = spec.brandTitle;
-    searchInput.placeholder = spec.searchPlaceholder;
-    if (activeBody === "moon") {
-      modeBadge.textContent = spec.badgeLabel;
-      modeBadge.className = "pg-badge pg-badge-moon";
-    } else if (activeBody === "mars") {
-      modeBadge.textContent = spec.badgeLabel;
-      modeBadge.className = "pg-badge pg-badge-mars";
+    const isSystem = activeView === "system";
+    const isEarth = !isSystem;
+    document.body.dataset["body"] = isSystem ? "system" : "earth";
+    solarViewport.hidden = !isSystem;
+
+    brandTitle.textContent = isSystem ? "PACT System (4D)" : "PACT Globe · 4D";
+    if (isSystem) {
+      modeBadge.textContent = lastSolarModeBadgeText;
+      modeBadge.className = lastSolarModeBadgeClass;
+      searchInput.placeholder = "Search Sun, planets, moons, Voyager 1, JWST...";
+      searchTitle.textContent = "Search PACT System (4D)";
+      datePopTitle.textContent = "Solar System UTC Epoch (gd)";
+      btnApplyDate.textContent = "Jump to UTC Date";
     } else {
       modeBadge.textContent = lastEarthModeBadgeText;
       modeBadge.className = lastEarthModeBadgeClass;
+      searchInput.placeholder = "Search statutes, standards, axioms, jurisdictions...";
+      searchTitle.textContent = "Search PACT Globe (4D)";
+      datePopTitle.textContent = "NASA GIBS UTC Date (gd)";
+      btnApplyDate.textContent = "Apply Satellite Date";
     }
-    for (const bodyId of CELESTIAL_BODIES) {
-      const btn = bodyButtonMap[bodyId];
-      const active = bodyId === activeBody;
-      btn.setAttribute("aria-pressed", String(active));
-      btn.classList.toggle("pg-btn-active", active);
+
+    btnViewSystem.setAttribute("aria-pressed", String(isSystem));
+    btnViewSystem.classList.toggle("pg-btn-active", isSystem);
+    btnViewEarth.setAttribute("aria-pressed", String(isEarth));
+    btnViewEarth.classList.toggle("pg-btn-active", isEarth);
+
+    for (const ctrl of solarOnlyControls) {
+      ctrl.hidden = !isSystem;
     }
     for (const ctrl of earthOnlyControls) {
       ctrl.hidden = !isEarth;
     }
-    btnDateDesktop.hidden = !isEarth;
+    btnSolarWeather.hidden = !isSystem;
+    btnTeleop.hidden = !isEarth;
+    btnSolarOverview.hidden = !isSystem;
+    btnAxioms.hidden = !isEarth;
+    btnDateDesktop.hidden = false;
+
+    btnMobileSolarPlay.hidden = !isSystem;
+    btnMobileSolarWarp.hidden = !isSystem;
+    btnMobileSolarWeather.hidden = !isSystem;
+    btnMobileSolarBodies.hidden = !isSystem;
+    btnMobileAxioms.hidden = !isEarth;
     btnMobileDate.hidden = !isEarth;
-    if (!isEarth) {
-      datePopoverOpen = false;
-    }
+    btnMobileSearch.hidden = !isEarth;
+    btnMobileTeleop.hidden = !isEarth;
+
+    syncSpaceWeatherUi();
   }
 
   function syncPanels(): void {
     const isNarrow = window.innerWidth < 1120;
-    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
-    // REQ-PG-UX-001: 4D dock hides automatically whenever Teleop Cockpit opens (or on Moon/Mars)!
+    const isSystem = activeView === "system";
+    const isEarth = !isSystem;
+    // REQ-PG-UX-001: 4D dock hides automatically whenever Teleop Cockpit opens (or in System mode)!
     dock4d.hidden = teleopOpen || !isEarth;
-    teleopDrawer.hidden = !teleopOpen;
-    datePopover.hidden = !datePopoverOpen || !isEarth;
-    axiomsDrawer.hidden = !axiomsOpen || (isNarrow && (teleopOpen || datePopoverOpen));
-    detailDrawer.hidden = !detailOpen || (isNarrow && (teleopOpen || datePopoverOpen));
+    solarDock.hidden = !isSystem;
+    teleopDrawer.hidden = !teleopOpen || !isEarth;
+    datePopover.hidden = !datePopoverOpen;
+    axiomsDrawer.hidden = !axiomsOpen || !isEarth || (isNarrow && (teleopOpen || datePopoverOpen));
+    detailDrawer.hidden = !detailOpen || !isEarth || (isNarrow && (teleopOpen || datePopoverOpen));
+    solarInspector.hidden = !solarInspectorOpen || !isSystem || (isNarrow && datePopoverOpen);
     modalBackdrop.hidden = !searchOpen;
 
     btnTeleop.setAttribute("aria-pressed", String(teleopOpen));
@@ -868,6 +1096,7 @@ function bootGlobeApp(): void {
     detailOpen = false;
     detailMode = "none";
     datePopoverOpen = false;
+    solarInspectorOpen = false;
   }
 
   // --- POV Camera polling state machine (REQ-PG-UX-003, REQ-PG-XSEC-003) ---
@@ -1105,20 +1334,7 @@ function bootGlobeApp(): void {
     syncTeleopUi();
   }
 
-  // --- MapLibre GL Initialization (PGB-006: compact attributionControl) ---
-  const initialBodySpec = getCelestialBodySpec(activeBody);
-  const initialMapStyle: string | Record<string, unknown> =
-    activeBody === "earth" ? OPENFREEMAP_DARK_STYLE : buildCelestialMapStyle(activeBody, projectionMode);
-  const map = new maplibregl.Map({
-    container,
-    style: initialMapStyle,
-    center: [...initialBodySpec.defaultCenter],
-    zoom: initialBodySpec.defaultZoom,
-    pitch: initialBodySpec.defaultPitch,
-    bearing: 0,
-    attributionControl: { compact: true },
-  });
-
+  // --- Lazy MapLibre GL Initialization (Earth 4D mode only; zero external tile traffic in Solar System mode) ---
   function abortEarthTelemetryFetches(): void {
     for (const key of ["flights", "energy", "earth", "orbits"] as const) {
       layerAbort[key]?.abort();
@@ -1128,45 +1344,47 @@ function bootGlobeApp(): void {
   }
 
   function applyVisibleTelemetryLayers(): void {
-    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+    const activeMap = map;
+    if (!activeMap || activeView !== "earth") {
       return;
     }
-    if (map.getLayer("pact-live-flights-layer")) {
-      map.setLayoutProperty("pact-live-flights-layer", "visibility", activeLayers.has("flights") ? "visible" : "none");
+    if (activeMap.getLayer("pact-live-flights-layer")) {
+      activeMap.setLayoutProperty("pact-live-flights-layer", "visibility", activeLayers.has("flights") ? "visible" : "none");
       if (cachedFlightsGeoJson) {
-        map.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
+        activeMap.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
       }
     }
-    if (map.getLayer("pact-live-earth-layer")) {
-      map.setLayoutProperty("pact-live-earth-layer", "visibility", activeLayers.has("earth") ? "visible" : "none");
+    if (activeMap.getLayer("pact-live-earth-layer")) {
+      activeMap.setLayoutProperty("pact-live-earth-layer", "visibility", activeLayers.has("earth") ? "visible" : "none");
       if (cachedEarthGeoJson) {
-        map.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
+        activeMap.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
       }
     }
     for (const lid of ["pact-ref-satellites-track", "pact-ref-satellites-pos"]) {
-      if (map.getLayer(lid)) {
-        map.setLayoutProperty(lid, "visibility", activeLayers.has("orbits") ? "visible" : "none");
+      if (activeMap.getLayer(lid)) {
+        activeMap.setLayoutProperty(lid, "visibility", activeLayers.has("orbits") ? "visible" : "none");
       }
     }
     if (cachedSatellitesGeoJson) {
-      map.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
+      activeMap.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
     }
   }
 
   function hydrateMapLayers(): void {
+    const activeMap = map;
+    if (!activeMap) {
+      return;
+    }
     mapLoaded = true;
-    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
-    setMapProjectionSafe(map, projectionMode);
+    setMapProjectionSafe(activeMap, projectionMode);
     activeCustomLayerCount = installPactDataLayers(
-      map,
-      isEarth && basemapMode === "satellite",
+      activeMap,
+      basemapMode === "satellite",
       utcImageryDate,
       webgl2LayerHandle.layer,
-      isEarth,
+      true,
     );
-    if (isEarth) {
-      applyVisibleTelemetryLayers();
-    }
+    applyVisibleTelemetryLayers();
     const activeGraph = getActiveGraphData();
     if (activeGraph) {
       renderGraphOnMap(activeGraph);
@@ -1175,49 +1393,138 @@ function bootGlobeApp(): void {
   }
 
   function loadStyleWithHydration(styleSpec: string | Record<string, unknown>, onReady?: () => void): void {
+    const activeMap = map;
+    if (!activeMap) {
+      return;
+    }
     const mySeq = ++styleChangeSeq;
     mapLoaded = false;
-    map.once("style.load", () => {
+    activeMap.once("style.load", () => {
       if (mySeq !== styleChangeSeq) {
         return;
       }
       hydrateMapLayers();
       onReady?.();
     });
-    map.setStyle(styleSpec, { diff: false });
+    activeMap.setStyle(styleSpec, { diff: false });
   }
 
-  const canvas = map.getCanvas();
-  canvas.addEventListener("webglcontextlost", (ev) => {
-    ev.preventDefault();
-    mapLoaded = false;
-    performWebGlContextLossTeardown(
-      map,
-      PACT_WEBGL2_LAYER_ID,
-      activeCustomLayerCount,
-      countActiveTimers(),
-      stopAllClientTimers,
-    );
-    activeCustomLayerCount = 0;
-  });
-  canvas.addEventListener("webglcontextrestored", () => {
-    hydrateMapLayers();
-    renderPovState();
-    syncTeleopUi();
-  });
+  function ensureEarthMapInitialized(): MapLibreMapInstance | null {
+    if (map) {
+      return map;
+    }
+    const maplibregl = window.maplibregl;
+    if (!maplibregl) {
+      return null;
+    }
+    maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
+    const created = new maplibregl.Map({
+      container,
+      style: vectorBaseStyle === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE,
+      center: [135, -24],
+      zoom: 2.1,
+      pitch: 22,
+      bearing: 0,
+      attributionControl: { compact: true },
+    });
+    map = created;
+
+    const mapCanvas = created.getCanvas();
+    mapCanvas.addEventListener("webglcontextlost", (ev) => {
+      ev.preventDefault();
+      mapLoaded = false;
+      performWebGlContextLossTeardown(
+        created,
+        PACT_WEBGL2_LAYER_ID,
+        activeCustomLayerCount,
+        countActiveTimers(),
+        stopAllClientTimers,
+      );
+      activeCustomLayerCount = 0;
+    });
+    mapCanvas.addEventListener("webglcontextrestored", () => {
+      hydrateMapLayers();
+      renderPovState();
+      syncTeleopUi();
+    });
+
+    created.on("load", () => {
+      hydrateMapLayers();
+      void fetchAndRenderGraph();
+      if (activeView === "earth") {
+        for (const layerKey of initialToggleLayers) {
+          void setTelemetryLayerState(layerKey, true, false);
+        }
+      }
+    });
+
+    created.on("zoom", updateZoomBadges);
+    created.on("zoomend", () => {
+      const activeGraph = getActiveGraphData();
+      if (!activeGraph || !mapLoaded) {
+        return;
+      }
+      const nextZoom = created.getZoom();
+      if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
+        renderGraphOnMap(activeGraph);
+      }
+    });
+
+    created.on("mouseenter", "pact-4d-nodes-core", () => {
+      mapCanvas.style.cursor = "pointer";
+    });
+    created.on("mouseleave", "pact-4d-nodes-core", () => {
+      mapCanvas.style.cursor = "";
+    });
+
+    created.on("click", "pact-4d-nodes-core", (ev) => {
+      const activeGraph = getActiveGraphData();
+      const id = pickForegroundEpistemicFeatureId(ev.features);
+      if (!id || !activeGraph) {
+        return;
+      }
+      if (id.startsWith("cluster:")) {
+        const coords = ev.features?.[0]?.geometry?.coordinates;
+        if (Array.isArray(coords) && typeof coords[0] === "number" && typeof coords[1] === "number") {
+          created.flyTo({ center: [coords[0], coords[1]], zoom: Math.max(7, created.getZoom() + 2), duration: 500 });
+        }
+        return;
+      }
+      const found = activeGraph.snapshot.groundNodes.find((n) => n.id === id);
+      if (found) {
+        const meta = Object.hasOwn(activeGraph.metadata, id) ? activeGraph.metadata[id] : undefined;
+        showEntityDetail(found, meta);
+      }
+    });
+
+    return created;
+  }
 
   function updateZoomBadges(): void {
-    const z = map.getZoom().toFixed(1);
+    if (activeView === "system") {
+      const zoomVal = solarController ? solarController.getCameraZoom() : 1.0;
+      const scaleTag = solarController && solarController.getScaleMode() === "true-au" ? "AU" : "ORR";
+      const zFmt = `${zoomVal.toFixed(1)}×`;
+      zoomText.textContent = zFmt;
+      projText.textContent = scaleTag;
+      mobileZoom.textContent = zFmt;
+      return;
+    }
+    const z = map ? map.getZoom().toFixed(1) : "2.1";
     zoomText.textContent = `z${z}`;
     projText.textContent = projectionMode === "globe" ? "3D" : "2D";
     mobileZoom.textContent = `z${z}`;
   }
 
   function renderGraphOnMap(data: GlobeGraphApiResponse): void {
-    const zoom = map.getZoom();
+    const activeMap = map;
+    if (!activeMap) {
+      return;
+    }
+    const zoom = activeMap.getZoom();
     lastLayoutZoom = zoom;
-    const nodesSrc = map.getSource(EPISTEMIC_NODES_SOURCE_ID);
-    const edgesSrc = map.getSource(EPISTEMIC_EDGES_SOURCE_ID);
+    const nodesSrc = activeMap.getSource(EPISTEMIC_NODES_SOURCE_ID);
+    const edgesSrc = activeMap.getSource(EPISTEMIC_EDGES_SOURCE_ID);
     if (nodesSrc) {
       nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata, zoom));
     }
@@ -1361,7 +1668,7 @@ function bootGlobeApp(): void {
         return;
       }
       earthGraphData = data;
-      if (mapLoaded && activeBody === "earth") {
+      if (mapLoaded && activeView === "earth") {
         renderGraphOnMap(data);
       }
     } catch {
@@ -1374,7 +1681,8 @@ function bootGlobeApp(): void {
     turningOn: boolean,
     persistHash: boolean,
   ): Promise<void> {
-    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+    const activeMap = map;
+    if (activeView !== "earth" || !activeMap) {
       return;
     }
     const btn = layerButtonMap[layerKey];
@@ -1394,15 +1702,15 @@ function bootGlobeApp(): void {
     }
 
     if (layerKey === "flights") {
-      if (map.getLayer("pact-live-flights-layer")) {
-        map.setLayoutProperty("pact-live-flights-layer", "visibility", turningOn ? "visible" : "none");
+      if (activeMap.getLayer("pact-live-flights-layer")) {
+        activeMap.setLayoutProperty("pact-live-flights-layer", "visibility", turningOn ? "visible" : "none");
       }
       if (!turningOn) {
         return;
       }
       const ac = new AbortController();
       layerAbort.flights = ac;
-      const c = map.getCenter();
+      const c = activeMap.getCenter();
       try {
         const res = await fetch(`/api/globe/flights?lat=${c.lat.toFixed(2)}&lon=${c.lng.toFixed(2)}&dist=250`, {
           signal: ac.signal,
@@ -1412,7 +1720,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.flights ||
           !activeLayers.has("flights") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1421,7 +1729,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.flights ||
           !activeLayers.has("flights") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1444,7 +1752,7 @@ function bootGlobeApp(): void {
             properties: { icao: i["icao"], callsign: i["callsign"] ?? i["icao"] },
           }));
         cachedFlightsGeoJson = { type: "FeatureCollection", features };
-        map.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
+        activeMap.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -1452,8 +1760,8 @@ function bootGlobeApp(): void {
     }
 
     if (layerKey === "earth") {
-      if (map.getLayer("pact-live-earth-layer")) {
-        map.setLayoutProperty("pact-live-earth-layer", "visibility", turningOn ? "visible" : "none");
+      if (activeMap.getLayer("pact-live-earth-layer")) {
+        activeMap.setLayoutProperty("pact-live-earth-layer", "visibility", turningOn ? "visible" : "none");
       }
       if (!turningOn) {
         return;
@@ -1467,7 +1775,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.earth ||
           !activeLayers.has("earth") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1476,7 +1784,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.earth ||
           !activeLayers.has("earth") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1494,7 +1802,7 @@ function bootGlobeApp(): void {
             properties: { id: i["id"], title: i["title"], category: i["category"] },
           }));
         cachedEarthGeoJson = { type: "FeatureCollection", features };
-        map.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
+        activeMap.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -1503,8 +1811,8 @@ function bootGlobeApp(): void {
 
     if (layerKey === "orbits") {
       for (const lid of ["pact-ref-satellites-track", "pact-ref-satellites-pos"]) {
-        if (map.getLayer(lid)) {
-          map.setLayoutProperty(lid, "visibility", turningOn ? "visible" : "none");
+        if (activeMap.getLayer(lid)) {
+          activeMap.setLayoutProperty(lid, "visibility", turningOn ? "visible" : "none");
         }
       }
       if (!turningOn) {
@@ -1519,7 +1827,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.orbits ||
           !activeLayers.has("orbits") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1528,7 +1836,7 @@ function bootGlobeApp(): void {
           ac.signal.aborted ||
           mySeq !== layerSeq.orbits ||
           !activeLayers.has("orbits") ||
-          !isEarthOnlyTelemetryAllowed(activeBody)
+          activeView !== "earth"
         ) {
           return;
         }
@@ -1574,7 +1882,7 @@ function bootGlobeApp(): void {
           }
         }
         cachedSatellitesGeoJson = { type: "FeatureCollection", features };
-        map.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
+        activeMap.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
       } catch {
         // Offline or aborted.
       }
@@ -1599,7 +1907,7 @@ function bootGlobeApp(): void {
         ac.signal.aborted ||
         mySeq !== layerSeq.energy ||
         !activeLayers.has("energy") ||
-        !isEarthOnlyTelemetryAllowed(activeBody)
+        activeView !== "earth"
       ) {
         return;
       }
@@ -1608,7 +1916,7 @@ function bootGlobeApp(): void {
         ac.signal.aborted ||
         mySeq !== layerSeq.energy ||
         !activeLayers.has("energy") ||
-        !isEarthOnlyTelemetryAllowed(activeBody)
+        activeView !== "earth"
       ) {
         return;
       }
@@ -1633,7 +1941,8 @@ function bootGlobeApp(): void {
   }
 
   function applyBasemapMode(nextMode: BasemapMode, forceSatelliteRefresh = false): void {
-    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+    const activeMap = map;
+    if (activeView !== "earth" || !activeMap) {
       return;
     }
     const prevMode = basemapMode;
@@ -1646,8 +1955,8 @@ function bootGlobeApp(): void {
         loadStyleWithHydration(nextMode === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE);
         return;
       }
-      if (mapLoaded && map.getLayer(GIBS_LAYER_ID)) {
-        map.setLayoutProperty(GIBS_LAYER_ID, "visibility", "none");
+      if (mapLoaded && activeMap.getLayer(GIBS_LAYER_ID)) {
+        activeMap.setLayoutProperty(GIBS_LAYER_ID, "visibility", "none");
       }
       return;
     }
@@ -1656,21 +1965,21 @@ function bootGlobeApp(): void {
     if (!mapLoaded) {
       return;
     }
-    if (forceSatelliteRefresh || prevMode !== "satellite" || !map.getLayer(GIBS_LAYER_ID)) {
-      if (map.getLayer(GIBS_LAYER_ID)) {
-        map.removeLayer(GIBS_LAYER_ID);
+    if (forceSatelliteRefresh || prevMode !== "satellite" || !activeMap.getLayer(GIBS_LAYER_ID)) {
+      if (activeMap.getLayer(GIBS_LAYER_ID)) {
+        activeMap.removeLayer(GIBS_LAYER_ID);
       }
-      if (map.getSource(GIBS_SOURCE_ID)) {
-        map.removeSource(GIBS_SOURCE_ID);
+      if (activeMap.getSource(GIBS_SOURCE_ID)) {
+        activeMap.removeSource(GIBS_SOURCE_ID);
       }
-      map.addSource(GIBS_SOURCE_ID, {
+      activeMap.addSource(GIBS_SOURCE_ID, {
         type: "raster",
         tiles: [buildGibsTileUrl(utcImageryDate)],
         tileSize: 256,
         maxzoom: 9,
         attribution: "NASA GIBS VIIRS",
       });
-      map.addLayer(
+      activeMap.addLayer(
         {
           id: GIBS_LAYER_ID,
           type: "raster",
@@ -1678,70 +1987,373 @@ function bootGlobeApp(): void {
           layout: { visibility: "visible" },
           paint: { "raster-opacity": 0.88 },
         },
-        map.getLayer("pact-4d-edges-solid") ? "pact-4d-edges-solid" : undefined,
+        activeMap.getLayer("pact-4d-edges-solid") ? "pact-4d-edges-solid" : undefined,
       );
     } else {
-      map.setLayoutProperty(GIBS_LAYER_ID, "visibility", "visible");
+      activeMap.setLayoutProperty(GIBS_LAYER_ID, "visibility", "visible");
     }
   }
 
-  function switchCelestialBody(nextBody: CelestialBodyId, persistHash = true): void {
-    if (nextBody === activeBody) {
+  // --- Unified 3D Solar System Controller, Body Inspector & Live NOAA SWPC Weather ---
+  let inspectorRenderedBodyId: string | null = null;
+  let inspectorHelioValue: HTMLElement | null = null;
+  let inspectorEarthDistValue: HTMLElement | null = null;
+  let inspectorLightTimeValue: HTMLElement | null = null;
+  let inspectorVelocityValue: HTMLElement | null = null;
+  let inspectorCoordsLine: HTMLElement | null = null;
+
+  function renderSolarSpaceWeatherInspector(): void {
+    solarInspectorMode = "weather";
+    inspectorRenderedBodyId = null;
+    solarInspectorSwatch.style.background = "#fbbf24";
+    solarInspectorTitle.textContent = "NOAA SWPC Space Weather";
+    solarInspectorBody.replaceChildren();
+
+    const w = solarWeather;
+    const statusCard = createTextElement("div", "pg-card");
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    const mode = w?.mode ?? "reference";
+    badgeRow.append(
+      createTextElement("span", MODE_BADGE_CLASS_MAP[mode] ?? "pg-badge pg-badge-reference", mode.toUpperCase()),
+      createTextElement("span", "pg-badge pg-badge-system", w?.stormScale ?? "G0"),
+      createTextElement("span", "pg-badge", w?.rScale ?? "R0"),
+    );
+    statusCard.append(
+      badgeRow,
+      createTextElement("div", "pg-meta-row", `Source: ${w?.source ?? "NOAA SWPC /api/globe/solar"}`),
+    );
+
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const cells: readonly [string, string][] = [
+      ["Planetary Kp", w && w.kpIndex !== null ? w.kpIndex.toFixed(1) : "n/a"],
+      ["Solar Wind", w && w.solarWindKms !== null ? `${Math.round(w.solarWindKms)} km/s` : "n/a"],
+      ["GOES X-Ray", w?.xrayClass ?? "n/a"],
+      ["Proton Density", w && w.protonDensity !== null ? `${w.protonDensity.toFixed(1)} p/cm³` : "n/a"],
+    ];
+    for (const [label, val] of cells) {
+      const cell = createTextElement("div", "pg-telemetry-cell");
+      cell.append(
+        createTextElement("span", "pg-telemetry-label", label),
+        createTextElement("span", "pg-telemetry-value", val),
+      );
+      grid.append(cell);
+    }
+
+    const pactNote = createTextElement("div", "pg-card");
+    pactNote.append(
+      createTextElement("strong", undefined, "PACT §25 Solar-Weather Mandate Impact"),
+      createTextElement(
+        "div",
+        "pg-meta-row",
+        "High Kp (>= 5) or M/X-class X-ray flares degrade GNSS and deep-space RF links, elevating cislunar and orbital agents to autonomous PACT local-mandate fallbacks.",
+      ),
+    );
+
+    solarInspectorBody.append(statusCard, grid, pactNote);
+    solarInspectorOpen = true;
+    datePopoverOpen = false;
+    syncPanels();
+  }
+
+  function renderSolarBodyInspector(body: SolarBodyState, meta: SolarBodyMetadata | null, openPanel: boolean): void {
+    solarInspectorMode = "body";
+    activeSolarBodyId = body.id;
+    solarJumpSelect.value = body.id;
+
+    // Fast live-telemetry value update without rebuilding DOM if already showing this body
+    if (inspectorRenderedBodyId === body.id && inspectorHelioValue && inspectorEarthDistValue && inspectorLightTimeValue && inspectorVelocityValue && inspectorCoordsLine) {
+      inspectorHelioValue.textContent = formatHeliocentricAu(body.heliocentricAu);
+      inspectorEarthDistValue.textContent = formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm);
+      inspectorLightTimeValue.textContent = `${formatLightTimeSeconds(body.oneWayLightSeconds)} (2c ${formatLightTimeSeconds(body.oneWayLightSeconds * 2)})`;
+      inspectorVelocityValue.textContent = `${body.orbitalSpeedKms.toFixed(2)} km/s`;
+      const parentSuffix =
+        body.parentId && body.parentId !== "sun" && body.parentDistanceKm !== null
+          ? ` · ${Math.round(body.parentDistanceKm).toLocaleString("en-US")} km from ${body.parentId}`
+          : "";
+      inspectorCoordsLine.textContent = `J2000 (${body.xAu.toFixed(3)}, ${body.yAu.toFixed(3)}, ${body.zAu.toFixed(3)}) AU${parentSuffix}`;
+      if (openPanel && !solarInspectorOpen) {
+        solarInspectorOpen = true;
+        datePopoverOpen = false;
+        syncPanels();
+      }
+      return;
+    }
+
+    inspectorRenderedBodyId = body.id;
+    solarInspectorSwatch.style.background = meta?.color ?? "#38bdf8";
+    solarInspectorTitle.textContent = body.name;
+    solarInspectorBody.replaceChildren();
+
+    const headerCard = createTextElement("div", "pg-card");
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    badgeRow.append(createTextElement("span", "pg-badge pg-badge-system", body.kind.toUpperCase()));
+    const parentId = resolveVisualParentId(body);
+    if (parentId) {
+      const parentMeta = getSolarBodyMetadata(parentId);
+      badgeRow.append(createTextElement("span", "pg-badge", `Orbits ${parentMeta?.name ?? parentId}`));
+    }
+    if (meta && meta.orbitalPeriodDays > 0) {
+      const periodText =
+        meta.orbitalPeriodDays >= 365
+          ? `${(meta.orbitalPeriodDays / 365.25).toFixed(2)} yr orbit`
+          : `${meta.orbitalPeriodDays.toFixed(1)} d orbit`;
+      badgeRow.append(createTextElement("span", "pg-badge", periodText));
+    }
+    headerCard.append(badgeRow);
+    if (meta?.summary) {
+      headerCard.append(createTextElement("div", "pg-meta-row", meta.summary));
+    }
+
+    // 4-cell live telemetry grid
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const makeCell = (label: string, initialValue: string): HTMLElement => {
+      const cell = createTextElement("div", "pg-telemetry-cell");
+      const lbl = createTextElement("span", "pg-telemetry-label", label);
+      const val = createTextElement("span", "pg-telemetry-value", initialValue);
+      cell.append(lbl, val);
+      grid.append(cell);
+      return val;
+    };
+    inspectorHelioValue = makeCell("Heliocentric", formatHeliocentricAu(body.heliocentricAu));
+    inspectorEarthDistValue = makeCell("Earth Distance", formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm));
+    inspectorLightTimeValue = makeCell(
+      "One-Way Light-Time",
+      `${formatLightTimeSeconds(body.oneWayLightSeconds)} (2c ${formatLightTimeSeconds(body.oneWayLightSeconds * 2)})`,
+    );
+    inspectorVelocityValue = makeCell("Orbital Velocity", `${body.orbitalSpeedKms.toFixed(2)} km/s`);
+
+    const parentSuffix =
+      body.parentId && body.parentId !== "sun" && body.parentDistanceKm !== null
+        ? ` · ${Math.round(body.parentDistanceKm).toLocaleString("en-US")} km from ${body.parentId}`
+        : "";
+    inspectorCoordsLine = createTextElement(
+      "div",
+      "pg-meta-row",
+      `J2000 (${body.xAu.toFixed(3)}, ${body.yAu.toFixed(3)}, ${body.zAu.toFixed(3)}) AU${parentSuffix}`,
+    );
+    headerCard.append(inspectorCoordsLine);
+
+    // PACT §25 Autonomy Latency Tier card
+    const tierInfo = describePactAutonomyTier(body.pactAutonomyTier);
+    const tierCard = createTextElement("div", "pg-card");
+    const tierHead = createTextElement("div", "pg-meta-row");
+    tierHead.append(
+      createTextElement("span", tierInfo.badgeClass, tierInfo.badgeText),
+      createTextElement("strong", undefined, tierInfo.headline),
+    );
+    tierCard.append(tierHead, createTextElement("div", "pg-meta-row", tierInfo.explanation));
+
+    solarInspectorBody.append(headerCard, grid, tierCard);
+
+    // Earth 4D Surface drill-down CTA (per #48: Earth hasSurfaceGlobe === true)
+    if (body.hasSurfaceGlobe && body.id === "earth") {
+      const btnEnterEarth = createTextElement("button", "pg-btn pg-btn-primary", "Enter Earth 4D Surface ->");
+      btnEnterEarth.id = "pg-enter-earth-btn";
+      btnEnterEarth.type = "button";
+      btnEnterEarth.addEventListener("click", () => {
+        switchViewMode("earth", true);
+      });
+      solarInspectorBody.append(btnEnterEarth);
+    }
+
+    // Child moons / spacecraft orbiting this body OR parent link
+    const children = SOLAR_SYSTEM_BODIES.filter((m) => resolveVisualParentId(m) === body.id);
+    if (children.length > 0 || parentId) {
+      const navCard = createTextElement("div", "pg-card");
+      navCard.append(
+        createTextElement(
+          "span",
+          "pg-telemetry-label",
+          children.length > 0 ? `Live Orbiting Satellites (${children.length})` : "Parent System",
+        ),
+      );
+      const chipRow = createTextElement("div", "pg-chip-row");
+      if (parentId) {
+        const parentMeta = getSolarBodyMetadata(parentId);
+        const btnParent = createTextElement("button", "pg-btn pg-btn-compact", `<- ${parentMeta?.name ?? parentId}`);
+        btnParent.type = "button";
+        btnParent.addEventListener("click", () => {
+          solarController?.focusBody(parentId);
+        });
+        chipRow.append(btnParent);
+      }
+      for (const child of children) {
+        const btnChild = createTextElement("button", "pg-btn pg-btn-compact", child.name);
+        btnChild.type = "button";
+        btnChild.addEventListener("click", () => {
+          solarController?.focusBody(child.id);
+        });
+        chipRow.append(btnChild);
+      }
+      navCard.append(chipRow);
+      solarInspectorBody.append(navCard);
+    }
+
+    if (openPanel) {
+      solarInspectorOpen = true;
+      datePopoverOpen = false;
+      syncPanels();
+    }
+  }
+
+  let solarController: SolarSystemController | null = null;
+  solarController = createSolarSystemRenderer(solarViewport, {
+    onSelectBody: (body, meta) => {
+      renderSolarBodyInspector(body, meta, true);
+      syncUrlHash();
+    },
+    onEnterEarthSurface: () => {
+      switchViewMode("earth", true);
+    },
+    onTelemetryTick: (simDate, _snapshot, selectedBody, cameraZoom, scaleMode) => {
+      solarClockText.textContent = formatUtcClockTimestamp(simDate);
+      if (activeView === "system") {
+        const zFmt = `${cameraZoom.toFixed(1)}×`;
+        zoomText.textContent = zFmt;
+        projText.textContent = scaleMode === "true-au" ? "AU" : "ORR";
+        mobileZoom.textContent = zFmt;
+        if (selectedBody && solarInspectorOpen && solarInspectorMode === "body") {
+          renderSolarBodyInspector(selectedBody, getSolarBodyMetadata(selectedBody.id), false);
+        }
+      }
+    },
+  });
+
+  async function fetchLiveSolarWeather(): Promise<void> {
+    solarAbort?.abort();
+    const ac = new AbortController();
+    solarAbort = ac;
+    try {
+      const res = await fetch("/api/globe/solar", { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted) {
+        return;
+      }
+      const payload = (await res.json()) as SolarApiEnvelopeLike;
+      if (ac.signal.aborted) {
+        return;
+      }
+      const weather = extractSpaceWeatherFromSolarEnvelope(payload);
+      solarWeather = weather;
+      solarController?.setSpaceWeather(weather);
+      const safeMode = Object.hasOwn(MODE_BADGE_CLASS_MAP, payload.mode) ? payload.mode : "reference";
+      lastSolarModeBadgeText = safeMode === "live" ? "LIVE 4D" : safeMode.toUpperCase();
+      lastSolarModeBadgeClass =
+        safeMode === "live" ? "pg-badge pg-badge-live" : (MODE_BADGE_CLASS_MAP[safeMode] ?? "pg-badge pg-badge-system");
+      if (activeView === "system") {
+        modeBadge.textContent = lastSolarModeBadgeText;
+        modeBadge.className = lastSolarModeBadgeClass;
+      }
+      syncSpaceWeatherUi();
+      if (solarInspectorOpen && solarInspectorMode === "weather") {
+        renderSolarSpaceWeatherInspector();
+      }
+    } catch {
+      // Offline or aborted — J2000 client ephemeris continues running seamlessly.
+    }
+  }
+
+  function switchViewMode(nextView: GlobeViewMode, persistHash = true): void {
+    if (nextView === activeView) {
       return;
     }
     abortEarthTelemetryFetches();
     detailOpen = false;
     detailMode = "none";
     datePopoverOpen = false;
-    activeBody = nextBody;
+    axiomsOpen = false;
+    if (nextView === "system" && teleopOpen) {
+      setTeleopOpenState(false);
+    }
+
+    activeView = nextView;
     syncBodyUi();
     syncPanels();
     if (persistHash) {
       syncUrlHash();
     }
 
-    const spec = getCelestialBodySpec(nextBody);
-    const nextStyle: string | Record<string, unknown> =
-      nextBody === "earth"
-        ? vectorBaseStyle === "light"
-          ? OPENFREEMAP_LIGHT_STYLE
-          : OPENFREEMAP_DARK_STYLE
-        : buildCelestialMapStyle(nextBody, projectionMode);
+    if (nextView === "system") {
+      solarController?.start();
+      updateZoomBadges();
+      void fetchLiveSolarWeather();
+      return;
+    }
 
-    loadStyleWithHydration(nextStyle, () => {
-      map.flyTo({
-        center: [...spec.defaultCenter],
-        zoom: spec.defaultZoom,
-        pitch: spec.defaultPitch,
-        bearing: 0,
-        duration: 600,
-      });
-      if (nextBody === "earth") {
-        if (!earthGraphData) {
-          void fetchAndRenderGraph();
-        }
-        for (const layerKey of [...activeLayers]) {
-          if (
-            (layerKey === "flights" && !cachedFlightsGeoJson) ||
-            (layerKey === "earth" && !cachedEarthGeoJson) ||
-            (layerKey === "orbits" && !cachedSatellitesGeoJson)
-          ) {
-            void setTelemetryLayerState(layerKey, true, false);
-          }
+    // Switching to Earth 4D: immediately pause 3D Solar System RAF for zero background CPU burn
+    solarController?.pause();
+    solarInspectorOpen = false;
+    syncPanels();
+
+    const activeMap = ensureEarthMapInitialized();
+    if (activeMap) {
+      activeMap.resize();
+      if (mapLoaded) {
+        updateZoomBadges();
+      }
+      if (!earthGraphData) {
+        void fetchAndRenderGraph();
+      }
+      for (const layerKey of [...activeLayers]) {
+        if (
+          (layerKey === "flights" && !cachedFlightsGeoJson) ||
+          (layerKey === "earth" && !cachedEarthGeoJson) ||
+          (layerKey === "orbits" && !cachedSatellitesGeoJson)
+        ) {
+          void setTelemetryLayerState(layerKey, true, false);
         }
       }
-    });
+    }
   }
 
   // --- Search Modal Rendering & Focus Trap (REQ-PG-UX-002) ---
   function renderSearchResults(query: string): void {
     searchResults.replaceChildren();
+    const q = query.trim().toLowerCase();
+
+    if (activeView === "system") {
+      const snapshot = solarController?.getLatestSnapshot() ?? [];
+      const matches = snapshot.filter((body) => {
+        const meta = getSolarBodyMetadata(body.id);
+        if (!q) {
+          return true;
+        }
+        return (
+          body.id.toLowerCase().includes(q) ||
+          body.name.toLowerCase().includes(q) ||
+          body.kind.toLowerCase().includes(q) ||
+          (body.parentId?.toLowerCase().includes(q) ?? false) ||
+          (meta?.summary.toLowerCase().includes(q) ?? false)
+        );
+      });
+      for (const body of matches.slice(0, 14)) {
+        const btn = createTextElement("button", "pg-card-btn");
+        btn.type = "button";
+        btn.append(
+          createTextElement("strong", undefined, body.name),
+          createTextElement(
+            "span",
+            "pg-meta-row",
+            `${body.kind.toUpperCase()} · ${formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm)} · c ${formatLightTimeSeconds(body.oneWayLightSeconds)}`,
+          ),
+        );
+        btn.addEventListener("click", () => {
+          searchOpen = false;
+          syncPanels();
+          solarController?.focusBody(body.id);
+        });
+        searchResults.append(btn);
+      }
+      if (matches.length === 0) {
+        searchResults.append(createTextElement("div", "pg-meta-row", "No matching Solar System bodies."));
+      }
+      return;
+    }
+
     const activeGraph = getActiveGraphData();
     if (!activeGraph) {
       searchResults.append(createTextElement("div", "pg-meta-row", "Loading 4D graph..."));
       return;
     }
-    const q = query.trim().toLowerCase();
     const allNodes = [...activeGraph.snapshot.groundNodes, ...activeGraph.snapshot.universalAxioms];
     const matches = allNodes.filter((n) => {
       const meta = Object.hasOwn(activeGraph.metadata, n.id) ? activeGraph.metadata[n.id] : undefined;
@@ -1771,6 +2383,7 @@ function bootGlobeApp(): void {
         searchOpen = false;
         syncPanels();
         if (
+          map &&
           typeof node.x === "number" &&
           Number.isFinite(node.x) &&
           typeof node.y === "number" &&
@@ -1807,17 +2420,128 @@ function bootGlobeApp(): void {
   }
 
   // --- Wire UI Event Listeners ---
+  btnViewSystem.addEventListener("click", () => switchViewMode("system", true));
+  btnViewEarth.addEventListener("click", () => switchViewMode("earth", true));
+
+  let activeWarpIndex = 0;
+  function applySolarWarpPreset(index: number): void {
+    const safeIdx = ((index % SOLAR_TIME_WARP_PRESETS.length) + SOLAR_TIME_WARP_PRESETS.length) % SOLAR_TIME_WARP_PRESETS.length;
+    activeWarpIndex = safeIdx;
+    const preset = SOLAR_TIME_WARP_PRESETS[safeIdx]!;
+    solarController?.setTimeWarpMultiplier(preset.multiplier);
+    btnMobileSolarWarp.textContent = preset.shortLabel;
+    for (const [id, wb] of warpButtons.entries()) {
+      const active = id === preset.id;
+      wb.setAttribute("aria-pressed", String(active));
+      wb.classList.toggle("pg-btn-active", active);
+    }
+  }
+
+  function syncSolarPlayButtons(): void {
+    const isPlaying = solarController?.isPlaying() ?? true;
+    const glyph = isPlaying ? "⏸" : "▶";
+    btnSolarPlay.textContent = glyph;
+    btnSolarPlay.setAttribute("aria-pressed", String(isPlaying));
+    btnSolarPlay.classList.toggle("pg-btn-active", isPlaying);
+    btnMobileSolarPlay.textContent = glyph;
+    btnMobileSolarPlay.setAttribute("aria-pressed", String(isPlaying));
+    btnMobileSolarPlay.classList.toggle("pg-btn-active", isPlaying);
+  }
+
+  btnSolarPlay.addEventListener("click", () => {
+    if (!solarController) return;
+    solarController.setPlaying(!solarController.isPlaying());
+    syncSolarPlayButtons();
+  });
+  btnMobileSolarPlay.addEventListener("click", () => {
+    if (!solarController) return;
+    solarController.setPlaying(!solarController.isPlaying());
+    syncSolarPlayButtons();
+  });
+
+  for (let i = 0; i < SOLAR_TIME_WARP_PRESETS.length; i += 1) {
+    const preset = SOLAR_TIME_WARP_PRESETS[i]!;
+    const wb = warpButtons.get(preset.id);
+    wb?.addEventListener("click", () => {
+      applySolarWarpPreset(i);
+      if (solarController && !solarController.isPlaying()) {
+        solarController.setPlaying(true);
+        syncSolarPlayButtons();
+      }
+    });
+  }
+  btnMobileSolarWarp.addEventListener("click", () => {
+    applySolarWarpPreset(activeWarpIndex + 1);
+  });
+
+  btnSolarNow.addEventListener("click", () => {
+    solarController?.resetToLiveNow();
+    applySolarWarpPreset(0);
+    syncSolarPlayButtons();
+  });
+
+  btnSolarScale.addEventListener("click", () => {
+    if (!solarController) return;
+    const next: SolarScaleMode = solarController.getScaleMode() === "orrery" ? "true-au" : "orrery";
+    solarController.setScaleMode(next);
+    btnSolarScale.textContent = next === "orrery" ? "Orrery" : "True AU";
+    btnSolarScale.setAttribute("aria-pressed", String(next === "true-au"));
+    updateZoomBadges();
+  });
+
+  btnSolarOrbits.addEventListener("click", () => {
+    if (!solarController) return;
+    const next = !solarController.getShowOrbits();
+    solarController.setShowOrbits(next);
+    btnSolarOrbits.setAttribute("aria-pressed", String(next));
+    btnSolarOrbits.classList.toggle("pg-btn-active", next);
+  });
+
+  solarJumpSelect.addEventListener("change", () => {
+    if (solarJumpSelect.value) {
+      solarController?.focusBody(solarJumpSelect.value);
+    }
+  });
+
+  btnSolarOverview.addEventListener("click", () => {
+    solarInspectorOpen = false;
+    solarController?.resetView();
+    solarInspectorOpen = false;
+    syncPanels();
+  });
+
+  btnSolarWeather.addEventListener("click", () => {
+    if (solarInspectorOpen && solarInspectorMode === "weather") {
+      solarInspectorOpen = false;
+      syncPanels();
+    } else {
+      renderSolarSpaceWeatherInspector();
+    }
+  });
+  btnMobileSolarWeather.addEventListener("click", () => {
+    if (solarInspectorOpen && solarInspectorMode === "weather") {
+      solarInspectorOpen = false;
+      syncPanels();
+    } else {
+      renderSolarSpaceWeatherInspector();
+    }
+  });
+  btnMobileSolarBodies.addEventListener("click", openSearchModal);
+
+  btnCloseSolarInspector.addEventListener("click", () => {
+    solarInspectorOpen = false;
+    syncPanels();
+  });
+
   btnProjection.addEventListener("click", () => {
     projectionMode = projectionMode === "globe" ? "mercator" : "globe";
     btnProjection.textContent = projectionMode === "globe" ? "3D" : "2D";
     btnProjection.setAttribute("aria-pressed", String(projectionMode === "globe"));
-    setMapProjectionSafe(map, projectionMode);
+    if (map) {
+      setMapProjectionSafe(map, projectionMode);
+    }
     updateZoomBadges();
   });
-
-  for (const bodyId of CELESTIAL_BODIES) {
-    bodyButtonMap[bodyId].addEventListener("click", () => switchCelestialBody(bodyId, true));
-  }
 
   btnBasemapDark.addEventListener("click", () => applyBasemapMode("dark"));
   btnBasemapLight.addEventListener("click", () => applyBasemapMode("light"));
@@ -1903,7 +2627,11 @@ function bootGlobeApp(): void {
     }
     utcImageryDate = valid;
     dateStatus.textContent = `UTC ${utcImageryDate}`;
-    applyBasemapMode("satellite", true);
+    if (activeView === "system") {
+      solarController?.setSimulationDate(new Date(`${valid}T12:00:00Z`));
+    } else {
+      applyBasemapMode("satellite", true);
+    }
     syncUrlHash();
     datePopoverOpen = false;
     syncPanels();
@@ -2267,7 +2995,7 @@ function bootGlobeApp(): void {
       if (searchOpen) {
         ev.preventDefault();
         closeSearchModal();
-      } else if (datePopoverOpen || axiomsOpen || detailOpen || teleopOpen) {
+      } else if (datePopoverOpen || axiomsOpen || detailOpen || teleopOpen || solarInspectorOpen) {
         ev.preventDefault();
         closeAllFloating();
         if (teleopOpen) {
@@ -2279,10 +3007,10 @@ function bootGlobeApp(): void {
     } else if (lower === "/" && !searchOpen) {
       ev.preventDefault();
       openSearchModal();
-    } else if (lower === "g" && !searchOpen) {
+    } else if (lower === "g" && !searchOpen && activeView === "earth") {
       ev.preventDefault();
       btnProjection.click();
-    } else if (lower === "t" && !searchOpen) {
+    } else if (lower === "t" && !searchOpen && activeView === "earth") {
       ev.preventDefault();
       setTeleopOpenState(!teleopOpen);
     }
@@ -2294,63 +3022,22 @@ function bootGlobeApp(): void {
     }
   });
 
-  // Map lifecycle
-  map.on("load", () => {
-    hydrateMapLayers();
-    void fetchAndRenderGraph();
-    if (isEarthOnlyTelemetryAllowed(activeBody)) {
-      for (const layerKey of initialToggleLayers) {
-        void setTelemetryLayerState(layerKey, true, false);
-      }
-    }
-  });
-
-  map.on("zoom", updateZoomBadges);
-  map.on("zoomend", () => {
-    const activeGraph = getActiveGraphData();
-    if (!activeGraph || !mapLoaded) {
-      return;
-    }
-    const nextZoom = map.getZoom();
-    if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
-      renderGraphOnMap(activeGraph);
-    }
-  });
-
-  map.on("mouseenter", "pact-4d-nodes-core", () => {
-    canvas.style.cursor = "pointer";
-  });
-  map.on("mouseleave", "pact-4d-nodes-core", () => {
-    canvas.style.cursor = "";
-  });
-
-  map.on("click", "pact-4d-nodes-core", (ev) => {
-    const activeGraph = getActiveGraphData();
-    const id = pickForegroundEpistemicFeatureId(ev.features);
-    if (!id || !activeGraph) {
-      return;
-    }
-    if (id.startsWith("cluster:")) {
-      const coords = ev.features?.[0]?.geometry?.coordinates;
-      if (Array.isArray(coords) && typeof coords[0] === "number" && typeof coords[1] === "number") {
-        map.flyTo({ center: [coords[0], coords[1]], zoom: Math.max(7, map.getZoom() + 2), duration: 500 });
-      }
-      return;
-    }
-    const found = activeGraph.snapshot.groundNodes.find((n) => n.id === id);
-    if (found) {
-      const meta = Object.hasOwn(activeGraph.metadata, id) ? activeGraph.metadata[id] : undefined;
-      showEntityDetail(found, meta);
-    }
-  });
-
   window.addEventListener("resize", () => {
     syncPanels();
-    map.resize();
+    if (activeView === "system") {
+      solarController?.resize();
+    }
+    map?.resize();
   });
 
   window.addEventListener("pagehide", () => {
     graphAbort?.abort();
+    solarAbort?.abort();
+    if (solarWeatherPollTimer !== null) {
+      window.clearInterval(solarWeatherPollTimer);
+      solarWeatherPollTimer = null;
+    }
+    solarController?.dispose();
     abortEarthTelemetryFetches();
     disconnectBridge(true);
   });
@@ -2360,6 +3047,24 @@ function bootGlobeApp(): void {
   syncPanels();
   syncTeleopUi();
   renderPovState();
+
+  if (activeView === "system") {
+    if (initialHash.utcImageryDate) {
+      solarController?.setSimulationDate(new Date(`${initialHash.utcImageryDate}T12:00:00Z`));
+    }
+    solarController?.start();
+    if (initialResolution.focusBodyId !== "sun") {
+      solarController?.focusBody(initialResolution.focusBodyId);
+    }
+    void fetchLiveSolarWeather();
+    solarWeatherPollTimer = window.setInterval(() => {
+      if (activeView === "system" && !document.hidden) {
+        void fetchLiveSolarWeather();
+      }
+    }, 300_000);
+  } else {
+    ensureEarthMapInitialized();
+  }
 }
 
 if (document.readyState === "loading") {

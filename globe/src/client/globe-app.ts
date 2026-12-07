@@ -1,21 +1,20 @@
 /**
- * Full interactive PACT Globe (4D) client for /globe:
- * - Real MapLibre GL 3D/2D globe with OpenFreeMap Dark/Light vector basemaps & NASA GIBS UTC satellite imagery.
- * - 4D epistemic nodes with dense jurisdiction pillar layout (layoutDenseJurisdictionPillar),
- *   antimeridian dependency arcs, WebGL2 custom layer (orderCustomLayerAfterBasemap + VAO restore + context recovery),
- *   Universal Axioms drawer, and T time scrubber + Live (All T).
- * - Live telemetry overlays (/api/globe/flights, energy, earth-events, satellites) with AbortController cancellation.
- * - Keyboard shortcuts & Search modal guarded by evaluateShortcutAndModalA11y (Ctrl/Meta/Alt/AltGraph/IME).
- * - Local-only Teleop Cockpit (/globe ONLY) with fail-closed E-Stop, full inbound teleop.state parsing,
- *   20 Hz Sandbox Drive loop (WASD/Arrows + D-Pad), Private Local-Frame Mode, PACT §25 hardware mandate/proof
- *   inputs + Speed/Geofence sliders (onMandateLimitEdited), Spacebar E-Stop priority, POV 220 ms error-halt
- *   reticle, and race-safe loopback WebSocket client.
+ * Unified single-canvas live 3D WebGL2 Digital Twin client for /globe, /globe/system, and /map:
+ * - ONE <canvas> rendering the entire 4D Solar System & streaming WebGL2 quadtree planetary
+ *   surfaces (Earth Dark/Light/NASA GIBS, Moon NASA LRO WAC, Mars NASA Viking/MOLA) with
+ *   ZERO mode wall, ZERO MapLibre on /globe, and continuous Float64 RTC zoom (500 m .. 210 AU).
+ * - Always-live 1x UTC clock + 4D Time Warp + live NOAA SWPC Space Weather + auto-refreshing
+ *   Earth telemetry (ADS-B flights, AEMO NEM energy, NASA EONET/USGS events, satellites, 4D graph).
+ * - Local-only Teleop Cockpit (/globe ONLY) with fail-closed E-Stop, 20 Hz Sandbox Drive loop,
+ *   Private Local-Frame Mode, PACT §25 hardware mandate/proof inputs, Spacebar E-Stop priority,
+ *   POV 220 ms error-halt reticle, and race-safe loopback WebSocket client.
  * - Strict #gv= URL hash sanitization on boot & hashchange (zero private robot coords).
  */
 import type { ProjectedNode4D } from "../ports/epistemic-graph.js";
 import type { PactAuthorizationProof } from "../ports/pact-client.js";
 import { validateExternalEntityUrl, validateLocalCameraUrl } from "../slices/security/csp-and-urls.js";
 import {
+  AU_KM,
   getSolarBodyMetadata,
   SOLAR_SYSTEM_BODIES,
   type SolarBodyMetadata,
@@ -39,29 +38,25 @@ import {
   type PovPollState,
 } from "../slices/ux/index.js";
 import {
+  getDefaultFocusDistanceKm,
+  type TwinCameraState,
+} from "./digital-twin-math.js";
+import {
+  createDigitalTwinRenderer,
+  type DigitalTwinController,
+  type DigitalTwinTelemetryState,
+  type TwinEnergyMarker,
+  type TwinEventItem,
+  type TwinFlightItem,
+  type TwinPickedFeature,
+  type TwinSatelliteItem,
+} from "./digital-twin.js";
+import {
+  buildCelestialGraphData,
   type BasemapMode,
-  buildEpistemicEdgesGeoJson,
-  buildEpistemicNodesGeoJson,
-  buildGibsTileUrl,
-  createEpistemicWebGl2CustomLayer,
-  createTextElement,
-  EARTH_SOURCE_ID,
-  EPISTEMIC_EDGES_SOURCE_ID,
-  EPISTEMIC_NODES_SOURCE_ID,
-  FLIGHTS_SOURCE_ID,
-  GIBS_LAYER_ID,
-  GIBS_SOURCE_ID,
   type GlobeGraphApiResponse,
   type GraphMetaEntry,
-  installPactDataLayers,
-  OPENFREEMAP_DARK_STYLE,
-  OPENFREEMAP_LIGHT_STYLE,
-  PACT_WEBGL2_LAYER_ID,
-  performWebGlContextLossTeardown,
-  pickForegroundEpistemicFeatureId,
-  SATELLITES_SOURCE_ID,
-  setMapProjectionSafe,
-} from "./globe-shared.js";
+} from "./map-helpers.js";
 import {
   describePactAutonomyTier,
   extractSpaceWeatherFromSolarEnvelope,
@@ -70,15 +65,11 @@ import {
   formatLightTimeSeconds,
   formatSpaceWeatherPill,
   formatUtcClockTimestamp,
-  resolveInitialGlobeView,
   resolveVisualParentId,
   SOLAR_TIME_WARP_PRESETS,
-  type GlobeViewMode,
   type SolarApiEnvelopeLike,
-  type SolarScaleMode,
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
-import { createSolarSystemRenderer, type SolarSystemController } from "./solar-system.js";
 import {
   applyInboundTeleopState,
   applyMandateLimitEdit,
@@ -102,6 +93,7 @@ import {
   type TeleopDriveInput,
   type TeleopPosture,
 } from "./teleop-state.js";
+import { isTiledSurfaceBody, type TiledBodyId } from "./tile-quadtree.js";
 
 interface TelemetryResponse {
   readonly mode: "live" | "degraded" | "reference";
@@ -119,9 +111,32 @@ const MODE_BADGE_CLASS_MAP: Readonly<Record<string, string>> = {
   reference: "pg-badge pg-badge-reference",
 };
 
+const NEM_REGION_COORDS: Readonly<Record<string, readonly [number, number]>> = {
+  QLD1: [153.0251, -27.4698],
+  NSW1: [151.2093, -33.8688],
+  VIC1: [144.9631, -37.8136],
+  SA1: [138.6007, -34.9285],
+  TAS1: [147.3272, -42.8821],
+};
+
+function createTextElement<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
 function defaultUtcImageryDate(): string {
   const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
-  return formatUtcImageryDate(twoDaysAgo) ?? "2026-12-01";
+  return formatUtcImageryDate(twoDaysAgo) ?? "2026-12-05";
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -130,18 +145,6 @@ function isEditableElement(target: EventTarget | null): boolean {
   }
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-}
-
-function parseYearFromTimeHorizon(horizon: string | null): number | null {
-  if (!horizon || horizon === "now" || horizon === "past" || horizon === "ahead") {
-    return null;
-  }
-  const match = /^(\d{4})-\d{2}-\d{2}$/.exec(horizon);
-  if (!match) {
-    return null;
-  }
-  const yr = Number(match[1]);
-  return Number.isInteger(yr) && yr >= 1850 && yr <= 2026 ? yr : null;
 }
 
 async function computeSha256Base64Url(text: string): Promise<string | null> {
@@ -157,6 +160,71 @@ async function computeSha256Base64Url(text: string): Promise<string | null> {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+function resolveInitialTwinCamera(
+  defaultBodyAttr: string | undefined,
+  hashBody: CelestialBodyId | null | undefined,
+): { readonly camera: TwinCameraState; readonly focusBodyId: string } {
+  const picked =
+    hashBody === "earth" || hashBody === "moon" || hashBody === "mars"
+      ? hashBody
+      : hashBody === "system"
+        ? "sun"
+        : defaultBodyAttr?.trim().toLowerCase() === "earth"
+          ? "earth"
+          : "sun";
+
+  if (picked === "earth") {
+    return {
+      focusBodyId: "earth",
+      camera: {
+        focusBodyId: "earth",
+        lonDeg: 135,
+        latDeg: -22,
+        distanceKm: getDefaultFocusDistanceKm("earth"),
+        tiltRad: 0.22,
+        bearingRad: 0,
+      },
+    };
+  }
+  if (picked === "moon") {
+    return {
+      focusBodyId: "moon",
+      camera: {
+        focusBodyId: "moon",
+        lonDeg: 12,
+        latDeg: 6,
+        distanceKm: getDefaultFocusDistanceKm("moon"),
+        tiltRad: 0.14,
+        bearingRad: 0,
+      },
+    };
+  }
+  if (picked === "mars") {
+    return {
+      focusBodyId: "mars",
+      camera: {
+        focusBodyId: "mars",
+        lonDeg: 75,
+        latDeg: 8,
+        distanceKm: getDefaultFocusDistanceKm("mars"),
+        tiltRad: 0.16,
+        bearingRad: 0,
+      },
+    };
+  }
+  return {
+    focusBodyId: "sun",
+    camera: {
+      focusBodyId: "sun",
+      lonDeg: -45,
+      latDeg: 34,
+      distanceKm: 20 * AU_KM,
+      tiltRad: 0,
+      bearingRad: 0,
+    },
+  };
+}
+
 function bootGlobeApp(): void {
   const rawContainer = document.getElementById("pact-globe-viewport");
   if (!rawContainer) {
@@ -165,50 +233,45 @@ function bootGlobeApp(): void {
   const container: HTMLElement = rawContainer;
 
   const initialHash = parseGlobeHash(window.location.hash);
-  const initialResolution = resolveInitialGlobeView(document.body.dataset["defaultBody"], initialHash.body);
-  let activeView: GlobeViewMode = initialResolution.viewMode;
-  let projectionMode: "globe" | "mercator" = "globe";
-  let basemapMode: BasemapMode = "dark";
-  let vectorBaseStyle: "dark" | "light" = "dark";
+  const initialSetup = resolveInitialTwinCamera(document.body.dataset["defaultBody"], initialHash.body);
+
+  let basemapMode: BasemapMode = "satellite";
   let utcImageryDate = initialHash.utcImageryDate ?? defaultUtcImageryDate();
-  let selectedJurisdiction = initialHash.jurisdiction ?? "";
-  let selectedYear: number | null = parseYearFromTimeHorizon(initialHash.timeHorizon);
+  const selectedJurisdiction = initialHash.jurisdiction ?? "";
+  let activeFocusBodyId = initialSetup.focusBodyId;
+  let nearSurfaceBody: TiledBodyId | null = isTiledSurfaceBody(activeFocusBodyId) ? activeFocusBodyId : null;
+
   let earthGraphData: GlobeGraphApiResponse | null = null;
-  let lastEarthModeBadgeText = "REFERENCE";
-  let lastEarthModeBadgeClass = "pg-badge pg-badge-reference";
-  let lastSolarModeBadgeText = "LIVE 4D";
-  let lastSolarModeBadgeClass = "pg-badge pg-badge-system";
+  let lastEnergyPayload: TelemetryResponse | null = null;
   let solarWeather: SolarSpaceWeatherSummaryLike | null = null;
-  let solarInspectorOpen = initialResolution.openInspector;
-  let solarInspectorMode: "body" | "weather" = "body";
-  let activeSolarBodyId = initialResolution.focusBodyId;
-  let detailMode: "none" | "entity" | "energy" = "none";
-  const initialToggleLayers: TelemetryLayerKey[] = initialHash.layers.filter((l): l is TelemetryLayerKey =>
+  let lastModeBadgeText = "LIVE 4D";
+  let lastModeBadgeClass = "pg-badge pg-badge-live";
+
+  const initialHashLayers = initialHash.layers.filter((l): l is TelemetryLayerKey =>
     TOGGLEABLE_LAYERS.has(l as TelemetryLayerKey),
   );
-  const activeLayers = new Set<TelemetryLayerKey>();
+  // On Earth digital twin, enable live flights + orbits + energy markers seamlessly by default (or honor hash layers)
+  const activeLayers = new Set<TelemetryLayerKey>(
+    initialHashLayers.length > 0 ? initialHashLayers : ["flights", "energy", "orbits"],
+  );
+
+  let solarInspectorOpen = false;
+  let solarInspectorMode: "body" | "weather" = "body";
   let teleopOpen = false;
   let datePopoverOpen = false;
   let axiomsOpen = false;
   let detailOpen = false;
+  let detailMode: "none" | "entity" | "energy" = "none";
   let searchOpen = false;
-  let mapLoaded = false;
-  let styleChangeSeq = 0;
-  let lastLayoutZoom = 2.1;
-  let activeCustomLayerCount = 0;
   let lastFocusedBeforeSearch: HTMLElement | null = null;
-  const webgl2LayerHandle = createEpistemicWebGl2CustomLayer();
-  let map: MapLibreMapInstance | null = null;
-  let solarAbort: AbortController | null = null;
-  let solarWeatherPollTimer: number | null = null;
 
-  function getActiveGraphData(): GlobeGraphApiResponse | null {
-    return activeView === "earth" ? earthGraphData : null;
-  }
-
-  // Per-channel fetch cancellation & sequencing (prevents stale async races)
+  // Per-channel fetch cancellation & sequencing
   let graphAbort: AbortController | null = null;
   let graphSeq = 0;
+  let solarAbort: AbortController | null = null;
+  let solarWeatherPollTimer: number | null = null;
+  let earthRefreshTimer: number | null = null;
+  let earthTelemetryLoadedOnce = false;
   const layerAbort: Record<TelemetryLayerKey, AbortController | null> = {
     flights: null,
     energy: null,
@@ -221,11 +284,6 @@ function bootGlobeApp(): void {
     earth: 0,
     orbits: 0,
   };
-
-  // Cached GeoJSON for re-hydration across Dark/Light basemap style switches
-  let cachedFlightsGeoJson: Record<string, unknown> | null = null;
-  let cachedEarthGeoJson: Record<string, unknown> | null = null;
-  let cachedSatellitesGeoJson: Record<string, unknown> | null = null;
 
   // Teleop local state (fail-closed E-Stop latched on boot; Private Local-Frame enforced)
   let teleopState: TeleopClientState = createInitialTeleopState(UNITREE_H1_REFERENCE_PROFILE);
@@ -249,20 +307,24 @@ function bootGlobeApp(): void {
     retryControlVisible: false,
   };
 
+  function getActiveGraphForBody(bodyId: string): GlobeGraphApiResponse | null {
+    if (bodyId === "moon") return buildCelestialGraphData("moon");
+    if (bodyId === "mars") return buildCelestialGraphData("mars");
+    return earthGraphData;
+  }
+
   function buildCanonicalHash(): string {
     const hashBody: CelestialBodyId =
-      activeView === "earth"
-        ? "earth"
-        : activeSolarBodyId === "moon" || activeSolarBodyId === "mars"
-          ? activeSolarBodyId
-          : "system";
+      activeFocusBodyId === "earth" || activeFocusBodyId === "moon" || activeFocusBodyId === "mars"
+        ? activeFocusBodyId
+        : "system";
     return serializeGlobeHash({
       validFlightIcao: initialHash.validFlightIcao,
       utcImageryDate,
       mode: initialHash.mode ?? "epistemic",
       jurisdiction: selectedJurisdiction || null,
       layers: [...activeLayers],
-      timeHorizon: selectedYear !== null ? `${String(selectedYear).padStart(4, "0")}-12-31` : "now",
+      timeHorizon: "now",
       body: hashBody,
     });
   }
@@ -291,81 +353,55 @@ function bootGlobeApp(): void {
     }
   });
 
-  // 0. Full-viewport 3D Solar System Orrery host container
-  const solarViewport = createTextElement("div", "pg-solar-viewport");
-  solarViewport.id = "pact-solar-viewport";
-  solarViewport.setAttribute("role", "application");
-  solarViewport.setAttribute("aria-label", "PACT System 4D live interactive 3D Solar System");
-  solarViewport.hidden = activeView !== "system";
+  // --- Unified Responsive HUD (ZERO Mode Switcher, ZERO Overlap across 1440/1040/844/390) ---
 
-  // --- Build Responsive HUD DOM ---
-  // 1. Top Brand (desktop >= 640px)
+  // 1. Top Left Brand
   const brandBar = createTextElement("header", "pg-surface pg-brand");
   brandBar.id = "hud-brand";
   brandBar.dataset["hud"] = "header-brand";
-  const brandTitle = createTextElement(
-    "span",
-    "pg-brand-title",
-    activeView === "system" ? "PACT System (4D)" : "PACT Globe · 4D",
-  );
-  const modeBadge = createTextElement(
-    "span",
-    activeView === "system" ? lastSolarModeBadgeClass : lastEarthModeBadgeClass,
-    activeView === "system" ? lastSolarModeBadgeText : lastEarthModeBadgeText,
-  );
+  const brandTitle = createTextElement("span", "pg-brand-title", "PACT System (4D)");
+  const modeBadge = createTextElement("span", lastModeBadgeClass, lastModeBadgeText);
   brandBar.append(brandTitle, modeBadge);
 
-  // 2. Top Mode Pill (desktop + mobile)
+  // 2. Top Center Unified Continuum Bar (Quick-Focus Bodies · Live Scale · Contextual Surface/Layers · Search)
   const modePill = createTextElement("nav", "pg-surface pg-mode-pill");
   modePill.id = "hud-mode-pill";
   modePill.dataset["hud"] = "top-mode-pill";
-  modePill.setAttribute("aria-label", "PACT System view switcher and layer controls");
+  modePill.setAttribute("aria-label", "PACT System 4D continuous digital twin controls");
 
-  const bodyGroup = createTextElement("div", "pg-body-group");
-  bodyGroup.id = "hud-body-switcher";
-  bodyGroup.setAttribute("role", "group");
-  bodyGroup.setAttribute("aria-label", "Solar System and Earth 4D view switcher");
+  const quickFocusGroup = createTextElement("div", "pg-body-group");
+  quickFocusGroup.id = "hud-quick-focus";
+  quickFocusGroup.setAttribute("role", "group");
+  quickFocusGroup.setAttribute("aria-label", "Fly smoothly to Solar System bodies");
 
-  const btnViewSystem = createTextElement(
-    "button",
-    activeView === "system" ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
-    "Solar System",
-  );
-  btnViewSystem.type = "button";
-  btnViewSystem.dataset["body"] = "system";
-  btnViewSystem.setAttribute("aria-pressed", String(activeView === "system"));
-
-  const btnViewEarth = createTextElement(
-    "button",
-    activeView === "earth" ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
-    "Earth 4D",
-  );
-  btnViewEarth.type = "button";
-  btnViewEarth.dataset["body"] = "earth";
-  btnViewEarth.setAttribute("aria-pressed", String(activeView === "earth"));
-
-  bodyGroup.append(btnViewSystem, btnViewEarth);
-
-  const pillDivider = createTextElement("span", "pg-pill-divider");
-  pillDivider.setAttribute("aria-hidden", "true");
-
-  // Solar System mode pill controls
-  const btnSolarScale = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orrery");
-  btnSolarScale.id = "pg-solar-scale-btn";
-  btnSolarScale.type = "button";
-  btnSolarScale.title = "Toggle Orrery vs True AU physical scale";
-  btnSolarScale.setAttribute("aria-pressed", "false");
-
-  const btnSolarOrbits = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orbits");
-  btnSolarOrbits.id = "pg-solar-orbits-btn";
-  btnSolarOrbits.type = "button";
-  btnSolarOrbits.setAttribute("aria-pressed", "true");
+  const QUICK_BODIES: readonly { readonly id: string; readonly label: string }[] = [
+    { id: "sun", label: "System" },
+    { id: "earth", label: "Earth" },
+    { id: "moon", label: "Moon" },
+    { id: "mars", label: "Mars" },
+    { id: "saturn", label: "Saturn" },
+  ];
+  const quickFocusButtons = new Map<string, HTMLButtonElement>();
+  for (const qb of QUICK_BODIES) {
+    const isInitial = qb.id === activeFocusBodyId;
+    const btn = createTextElement(
+      "button",
+      isInitial ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
+      qb.label,
+    );
+    btn.type = "button";
+    btn.dataset["body"] = qb.id === "sun" ? "system" : qb.id;
+    btn.dataset["focus"] = qb.id;
+    btn.setAttribute("aria-pressed", String(isInitial));
+    quickFocusButtons.set(qb.id, btn);
+    quickFocusGroup.append(btn);
+  }
 
   const solarJumpSelect = document.createElement("select");
   solarJumpSelect.id = "pg-solar-jump-select";
   solarJumpSelect.name = "solarFocusBody";
   solarJumpSelect.className = "pg-select pg-solar-select";
-  solarJumpSelect.setAttribute("aria-label", "Focus Solar System body");
+  solarJumpSelect.setAttribute("aria-label", "Fly to any Solar System body");
   const jumpGroups: readonly { readonly label: string; readonly kinds: readonly string[] }[] = [
     { label: "Star & Planets", kinds: ["star", "planet"] },
     { label: "Moons", kinds: ["moon"] },
@@ -376,13 +412,11 @@ function bootGlobeApp(): void {
     const optGroup = document.createElement("optgroup");
     optGroup.label = grp.label;
     for (const meta of SOLAR_SYSTEM_BODIES) {
-      if (!grp.kinds.includes(meta.kind)) {
-        continue;
-      }
+      if (!grp.kinds.includes(meta.kind)) continue;
       const opt = document.createElement("option");
       opt.value = meta.id;
       opt.textContent = meta.parentId && meta.parentId !== "sun" ? `${meta.name} (${meta.parentId})` : meta.name;
-      if (meta.id === activeSolarBodyId) {
+      if (meta.id === activeFocusBodyId) {
         opt.selected = true;
       }
       optGroup.append(opt);
@@ -390,44 +424,47 @@ function bootGlobeApp(): void {
     solarJumpSelect.append(optGroup);
   }
 
-  const solarOnlyControls: readonly HTMLElement[] = [btnSolarScale, btnSolarOrbits, solarJumpSelect];
+  const scaleReadoutPill = createTextElement("span", "pg-scale-pill", "14.0 AU");
+  scaleReadoutPill.id = "pg-scale-readout";
+  scaleReadoutPill.title = "Continuous distance / orbital altitude";
 
-  // Earth 4D mode pill controls
-  const btnProjection = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "3D");
-  btnProjection.type = "button";
-  btnProjection.setAttribute("aria-pressed", "true");
+  const pillDivider = createTextElement("span", "pg-pill-divider");
+  pillDivider.setAttribute("aria-hidden", "true");
 
-  const btnBasemapDark = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Dark");
+  // Earth basemap toggles (visible seamlessly when near Earth)
+  const btnBasemapSatellite = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Sat");
+  btnBasemapSatellite.type = "button";
+  btnBasemapSatellite.dataset["basemap"] = "satellite";
+  btnBasemapSatellite.setAttribute("aria-label", "Photorealistic Satellite and NASA GIBS imagery");
+  btnBasemapSatellite.setAttribute("aria-pressed", "true");
+
+  const btnBasemapDark = createTextElement("button", "pg-btn pg-btn-compact", "Dark");
   btnBasemapDark.type = "button";
   btnBasemapDark.dataset["basemap"] = "dark";
-  btnBasemapDark.setAttribute("aria-pressed", "true");
+  btnBasemapDark.setAttribute("aria-pressed", "false");
 
   const btnBasemapLight = createTextElement("button", "pg-btn pg-btn-compact", "Light");
   btnBasemapLight.type = "button";
   btnBasemapLight.dataset["basemap"] = "light";
   btnBasemapLight.setAttribute("aria-pressed", "false");
 
-  const btnBasemapSatellite = createTextElement("button", "pg-btn pg-btn-compact", "Satellite");
-  btnBasemapSatellite.type = "button";
-  btnBasemapSatellite.dataset["basemap"] = "satellite";
-  btnBasemapSatellite.setAttribute("aria-pressed", "false");
-
+  // Earth live telemetry layer toggles
   const btnFlights = createTextElement("button", "pg-btn pg-btn-compact", "Flights");
   btnFlights.type = "button";
-  btnFlights.setAttribute("aria-pressed", "false");
-
   const btnEnergy = createTextElement("button", "pg-btn pg-btn-compact", "NEM");
   btnEnergy.type = "button";
-  btnEnergy.setAttribute("aria-pressed", "false");
-
   const btnEarth = createTextElement("button", "pg-btn pg-btn-compact", "Events");
   btnEarth.type = "button";
-  btnEarth.setAttribute("aria-label", "Toggle Earth natural events layer");
-  btnEarth.setAttribute("aria-pressed", "false");
-
-  const btnOrbits = createTextElement("button", "pg-btn pg-btn-compact", "Orbits");
+  btnEarth.setAttribute("aria-label", "Toggle NASA EONET and USGS Earth events");
+  const btnOrbits = createTextElement("button", "pg-btn pg-btn-compact", "Sats");
   btnOrbits.type = "button";
-  btnOrbits.setAttribute("aria-pressed", "false");
+  btnOrbits.setAttribute("aria-label", "Toggle live Earth orbital satellites");
+
+  // Solar orbits toggle
+  const btnSolarOrbits = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orbits");
+  btnSolarOrbits.id = "pg-solar-orbits-btn";
+  btnSolarOrbits.type = "button";
+  btnSolarOrbits.setAttribute("aria-pressed", "true");
 
   const btnSearch = createTextElement("button", "pg-btn pg-btn-compact", "Search /");
   btnSearch.type = "button";
@@ -439,8 +476,7 @@ function bootGlobeApp(): void {
     orbits: btnOrbits,
   };
 
-  const earthOnlyControls: readonly HTMLElement[] = [
-    btnProjection,
+  const earthSurfaceControls: readonly HTMLElement[] = [
     btnBasemapDark,
     btnBasemapLight,
     btnBasemapSatellite,
@@ -451,12 +487,10 @@ function bootGlobeApp(): void {
   ];
 
   modePill.append(
-    bodyGroup,
-    pillDivider,
-    btnSolarScale,
-    btnSolarOrbits,
+    quickFocusGroup,
     solarJumpSelect,
-    btnProjection,
+    scaleReadoutPill,
+    pillDivider,
     btnBasemapDark,
     btnBasemapLight,
     btnBasemapSatellite,
@@ -464,27 +498,29 @@ function bootGlobeApp(): void {
     btnEnergy,
     btnEarth,
     btnOrbits,
+    btnSolarOrbits,
     btnSearch,
   );
 
-  // 3. Top Right Controls (desktop >= 640px)
+  // 3. Top Right: Always-Live NOAA SWPC Space Weather + Teleop Cockpit
   const topRight = createTextElement("div", "pg-surface pg-top-right");
   topRight.id = "hud-top-right";
   topRight.dataset["hud"] = "top-right-controls";
+
   const btnSolarWeather = createTextElement("button", "pg-btn pg-btn-compact pg-weather-btn");
   btnSolarWeather.id = "hud-solar-weather";
   btnSolarWeather.type = "button";
   btnSolarWeather.setAttribute("aria-label", "Live NOAA SWPC space weather status");
   const solarWeatherDot = createTextElement("span", "pg-weather-dot");
-  const solarWeatherLabel = createTextElement("span", undefined, "Kp — · Solar");
+  const solarWeatherLabel = createTextElement("span", undefined, "Kp —");
   btnSolarWeather.append(solarWeatherDot, solarWeatherLabel);
 
-  const btnTeleop = createTextElement("button", "pg-btn pg-btn-compact", "Teleop Cockpit");
+  const btnTeleop = createTextElement("button", "pg-btn pg-btn-compact", "Teleop");
   btnTeleop.type = "button";
   btnTeleop.setAttribute("aria-pressed", "false");
   topRight.append(btnSolarWeather, btnTeleop);
 
-  // 4. Bottom Left Controls (desktop >= 640px)
+  // 4. Bottom Left: Overview · Axioms · UTC Date
   const bottomLeft = createTextElement("div", "pg-surface pg-bottom-left");
   bottomLeft.id = "hud-bottom-left";
   bottomLeft.dataset["hud"] = "bottom-left-axioms-control";
@@ -499,11 +535,11 @@ function bootGlobeApp(): void {
   btnDateDesktop.setAttribute("aria-pressed", "false");
   bottomLeft.append(btnSolarOverview, btnAxioms, btnDateDesktop);
 
-  // 4b. Bottom Center 4D Solar Time Warp Dock (System mode, desktop >= 640px)
+  // 5. Bottom Center: Always-Live 4D UTC Clock & Time Warp Dock (hides when Teleop opens)
   const solarDock = createTextElement("section", "pg-surface pg-solar-dock");
   solarDock.id = "hud-solar-dock";
   solarDock.dataset["hud"] = "solar-4d-dock";
-  solarDock.setAttribute("aria-label", "4D Solar System live UTC clock and time-warp controls");
+  solarDock.setAttribute("aria-label", "4D live UTC clock and time-warp controls");
 
   const btnSolarPlay = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "⏸");
   btnSolarPlay.id = "pg-solar-play-btn";
@@ -537,72 +573,17 @@ function bootGlobeApp(): void {
 
   const solarClockText = createTextElement("span", "pg-solar-clock", formatUtcClockTimestamp(new Date()));
   solarClockText.id = "pg-solar-clock";
-
   solarDock.append(btnSolarPlay, warpGroup, btnSolarNow, solarClockText);
 
-  // 5. Bottom 4D Dock (desktop >= 640px — hides automatically when Teleop Cockpit opens!)
-  const dock4d = createTextElement("section", "pg-surface pg-4d-dock");
-  dock4d.id = "hud-4d-dock";
-  dock4d.dataset["hud"] = "epistemic-4d-dock";
-  dock4d.setAttribute("aria-label", "4D epistemic timeline and jurisdiction controls");
-
-  const dockYearLabel = createTextElement(
-    "span",
-    "pg-dock-label",
-    selectedYear !== null ? `T <= ${selectedYear}` : "Live (All T)",
-  );
-  const dockRange = document.createElement("input");
-  dockRange.id = "pg-time-range";
-  dockRange.name = "timeYear";
-  dockRange.type = "range";
-  dockRange.className = "pg-range";
-  dockRange.min = "1850";
-  dockRange.max = "2026";
-  dockRange.value = String(selectedYear ?? 2026);
-  dockRange.setAttribute("aria-label", "Epistemic timeline year cutoff");
-
-  const btnLiveReset = createTextElement(
-    "button",
-    selectedYear === null ? "pg-btn pg-btn-compact pg-btn-active" : "pg-btn pg-btn-compact",
-    "All T",
-  );
-  btnLiveReset.type = "button";
-
-  const jurSelect = document.createElement("select");
-  jurSelect.id = "pg-jurisdiction-select";
-  jurSelect.name = "jurisdiction";
-  jurSelect.className = "pg-select";
-  jurSelect.setAttribute("aria-label", "Filter by jurisdiction");
-  for (const [val, label] of [
-    ["", "All Regions"],
-    ["AU", "AU Federal"],
-    ["AU-QLD", "AU-QLD"],
-    ["AU-NSW", "AU-NSW"],
-    ["EU", "EU"],
-    ["NZ", "NZ"],
-    ["US", "US"],
-    ["INTL", "INTL"],
-    ["UNIVERSAL", "Universal"],
-  ] as const) {
-    const opt = document.createElement("option");
-    opt.value = val;
-    opt.textContent = label;
-    if (val === selectedJurisdiction) {
-      opt.selected = true;
-    }
-    jurSelect.append(opt);
-  }
-  dock4d.append(dockYearLabel, dockRange, btnLiveReset, jurSelect);
-
-  // 6. Bottom Right Zoom Badge (desktop >= 640px)
+  // 6. Bottom Right Scale & Attribution Badge
   const zoomBadge = createTextElement("div", "pg-surface pg-zoom-badge");
   zoomBadge.id = "hud-zoom-badge";
   zoomBadge.dataset["hud"] = "zoom-badge";
-  const zoomText = createTextElement("span", undefined, "z2.1");
+  const zoomText = createTextElement("span", undefined, "14.0 AU");
   const projText = createTextElement("span", undefined, "3D");
   zoomBadge.append(zoomText, projText);
 
-  // 7. Mobile Utility Bar & Compact Zoom Badge (< 640px)
+  // 7. Mobile Utility Bar & Compact Scale Badge (< 640px)
   const mobileBar = createTextElement("div", "pg-surface pg-mobile-bar");
   mobileBar.id = "hud-mobile-bar";
   mobileBar.dataset["hud"] = "mobile-utility-bar";
@@ -611,37 +592,27 @@ function bootGlobeApp(): void {
   btnMobileSolarPlay.setAttribute("aria-label", "Pause or resume orbital simulation");
   const btnMobileSolarWarp = createTextElement("button", "pg-btn", "1×");
   btnMobileSolarWarp.type = "button";
-  btnMobileSolarWarp.setAttribute("aria-label", "Cycle solar time-warp speed");
+  btnMobileSolarWarp.setAttribute("aria-label", "Cycle time-warp speed");
   const btnMobileSolarWeather = createTextElement("button", "pg-btn", "☀ Kp");
   btnMobileSolarWeather.type = "button";
   btnMobileSolarWeather.setAttribute("aria-label", "Open live space weather");
-  const btnMobileSolarBodies = createTextElement("button", "pg-btn", "Bodies");
-  btnMobileSolarBodies.type = "button";
-
-  const btnMobileAxioms = createTextElement("button", "pg-btn", "Axioms");
-  btnMobileAxioms.type = "button";
-  const btnMobileDate = createTextElement("button", "pg-btn", "UTC Date");
-  btnMobileDate.type = "button";
-  const btnMobileSearch = createTextElement("button", "pg-btn", "Search");
-  btnMobileSearch.type = "button";
+  const btnMobileOverview = createTextElement("button", "pg-btn", "System");
+  btnMobileOverview.type = "button";
   const btnMobileTeleop = createTextElement("button", "pg-btn", "Teleop");
   btnMobileTeleop.type = "button";
   mobileBar.append(
     btnMobileSolarPlay,
     btnMobileSolarWarp,
     btnMobileSolarWeather,
-    btnMobileSolarBodies,
-    btnMobileAxioms,
-    btnMobileDate,
-    btnMobileSearch,
+    btnMobileOverview,
     btnMobileTeleop,
   );
 
-  const mobileZoom = createTextElement("div", "pg-surface pg-mobile-zoom", "1.0×");
+  const mobileZoom = createTextElement("div", "pg-surface pg-mobile-zoom", "14 AU");
   mobileZoom.id = "hud-mobile-zoom";
   mobileZoom.dataset["hud"] = "compact-zoom-badge";
 
-  // 7b. Solar System Body & Space Weather Inspector Drawer
+  // 8. Body & Space Weather Inspector Drawer (right)
   const solarInspector = createTextElement("aside", "pg-surface pg-solar-inspector");
   solarInspector.id = "hud-solar-inspector";
   solarInspector.dataset["hud"] = "solar-body-inspector";
@@ -658,14 +629,14 @@ function bootGlobeApp(): void {
   const solarInspectorBody = createTextElement("div", "pg-drawer-body");
   solarInspector.append(solarInspectorHead, solarInspectorBody);
 
-  // 8. Imagery Date Popover (bounded strictly above bottom bar & attribution)
+  // 9. Imagery / Epoch Date Popover
   const datePopover = createTextElement("section", "pg-surface pg-date-popover");
   datePopover.id = "hud-date-popover";
   datePopover.dataset["hud"] = "imagery-date-popover";
-  datePopover.setAttribute("aria-label", "UTC satellite imagery date");
+  datePopover.setAttribute("aria-label", "UTC date for NASA GIBS imagery and Solar System epoch");
   datePopover.hidden = true;
   const datePopHead = createTextElement("div", "pg-meta-row");
-  const datePopTitle = createTextElement("strong", undefined, "NASA GIBS UTC Date (gd)");
+  const datePopTitle = createTextElement("strong", undefined, "UTC Epoch & Satellite Date (gd)");
   const btnCloseDate = createTextElement("button", "pg-btn pg-btn-compact", "Close");
   btnCloseDate.type = "button";
   datePopHead.append(datePopTitle, btnCloseDate);
@@ -675,13 +646,13 @@ function bootGlobeApp(): void {
   dateInput.type = "date";
   dateInput.className = "pg-input";
   dateInput.value = utcImageryDate;
-  dateInput.setAttribute("aria-label", "UTC imagery date YYYY-MM-DD");
+  dateInput.setAttribute("aria-label", "UTC date YYYY-MM-DD");
   const dateStatus = createTextElement("div", "pg-meta-row", `UTC ${utcImageryDate}`);
-  const btnApplyDate = createTextElement("button", "pg-btn", "Apply Satellite Date");
+  const btnApplyDate = createTextElement("button", "pg-btn", "Apply UTC Date");
   btnApplyDate.type = "button";
   datePopover.append(datePopHead, dateInput, dateStatus, btnApplyDate);
 
-  // 9. Universal Axioms Drawer
+  // 10. Universal Axioms Drawer
   const axiomsDrawer = createTextElement("aside", "pg-surface pg-drawer-left");
   axiomsDrawer.id = "hud-axioms-drawer";
   axiomsDrawer.dataset["hud"] = "universal-axioms-drawer";
@@ -695,7 +666,7 @@ function bootGlobeApp(): void {
   const axiomsBody = createTextElement("div", "pg-drawer-body");
   axiomsDrawer.append(axiomsHead, axiomsBody);
 
-  // 10. Entity Detail & Telemetry Drawer
+  // 11. Entity Detail & NEM Energy Drawer
   const detailDrawer = createTextElement("aside", "pg-surface pg-drawer-left");
   detailDrawer.id = "hud-detail-drawer";
   detailDrawer.dataset["hud"] = "entity-detail-drawer";
@@ -709,7 +680,7 @@ function bootGlobeApp(): void {
   const detailBody = createTextElement("div", "pg-drawer-body");
   detailDrawer.append(detailHead, detailBody);
 
-  // 11. Local Teleop Cockpit (/globe ONLY)
+  // 12. Local Teleop Cockpit (/globe ONLY)
   const teleopDrawer = createTextElement("aside", "pg-surface pg-drawer-right");
   teleopDrawer.id = "hud-teleop-cockpit";
   teleopDrawer.dataset["hud"] = "teleop-cockpit";
@@ -721,10 +692,8 @@ function bootGlobeApp(): void {
   const btnCloseTeleop = createTextElement("button", "pg-btn pg-btn-compact", "Close");
   btnCloseTeleop.type = "button";
   teleopHead.append(teleopTitle, btnCloseTeleop);
-
   const teleopBody = createTextElement("div", "pg-drawer-body");
 
-  // 11a. Status & Embodiment Profile Card
   const teleopStatusCard = createTextElement("div", "pg-card");
   const teleopModeRow = createTextElement("div", "pg-meta-row");
   const teleopModeBadge = createTextElement("span", "pg-badge pg-badge-estop", "SANDBOX");
@@ -754,7 +723,6 @@ function bootGlobeApp(): void {
   telemetryReadout.id = "pg-teleop-telemetry";
   teleopStatusCard.append(teleopModeRow, embodimentSelect, telemetryReadout);
 
-  // 11b. Fail-Closed E-Stop Card
   const estopCard = createTextElement("div", "pg-card");
   const estopRow = createTextElement("div", "pg-meta-row");
   const btnEstop = createTextElement("button", "pg-btn pg-btn-danger", "E-STOP (Space)");
@@ -773,40 +741,33 @@ function bootGlobeApp(): void {
   estopStatus.id = "pg-estop-status";
   estopCard.append(estopRow, estopStatus);
 
-  // 11c. Sandbox Drive Controls (WASD/Arrows + Clickable D-Pad + 20 Hz heartbeat)
   const driveCard = createTextElement("div", "pg-card");
   const driveHeader = createTextElement("div", "pg-meta-row", "Drive Controls (WASD / Arrows / D-Pad · 20 Hz)");
   const dpadGrid = createTextElement("div", "pg-dpad-grid");
-
   const dpadSpacer1 = createTextElement("span", "pg-dpad-spacer", ".");
   const btnDriveFwd = createTextElement("button", "pg-btn pg-btn-compact", "▲");
   btnDriveFwd.type = "button";
   btnDriveFwd.id = "pg-dpad-fwd";
   btnDriveFwd.setAttribute("aria-label", "Drive forward");
   const dpadSpacer2 = createTextElement("span", "pg-dpad-spacer", ".");
-
   const btnDriveLeft = createTextElement("button", "pg-btn pg-btn-compact", "◀");
   btnDriveLeft.type = "button";
   btnDriveLeft.id = "pg-dpad-left";
   btnDriveLeft.setAttribute("aria-label", "Turn left");
-
   const btnDriveStop = createTextElement("button", "pg-btn pg-btn-compact", "■");
   btnDriveStop.type = "button";
   btnDriveStop.id = "pg-dpad-stop";
   btnDriveStop.setAttribute("aria-label", "Zero drive velocity");
-
   const btnDriveRight = createTextElement("button", "pg-btn pg-btn-compact", "▶");
   btnDriveRight.type = "button";
   btnDriveRight.id = "pg-dpad-right";
   btnDriveRight.setAttribute("aria-label", "Turn right");
-
   const dpadSpacer3 = createTextElement("span", "pg-dpad-spacer", ".");
   const btnDriveRev = createTextElement("button", "pg-btn pg-btn-compact", "▼");
   btnDriveRev.type = "button";
   btnDriveRev.id = "pg-dpad-rev";
   btnDriveRev.setAttribute("aria-label", "Drive reverse");
   const dpadSpacer4 = createTextElement("span", "pg-dpad-spacer", ".");
-
   dpadGrid.append(
     dpadSpacer1,
     btnDriveFwd,
@@ -832,7 +793,6 @@ function bootGlobeApp(): void {
   }
   driveCard.append(driveHeader, dpadGrid, postureRow);
 
-  // 11d. Speed & Geofence Limits + PACT §25 Hardware Mandate/Proof Controls
   const mandateCard = createTextElement("div", "pg-card");
   const speedSliderRow = createTextElement("div", "pg-slider-row");
   const speedSliderLabel = createTextElement(
@@ -903,7 +863,6 @@ function bootGlobeApp(): void {
     "PACT §25 Hardware Gate: locked (valid signed mandate proof required)",
   );
   hwGateMsg.id = "pg-hw-gate-msg";
-
   mandateCard.append(
     speedSliderRow,
     fenceSliderRow,
@@ -914,7 +873,6 @@ function bootGlobeApp(): void {
     hwGateMsg,
   );
 
-  // 11e. Loopback POV Camera Card
   const povCard = createTextElement("div", "pg-card");
   const povLabel = createTextElement("div", "pg-meta-row", "Loopback POV Camera (127.0.0.1 only)");
   const povBox = createTextElement("div", "pg-pov-box");
@@ -931,7 +889,6 @@ function bootGlobeApp(): void {
   povBox.append(povImg, povReticle);
   povCard.append(povLabel, povBox);
 
-  // 11f. Loopback Bridge Connection Card
   const bridgeCard = createTextElement("div", "pg-card");
   const bridgeTokenInput = document.createElement("input");
   bridgeTokenInput.id = "pg-bridge-token";
@@ -950,7 +907,7 @@ function bootGlobeApp(): void {
   teleopBody.append(teleopStatusCard, estopCard, driveCard, mandateCard, povCard, bridgeCard);
   teleopDrawer.append(teleopHead, teleopBody);
 
-  // 12. Accessible Search Modal (role="dialog", aria-modal="true", focus trap, Escape dismissal)
+  // 13. Accessible Search Modal (searches ALL 25 Solar System bodies AND Earth/Moon/Mars 4D records!)
   const modalBackdrop = createTextElement("div", "pg-modal-backdrop");
   modalBackdrop.id = "hud-search-backdrop";
   modalBackdrop.hidden = true;
@@ -962,7 +919,7 @@ function bootGlobeApp(): void {
   searchModal.setAttribute("aria-labelledby", "pg-search-modal-title");
 
   const searchHead = createTextElement("div", "pg-drawer-head");
-  const searchTitle = createTextElement("h2", "pg-drawer-title", "Search PACT Globe (4D)");
+  const searchTitle = createTextElement("h2", "pg-drawer-title", "Search PACT System (4D)");
   searchTitle.id = "pg-search-modal-title";
   const btnCloseSearch = createTextElement("button", "pg-btn pg-btn-compact", "Close (Esc)");
   btnCloseSearch.type = "button";
@@ -974,21 +931,19 @@ function bootGlobeApp(): void {
   searchInput.name = "searchQuery";
   searchInput.type = "search";
   searchInput.className = "pg-input";
-  searchInput.placeholder = "Search statutes, standards, axioms, jurisdictions...";
-  searchInput.setAttribute("aria-label", "Search 4D epistemic nodes");
+  searchInput.placeholder = "Search planets, moons, Voyager 1, craters, statutes, axioms...";
+  searchInput.setAttribute("aria-label", "Search Solar System bodies and 4D records");
   const searchResults = createTextElement("div", "pg-modal-results");
   searchInputWrap.append(searchInput);
   searchModal.append(searchHead, searchInputWrap, searchResults);
   modalBackdrop.append(searchModal);
 
   document.body.append(
-    solarViewport,
     brandBar,
     modePill,
     topRight,
     bottomLeft,
     solarDock,
-    dock4d,
     zoomBadge,
     mobileBar,
     mobileZoom,
@@ -1000,7 +955,7 @@ function bootGlobeApp(): void {
     modalBackdrop,
   );
 
-  // --- Panel visibility coordinator (guarantees zero overlap across viewports) ---
+  // --- UI Synchronization ---
   function syncSpaceWeatherUi(): void {
     const formatted = formatSpaceWeatherPill(solarWeather);
     solarWeatherLabel.textContent = formatted.compactText;
@@ -1017,77 +972,76 @@ function bootGlobeApp(): void {
         : "☀ Kp";
   }
 
-  function syncBodyUi(): void {
-    const isSystem = activeView === "system";
-    const isEarth = !isSystem;
-    document.body.dataset["body"] = isSystem ? "system" : "earth";
-    solarViewport.hidden = !isSystem;
+  function syncLayerButtons(): void {
+    for (const key of ["flights", "energy", "earth", "orbits"] as const) {
+      const btn = layerButtonMap[key];
+      const on = activeLayers.has(key);
+      btn.setAttribute("aria-pressed", String(on));
+      btn.classList.toggle("pg-btn-active", on);
+    }
+  }
 
-    brandTitle.textContent = isSystem ? "PACT System (4D)" : "PACT Globe · 4D";
-    if (isSystem) {
-      modeBadge.textContent = lastSolarModeBadgeText;
-      modeBadge.className = lastSolarModeBadgeClass;
-      searchInput.placeholder = "Search Sun, planets, moons, Voyager 1, JWST...";
-      searchTitle.textContent = "Search PACT System (4D)";
-      datePopTitle.textContent = "Solar System UTC Epoch (gd)";
-      btnApplyDate.textContent = "Jump to UTC Date";
-    } else {
-      modeBadge.textContent = lastEarthModeBadgeText;
-      modeBadge.className = lastEarthModeBadgeClass;
-      searchInput.placeholder = "Search statutes, standards, axioms, jurisdictions...";
-      searchTitle.textContent = "Search PACT Globe (4D)";
-      datePopTitle.textContent = "NASA GIBS UTC Date (gd)";
-      btnApplyDate.textContent = "Apply Satellite Date";
+  function syncBasemapButtons(): void {
+    const modes: readonly [BasemapMode, HTMLButtonElement][] = [
+      ["dark", btnBasemapDark],
+      ["light", btnBasemapLight],
+      ["satellite", btnBasemapSatellite],
+    ];
+    for (const [m, btn] of modes) {
+      const active = basemapMode === m;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("pg-btn-active", active);
+    }
+    document.body.dataset["basemap"] = basemapMode;
+  }
+
+  function syncContextualHud(): void {
+    const isNearEarth = nearSurfaceBody === "earth";
+    document.body.dataset["body"] = nearSurfaceBody ?? (activeFocusBodyId === "sun" ? "system" : activeFocusBodyId);
+
+    for (const [id, btn] of quickFocusButtons.entries()) {
+      const active = activeFocusBodyId === id;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("pg-btn-active", active);
+    }
+    if (solarJumpSelect.value !== activeFocusBodyId) {
+      solarJumpSelect.value = activeFocusBodyId;
     }
 
-    btnViewSystem.setAttribute("aria-pressed", String(isSystem));
-    btnViewSystem.classList.toggle("pg-btn-active", isSystem);
-    btnViewEarth.setAttribute("aria-pressed", String(isEarth));
-    btnViewEarth.classList.toggle("pg-btn-active", isEarth);
-
-    for (const ctrl of solarOnlyControls) {
-      ctrl.hidden = !isSystem;
+    for (const ctrl of earthSurfaceControls) {
+      ctrl.hidden = !isNearEarth;
     }
-    for (const ctrl of earthOnlyControls) {
-      ctrl.hidden = !isEarth;
-    }
-    btnSolarWeather.hidden = !isSystem;
-    btnTeleop.hidden = !isEarth;
-    btnSolarOverview.hidden = !isSystem;
-    btnAxioms.hidden = !isEarth;
-    btnDateDesktop.hidden = false;
+    btnSolarOrbits.hidden = isNearEarth;
 
-    btnMobileSolarPlay.hidden = !isSystem;
-    btnMobileSolarWarp.hidden = !isSystem;
-    btnMobileSolarWeather.hidden = !isSystem;
-    btnMobileSolarBodies.hidden = !isSystem;
-    btnMobileAxioms.hidden = !isEarth;
-    btnMobileDate.hidden = !isEarth;
-    btnMobileSearch.hidden = !isEarth;
-    btnMobileTeleop.hidden = !isEarth;
+    modeBadge.textContent = lastModeBadgeText;
+    modeBadge.className = lastModeBadgeClass;
+
+    const activeGraph = getActiveGraphForBody(nearSurfaceBody ?? "earth");
+    const axiomCount = activeGraph?.snapshot.universalAxioms.length ?? 0;
+    btnAxioms.textContent = `Axioms (${axiomCount})`;
+    if (activeGraph) {
+      renderAxiomsList(activeGraph.snapshot.universalAxioms, activeGraph.metadata);
+    }
 
     syncSpaceWeatherUi();
+    syncLayerButtons();
+    syncBasemapButtons();
   }
 
   function syncPanels(): void {
     const isNarrow = window.innerWidth < 1120;
-    const isSystem = activeView === "system";
-    const isEarth = !isSystem;
-    // REQ-PG-UX-001: 4D dock hides automatically whenever Teleop Cockpit opens (or in System mode)!
-    dock4d.hidden = teleopOpen || !isEarth;
-    solarDock.hidden = !isSystem;
-    teleopDrawer.hidden = !teleopOpen || !isEarth;
+    // REQ-PG-UX-001: bottom dock hides automatically whenever Teleop Cockpit opens!
+    solarDock.hidden = teleopOpen;
+    teleopDrawer.hidden = !teleopOpen;
     datePopover.hidden = !datePopoverOpen;
-    axiomsDrawer.hidden = !axiomsOpen || !isEarth || (isNarrow && (teleopOpen || datePopoverOpen));
-    detailDrawer.hidden = !detailOpen || !isEarth || (isNarrow && (teleopOpen || datePopoverOpen));
-    solarInspector.hidden = !solarInspectorOpen || !isSystem || (isNarrow && datePopoverOpen);
+    axiomsDrawer.hidden = !axiomsOpen || (isNarrow && (teleopOpen || datePopoverOpen));
+    detailDrawer.hidden = !detailOpen || (isNarrow && (teleopOpen || datePopoverOpen));
+    solarInspector.hidden = !solarInspectorOpen || teleopOpen || (isNarrow && datePopoverOpen);
     modalBackdrop.hidden = !searchOpen;
 
     btnTeleop.setAttribute("aria-pressed", String(teleopOpen));
     btnAxioms.setAttribute("aria-pressed", String(axiomsOpen));
     btnDateDesktop.setAttribute("aria-pressed", String(datePopoverOpen));
-    btnMobileAxioms.setAttribute("aria-pressed", String(axiomsOpen));
-    btnMobileDate.setAttribute("aria-pressed", String(datePopoverOpen));
     btnMobileTeleop.setAttribute("aria-pressed", String(teleopOpen));
   }
 
@@ -1099,7 +1053,7 @@ function bootGlobeApp(): void {
     solarInspectorOpen = false;
   }
 
-  // --- POV Camera polling state machine (REQ-PG-UX-003, REQ-PG-XSEC-003) ---
+  // --- POV & Teleop Timers ---
   function stopPovTimer(): void {
     if (povTimer !== null) {
       window.clearInterval(povTimer);
@@ -1124,16 +1078,6 @@ function bootGlobeApp(): void {
   function clearActiveDriveInputs(): void {
     heldDriveKeys.clear();
     dpadInput = { forward: 0, strafe: 0, yaw: 0 };
-  }
-
-  function countActiveTimers(): number {
-    return (povTimer !== null ? 1 : 0) + (driveHeartbeatTimer !== null ? 1 : 0) + (releasePendingTimer !== null ? 1 : 0);
-  }
-
-  function stopAllClientTimers(): void {
-    stopPovTimer();
-    stopDriveHeartbeat();
-    clearReleasePendingTimer();
   }
 
   function renderPovState(): void {
@@ -1185,17 +1129,14 @@ function bootGlobeApp(): void {
 
   povImg.addEventListener("error", () => {
     const failedUrl = povImg.dataset["povUrl"] ?? "";
-    if (!failedUrl) {
-      return;
+    if (failedUrl) {
+      applyPovState(stepPovCameraPollState(povState, { type: "error", cameraUrl: failedUrl }));
     }
-    applyPovState(stepPovCameraPollState(povState, { type: "error", cameraUrl: failedUrl }));
   });
-
   btnPovRetry.addEventListener("click", () => {
     applyPovState(stepPovCameraPollState(povState, { type: "retry" }));
   });
 
-  // --- Teleop UI & 20 Hz Drive Loop ---
   function sendWireFrame(frame: unknown): boolean {
     if (!teleopWs || closingSockets.has(teleopWs) || teleopWs.readyState !== WebSocket.OPEN) {
       return false;
@@ -1212,21 +1153,12 @@ function bootGlobeApp(): void {
     let forward: -1 | 0 | 1 = dpadInput.forward;
     let strafe: -1 | 0 | 1 = dpadInput.strafe;
     let yaw: -1 | 0 | 1 = dpadInput.yaw;
-    if (heldDriveKeys.has("KeyW") || heldDriveKeys.has("ArrowUp")) {
-      forward = 1;
-    } else if (heldDriveKeys.has("KeyS") || heldDriveKeys.has("ArrowDown")) {
-      forward = -1;
-    }
-    if (heldDriveKeys.has("KeyA") || heldDriveKeys.has("ArrowLeft")) {
-      yaw = 1;
-    } else if (heldDriveKeys.has("KeyD") || heldDriveKeys.has("ArrowRight")) {
-      yaw = -1;
-    }
-    if (heldDriveKeys.has("KeyQ")) {
-      strafe = 1;
-    } else if (heldDriveKeys.has("KeyE")) {
-      strafe = -1;
-    }
+    if (heldDriveKeys.has("KeyW") || heldDriveKeys.has("ArrowUp")) forward = 1;
+    else if (heldDriveKeys.has("KeyS") || heldDriveKeys.has("ArrowDown")) forward = -1;
+    if (heldDriveKeys.has("KeyA") || heldDriveKeys.has("ArrowLeft")) yaw = 1;
+    else if (heldDriveKeys.has("KeyD") || heldDriveKeys.has("ArrowRight")) yaw = -1;
+    if (heldDriveKeys.has("KeyQ")) strafe = 1;
+    else if (heldDriveKeys.has("KeyE")) strafe = -1;
     return { forward, strafe, yaw, posture: selectedPosture };
   }
 
@@ -1239,7 +1171,6 @@ function bootGlobeApp(): void {
     embodimentSelect.disabled = modeLocked;
     btnTryHw.disabled = modeLocked;
     bridgeTokenInput.disabled = modeLocked;
-
     for (const btn of [btnDriveFwd, btnDriveRev, btnDriveLeft, btnDriveRight, btnDriveStop]) {
       btn.disabled = !driveEnabled;
     }
@@ -1265,6 +1196,12 @@ function bootGlobeApp(): void {
     telemetryReadout.textContent = `Robot: ${teleopState.robotId} · Pos: ${teleopState.lat.toFixed(4)}, ${teleopState.lon.toFixed(4)} · Vel: ${teleopState.vx.toFixed(2)} m/s`;
     attestedCheckbox.checked = teleopState.mandate.humanAttested;
 
+    twinController?.setTeleopMarker({
+      lon: teleopState.lon,
+      lat: teleopState.lat,
+      visible: teleopOpen,
+    });
+
     if (driveEnabled && driveHeartbeatTimer === null) {
       startDriveHeartbeat();
     } else if (!driveEnabled && driveHeartbeatTimer !== null) {
@@ -1274,9 +1211,7 @@ function bootGlobeApp(): void {
 
   function startDriveHeartbeat(): void {
     stopDriveHeartbeat();
-    if (!canSendDriveHeartbeat(teleopState)) {
-      return;
-    }
+    if (!canSendDriveHeartbeat(teleopState)) return;
     const tickDrive = (): void => {
       if (!canSendDriveHeartbeat(teleopState) || document.hidden) {
         stopDriveHeartbeat();
@@ -1318,15 +1253,12 @@ function bootGlobeApp(): void {
     });
     teleopState = transition.state;
     if (teleopWs && !closingSockets.has(teleopWs)) {
-      // REQ-PG-TELEOP-007: preserve wsRef intact across ws.close() while ignoring late frames until onclose
       const wsToClose = teleopWs;
       closingSockets.add(wsToClose);
       try {
         wsToClose.close();
       } catch {
-        if (teleopWs === wsToClose) {
-          teleopWs = null;
-        }
+        if (teleopWs === wsToClose) teleopWs = null;
       }
     }
     bridgeStatus.textContent = "Bridge: ws://127.0.0.1:8765 (disconnected)";
@@ -1334,210 +1266,7 @@ function bootGlobeApp(): void {
     syncTeleopUi();
   }
 
-  // --- Lazy MapLibre GL Initialization (Earth 4D mode only; zero external tile traffic in Solar System mode) ---
-  function abortEarthTelemetryFetches(): void {
-    for (const key of ["flights", "energy", "earth", "orbits"] as const) {
-      layerAbort[key]?.abort();
-      layerAbort[key] = null;
-      layerSeq[key] += 1;
-    }
-  }
-
-  function applyVisibleTelemetryLayers(): void {
-    const activeMap = map;
-    if (!activeMap || activeView !== "earth") {
-      return;
-    }
-    if (activeMap.getLayer("pact-live-flights-layer")) {
-      activeMap.setLayoutProperty("pact-live-flights-layer", "visibility", activeLayers.has("flights") ? "visible" : "none");
-      if (cachedFlightsGeoJson) {
-        activeMap.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
-      }
-    }
-    if (activeMap.getLayer("pact-live-earth-layer")) {
-      activeMap.setLayoutProperty("pact-live-earth-layer", "visibility", activeLayers.has("earth") ? "visible" : "none");
-      if (cachedEarthGeoJson) {
-        activeMap.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
-      }
-    }
-    for (const lid of ["pact-ref-satellites-track", "pact-ref-satellites-pos"]) {
-      if (activeMap.getLayer(lid)) {
-        activeMap.setLayoutProperty(lid, "visibility", activeLayers.has("orbits") ? "visible" : "none");
-      }
-    }
-    if (cachedSatellitesGeoJson) {
-      activeMap.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
-    }
-  }
-
-  function hydrateMapLayers(): void {
-    const activeMap = map;
-    if (!activeMap) {
-      return;
-    }
-    mapLoaded = true;
-    setMapProjectionSafe(activeMap, projectionMode);
-    activeCustomLayerCount = installPactDataLayers(
-      activeMap,
-      basemapMode === "satellite",
-      utcImageryDate,
-      webgl2LayerHandle.layer,
-      true,
-    );
-    applyVisibleTelemetryLayers();
-    const activeGraph = getActiveGraphData();
-    if (activeGraph) {
-      renderGraphOnMap(activeGraph);
-    }
-    updateZoomBadges();
-  }
-
-  function loadStyleWithHydration(styleSpec: string | Record<string, unknown>, onReady?: () => void): void {
-    const activeMap = map;
-    if (!activeMap) {
-      return;
-    }
-    const mySeq = ++styleChangeSeq;
-    mapLoaded = false;
-    activeMap.once("style.load", () => {
-      if (mySeq !== styleChangeSeq) {
-        return;
-      }
-      hydrateMapLayers();
-      onReady?.();
-    });
-    activeMap.setStyle(styleSpec, { diff: false });
-  }
-
-  function ensureEarthMapInitialized(): MapLibreMapInstance | null {
-    if (map) {
-      return map;
-    }
-    const maplibregl = window.maplibregl;
-    if (!maplibregl) {
-      return null;
-    }
-    maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
-    const created = new maplibregl.Map({
-      container,
-      style: vectorBaseStyle === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE,
-      center: [135, -24],
-      zoom: 2.1,
-      pitch: 22,
-      bearing: 0,
-      attributionControl: { compact: true },
-    });
-    map = created;
-
-    const mapCanvas = created.getCanvas();
-    mapCanvas.addEventListener("webglcontextlost", (ev) => {
-      ev.preventDefault();
-      mapLoaded = false;
-      performWebGlContextLossTeardown(
-        created,
-        PACT_WEBGL2_LAYER_ID,
-        activeCustomLayerCount,
-        countActiveTimers(),
-        stopAllClientTimers,
-      );
-      activeCustomLayerCount = 0;
-    });
-    mapCanvas.addEventListener("webglcontextrestored", () => {
-      hydrateMapLayers();
-      renderPovState();
-      syncTeleopUi();
-    });
-
-    created.on("load", () => {
-      hydrateMapLayers();
-      void fetchAndRenderGraph();
-      if (activeView === "earth") {
-        for (const layerKey of initialToggleLayers) {
-          void setTelemetryLayerState(layerKey, true, false);
-        }
-      }
-    });
-
-    created.on("zoom", updateZoomBadges);
-    created.on("zoomend", () => {
-      const activeGraph = getActiveGraphData();
-      if (!activeGraph || !mapLoaded) {
-        return;
-      }
-      const nextZoom = created.getZoom();
-      if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
-        renderGraphOnMap(activeGraph);
-      }
-    });
-
-    created.on("mouseenter", "pact-4d-nodes-core", () => {
-      mapCanvas.style.cursor = "pointer";
-    });
-    created.on("mouseleave", "pact-4d-nodes-core", () => {
-      mapCanvas.style.cursor = "";
-    });
-
-    created.on("click", "pact-4d-nodes-core", (ev) => {
-      const activeGraph = getActiveGraphData();
-      const id = pickForegroundEpistemicFeatureId(ev.features);
-      if (!id || !activeGraph) {
-        return;
-      }
-      if (id.startsWith("cluster:")) {
-        const coords = ev.features?.[0]?.geometry?.coordinates;
-        if (Array.isArray(coords) && typeof coords[0] === "number" && typeof coords[1] === "number") {
-          created.flyTo({ center: [coords[0], coords[1]], zoom: Math.max(7, created.getZoom() + 2), duration: 500 });
-        }
-        return;
-      }
-      const found = activeGraph.snapshot.groundNodes.find((n) => n.id === id);
-      if (found) {
-        const meta = Object.hasOwn(activeGraph.metadata, id) ? activeGraph.metadata[id] : undefined;
-        showEntityDetail(found, meta);
-      }
-    });
-
-    return created;
-  }
-
-  function updateZoomBadges(): void {
-    if (activeView === "system") {
-      const zoomVal = solarController ? solarController.getCameraZoom() : 1.0;
-      const scaleTag = solarController && solarController.getScaleMode() === "true-au" ? "AU" : "ORR";
-      const zFmt = `${zoomVal.toFixed(1)}×`;
-      zoomText.textContent = zFmt;
-      projText.textContent = scaleTag;
-      mobileZoom.textContent = zFmt;
-      return;
-    }
-    const z = map ? map.getZoom().toFixed(1) : "2.1";
-    zoomText.textContent = `z${z}`;
-    projText.textContent = projectionMode === "globe" ? "3D" : "2D";
-    mobileZoom.textContent = `z${z}`;
-  }
-
-  function renderGraphOnMap(data: GlobeGraphApiResponse): void {
-    const activeMap = map;
-    if (!activeMap) {
-      return;
-    }
-    const zoom = activeMap.getZoom();
-    lastLayoutZoom = zoom;
-    const nodesSrc = activeMap.getSource(EPISTEMIC_NODES_SOURCE_ID);
-    const edgesSrc = activeMap.getSource(EPISTEMIC_EDGES_SOURCE_ID);
-    if (nodesSrc) {
-      nodesSrc.setData(buildEpistemicNodesGeoJson(data.snapshot.groundNodes, data.metadata, zoom));
-    }
-    if (edgesSrc) {
-      edgesSrc.setData(buildEpistemicEdgesGeoJson(data.snapshot.groundNodes, data.edges, zoom));
-    }
-    webgl2LayerHandle.setNodes(data.snapshot.groundNodes, zoom);
-    const axiomCount = data.snapshot.universalAxioms.length;
-    btnAxioms.textContent = `Axioms (${axiomCount})`;
-    btnMobileAxioms.textContent = `Axioms (${axiomCount})`;
-    renderAxiomsList(data.snapshot.universalAxioms, data.metadata);
-  }
-
+  // --- Axioms, Entity & Energy Drawers ---
   function renderAxiomsList(
     axioms: readonly ProjectedNode4D[],
     metadata: Readonly<Record<string, GraphMetaEntry>>,
@@ -1551,12 +1280,11 @@ function bootGlobeApp(): void {
       const meta = Object.hasOwn(metadata, ax.id) ? metadata[ax.id] : undefined;
       const cardBtn = createTextElement("button", "pg-card-btn");
       cardBtn.type = "button";
-      const t = createTextElement("strong", undefined, meta?.title ?? ax.id);
-      const sub = createTextElement("span", "pg-meta-row", `${ax.badge.toUpperCase()} · Z=${ax.z} · Placeless`);
-      cardBtn.append(t, sub);
-      cardBtn.addEventListener("click", () => {
-        showEntityDetail(ax, meta);
-      });
+      cardBtn.append(
+        createTextElement("strong", undefined, meta?.title ?? ax.id),
+        createTextElement("span", "pg-meta-row", `${ax.badge.toUpperCase()} · Z=${ax.z} · Placeless`),
+      );
+      cardBtn.addEventListener("click", () => showEntityDetail(ax, meta));
       axiomsBody.append(cardBtn);
     }
   }
@@ -1581,7 +1309,7 @@ function bootGlobeApp(): void {
       "div",
       "pg-meta-row",
       node.authorityHq
-        ? `Issuing Authority: ${node.authorityHq.body} (${node.authorityHq.city})`
+        ? `Authority: ${node.authorityHq.body} (${node.authorityHq.city})`
         : "Placeless Universal Axiom / Multilateral Compact (never ground-pinned)",
     );
     const summary = createTextElement("p", undefined, meta?.summary ?? "Public reference epistemic record.");
@@ -1597,6 +1325,30 @@ function bootGlobeApp(): void {
       card.append(link);
     }
 
+    detailBody.append(card);
+    axiomsOpen = false;
+    datePopoverOpen = false;
+    detailOpen = true;
+    detailMode = "entity";
+    syncPanels();
+  }
+
+  function showSimpleFeatureDetail(feature: TwinPickedFeature): void {
+    if (feature.node) {
+      showEntityDetail(feature.node, feature.meta);
+      return;
+    }
+    if (feature.kind === "energy" && lastEnergyPayload) {
+      showEnergyPanel(lastEnergyPayload);
+      return;
+    }
+    detailBody.replaceChildren();
+    detailTitle.textContent = feature.title;
+    const card = createTextElement("div", "pg-card");
+    card.append(
+      createTextElement("span", "pg-badge pg-badge-live", feature.kind.toUpperCase()),
+      createTextElement("div", "pg-meta-row", feature.subtitle ?? "Live PACT Digital Twin telemetry item."),
+    );
     detailBody.append(card);
     axiomsOpen = false;
     datePopoverOpen = false;
@@ -1643,358 +1395,7 @@ function bootGlobeApp(): void {
     syncPanels();
   }
 
-  async function fetchAndRenderGraph(): Promise<void> {
-    graphAbort?.abort();
-    const ac = new AbortController();
-    graphAbort = ac;
-    const mySeq = ++graphSeq;
-
-    const params = new URLSearchParams();
-    if (selectedJurisdiction) {
-      params.set("jurisdiction", selectedJurisdiction);
-    }
-    if (selectedYear !== null) {
-      params.set("asOf", `${String(selectedYear).padStart(4, "0")}-12-31T23:59:59Z`);
-    }
-    const qs = params.toString();
-    const url = qs ? `/api/globe/graph?${qs}` : "/api/globe/graph";
-    try {
-      const res = await fetch(url, { signal: ac.signal });
-      if (!res.ok || ac.signal.aborted || mySeq !== graphSeq) {
-        return;
-      }
-      const data = (await res.json()) as GlobeGraphApiResponse;
-      if (ac.signal.aborted || mySeq !== graphSeq) {
-        return;
-      }
-      earthGraphData = data;
-      if (mapLoaded && activeView === "earth") {
-        renderGraphOnMap(data);
-      }
-    } catch {
-      // Offline or superseded by newer query.
-    }
-  }
-
-  async function setTelemetryLayerState(
-    layerKey: TelemetryLayerKey,
-    turningOn: boolean,
-    persistHash: boolean,
-  ): Promise<void> {
-    const activeMap = map;
-    if (activeView !== "earth" || !activeMap) {
-      return;
-    }
-    const btn = layerButtonMap[layerKey];
-    layerAbort[layerKey]?.abort();
-    layerAbort[layerKey] = null;
-    const mySeq = ++layerSeq[layerKey];
-
-    if (turningOn) {
-      activeLayers.add(layerKey);
-    } else {
-      activeLayers.delete(layerKey);
-    }
-    btn.setAttribute("aria-pressed", String(turningOn));
-    btn.classList.toggle("pg-btn-active", turningOn);
-    if (persistHash) {
-      syncUrlHash();
-    }
-
-    if (layerKey === "flights") {
-      if (activeMap.getLayer("pact-live-flights-layer")) {
-        activeMap.setLayoutProperty("pact-live-flights-layer", "visibility", turningOn ? "visible" : "none");
-      }
-      if (!turningOn) {
-        return;
-      }
-      const ac = new AbortController();
-      layerAbort.flights = ac;
-      const c = activeMap.getCenter();
-      try {
-        const res = await fetch(`/api/globe/flights?lat=${c.lat.toFixed(2)}&lon=${c.lng.toFixed(2)}&dist=250`, {
-          signal: ac.signal,
-        });
-        if (
-          !res.ok ||
-          ac.signal.aborted ||
-          mySeq !== layerSeq.flights ||
-          !activeLayers.has("flights") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const payload = (await res.json()) as TelemetryResponse;
-        if (
-          ac.signal.aborted ||
-          mySeq !== layerSeq.flights ||
-          !activeLayers.has("flights") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const safeMode = Object.hasOwn(MODE_BADGE_CLASS_MAP, payload.mode) ? payload.mode : "reference";
-        lastEarthModeBadgeText = safeMode.toUpperCase();
-        lastEarthModeBadgeClass = MODE_BADGE_CLASS_MAP[safeMode] ?? "pg-badge pg-badge-reference";
-        modeBadge.textContent = lastEarthModeBadgeText;
-        modeBadge.className = lastEarthModeBadgeClass;
-        const features = payload.items
-          .filter(
-            (i) =>
-              typeof i["lat"] === "number" &&
-              Number.isFinite(i["lat"]) &&
-              typeof i["lon"] === "number" &&
-              Number.isFinite(i["lon"]),
-          )
-          .map((i) => ({
-            type: "Feature",
-            geometry: { type: "Point", coordinates: [i["lon"], i["lat"]] },
-            properties: { icao: i["icao"], callsign: i["callsign"] ?? i["icao"] },
-          }));
-        cachedFlightsGeoJson = { type: "FeatureCollection", features };
-        activeMap.getSource(FLIGHTS_SOURCE_ID)?.setData(cachedFlightsGeoJson);
-      } catch {
-        // Offline or aborted.
-      }
-      return;
-    }
-
-    if (layerKey === "earth") {
-      if (activeMap.getLayer("pact-live-earth-layer")) {
-        activeMap.setLayoutProperty("pact-live-earth-layer", "visibility", turningOn ? "visible" : "none");
-      }
-      if (!turningOn) {
-        return;
-      }
-      const ac = new AbortController();
-      layerAbort.earth = ac;
-      try {
-        const res = await fetch("/api/globe/earth-events", { signal: ac.signal });
-        if (
-          !res.ok ||
-          ac.signal.aborted ||
-          mySeq !== layerSeq.earth ||
-          !activeLayers.has("earth") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const payload = (await res.json()) as TelemetryResponse;
-        if (
-          ac.signal.aborted ||
-          mySeq !== layerSeq.earth ||
-          !activeLayers.has("earth") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const features = payload.items
-          .filter(
-            (i) =>
-              typeof i["lat"] === "number" &&
-              Number.isFinite(i["lat"]) &&
-              typeof i["lon"] === "number" &&
-              Number.isFinite(i["lon"]),
-          )
-          .map((i) => ({
-            type: "Feature",
-            geometry: { type: "Point", coordinates: [i["lon"], i["lat"]] },
-            properties: { id: i["id"], title: i["title"], category: i["category"] },
-          }));
-        cachedEarthGeoJson = { type: "FeatureCollection", features };
-        activeMap.getSource(EARTH_SOURCE_ID)?.setData(cachedEarthGeoJson);
-      } catch {
-        // Offline or aborted.
-      }
-      return;
-    }
-
-    if (layerKey === "orbits") {
-      for (const lid of ["pact-ref-satellites-track", "pact-ref-satellites-pos"]) {
-        if (activeMap.getLayer(lid)) {
-          activeMap.setLayoutProperty(lid, "visibility", turningOn ? "visible" : "none");
-        }
-      }
-      if (!turningOn) {
-        return;
-      }
-      const ac = new AbortController();
-      layerAbort.orbits = ac;
-      try {
-        const res = await fetch("/api/globe/satellites", { signal: ac.signal });
-        if (
-          !res.ok ||
-          ac.signal.aborted ||
-          mySeq !== layerSeq.orbits ||
-          !activeLayers.has("orbits") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const payload = (await res.json()) as TelemetryResponse;
-        if (
-          ac.signal.aborted ||
-          mySeq !== layerSeq.orbits ||
-          !activeLayers.has("orbits") ||
-          activeView !== "earth"
-        ) {
-          return;
-        }
-        const features: Record<string, unknown>[] = [];
-        for (const sat of payload.items) {
-          if (
-            typeof sat["lon"] === "number" &&
-            Number.isFinite(sat["lon"]) &&
-            typeof sat["lat"] === "number" &&
-            Number.isFinite(sat["lat"])
-          ) {
-            features.push({
-              type: "Feature",
-              geometry: { type: "Point", coordinates: [sat["lon"], sat["lat"]] },
-              properties: { name: sat["name"] },
-            });
-          }
-          if (Array.isArray(sat["track"])) {
-            let seg: [number, number][] = [];
-            for (const rawPt of sat["track"]) {
-              if (!rawPt || typeof rawPt !== "object" || Array.isArray(rawPt)) {
-                continue;
-              }
-              const pt = rawPt as Record<string, unknown>;
-              const ptLat = pt["lat"];
-              const ptLon = pt["lon"];
-              if (typeof ptLat !== "number" || !Number.isFinite(ptLat) || typeof ptLon !== "number" || !Number.isFinite(ptLon)) {
-                continue;
-              }
-              const prev = seg.length > 0 ? seg[seg.length - 1]! : null;
-              if (prev && Math.abs(ptLon - prev[0]) > 180) {
-                if (seg.length >= 2) {
-                  features.push({ type: "Feature", geometry: { type: "LineString", coordinates: seg }, properties: {} });
-                }
-                seg = [[ptLon, ptLat]];
-              } else {
-                seg.push([ptLon, ptLat]);
-              }
-            }
-            if (seg.length >= 2) {
-              features.push({ type: "Feature", geometry: { type: "LineString", coordinates: seg }, properties: {} });
-            }
-          }
-        }
-        cachedSatellitesGeoJson = { type: "FeatureCollection", features };
-        activeMap.getSource(SATELLITES_SOURCE_ID)?.setData(cachedSatellitesGeoJson);
-      } catch {
-        // Offline or aborted.
-      }
-      return;
-    }
-
-    // energy
-    if (!turningOn) {
-      if (detailMode === "energy") {
-        detailOpen = false;
-        detailMode = "none";
-        syncPanels();
-      }
-      return;
-    }
-    const ac = new AbortController();
-    layerAbort.energy = ac;
-    try {
-      const res = await fetch("/api/globe/energy", { signal: ac.signal });
-      if (
-        !res.ok ||
-        ac.signal.aborted ||
-        mySeq !== layerSeq.energy ||
-        !activeLayers.has("energy") ||
-        activeView !== "earth"
-      ) {
-        return;
-      }
-      const payload = (await res.json()) as TelemetryResponse;
-      if (
-        ac.signal.aborted ||
-        mySeq !== layerSeq.energy ||
-        !activeLayers.has("energy") ||
-        activeView !== "earth"
-      ) {
-        return;
-      }
-      showEnergyPanel(payload);
-    } catch {
-      // Offline or aborted.
-    }
-  }
-
-  function syncBasemapButtons(): void {
-    const modes: readonly [BasemapMode, HTMLButtonElement][] = [
-      ["dark", btnBasemapDark],
-      ["light", btnBasemapLight],
-      ["satellite", btnBasemapSatellite],
-    ];
-    for (const [m, btn] of modes) {
-      const active = basemapMode === m;
-      btn.setAttribute("aria-pressed", String(active));
-      btn.classList.toggle("pg-btn-active", active);
-    }
-    document.body.dataset["basemap"] = basemapMode;
-  }
-
-  function applyBasemapMode(nextMode: BasemapMode, forceSatelliteRefresh = false): void {
-    const activeMap = map;
-    if (activeView !== "earth" || !activeMap) {
-      return;
-    }
-    const prevMode = basemapMode;
-    basemapMode = nextMode;
-    syncBasemapButtons();
-
-    if (nextMode === "dark" || nextMode === "light") {
-      if (vectorBaseStyle !== nextMode) {
-        vectorBaseStyle = nextMode;
-        loadStyleWithHydration(nextMode === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE);
-        return;
-      }
-      if (mapLoaded && activeMap.getLayer(GIBS_LAYER_ID)) {
-        activeMap.setLayoutProperty(GIBS_LAYER_ID, "visibility", "none");
-      }
-      return;
-    }
-
-    // satellite mode
-    if (!mapLoaded) {
-      return;
-    }
-    if (forceSatelliteRefresh || prevMode !== "satellite" || !activeMap.getLayer(GIBS_LAYER_ID)) {
-      if (activeMap.getLayer(GIBS_LAYER_ID)) {
-        activeMap.removeLayer(GIBS_LAYER_ID);
-      }
-      if (activeMap.getSource(GIBS_SOURCE_ID)) {
-        activeMap.removeSource(GIBS_SOURCE_ID);
-      }
-      activeMap.addSource(GIBS_SOURCE_ID, {
-        type: "raster",
-        tiles: [buildGibsTileUrl(utcImageryDate)],
-        tileSize: 256,
-        maxzoom: 9,
-        attribution: "NASA GIBS VIIRS",
-      });
-      activeMap.addLayer(
-        {
-          id: GIBS_LAYER_ID,
-          type: "raster",
-          source: GIBS_SOURCE_ID,
-          layout: { visibility: "visible" },
-          paint: { "raster-opacity": 0.88 },
-        },
-        activeMap.getLayer("pact-4d-edges-solid") ? "pact-4d-edges-solid" : undefined,
-      );
-    } else {
-      activeMap.setLayoutProperty(GIBS_LAYER_ID, "visibility", "visible");
-    }
-  }
-
-  // --- Unified 3D Solar System Controller, Body Inspector & Live NOAA SWPC Weather ---
+  // --- Body & Space Weather Inspector ---
   let inspectorRenderedBodyId: string | null = null;
   let inspectorHelioValue: HTMLElement | null = null;
   let inspectorEarthDistValue: HTMLElement | null = null;
@@ -2057,11 +1458,14 @@ function bootGlobeApp(): void {
 
   function renderSolarBodyInspector(body: SolarBodyState, meta: SolarBodyMetadata | null, openPanel: boolean): void {
     solarInspectorMode = "body";
-    activeSolarBodyId = body.id;
-    solarJumpSelect.value = body.id;
-
-    // Fast live-telemetry value update without rebuilding DOM if already showing this body
-    if (inspectorRenderedBodyId === body.id && inspectorHelioValue && inspectorEarthDistValue && inspectorLightTimeValue && inspectorVelocityValue && inspectorCoordsLine) {
+    if (
+      inspectorRenderedBodyId === body.id &&
+      inspectorHelioValue &&
+      inspectorEarthDistValue &&
+      inspectorLightTimeValue &&
+      inspectorVelocityValue &&
+      inspectorCoordsLine
+    ) {
       inspectorHelioValue.textContent = formatHeliocentricAu(body.heliocentricAu);
       inspectorEarthDistValue.textContent = formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm);
       inspectorLightTimeValue.textContent = `${formatLightTimeSeconds(body.oneWayLightSeconds)} (2c ${formatLightTimeSeconds(body.oneWayLightSeconds * 2)})`;
@@ -2092,27 +1496,23 @@ function bootGlobeApp(): void {
       const parentMeta = getSolarBodyMetadata(parentId);
       badgeRow.append(createTextElement("span", "pg-badge", `Orbits ${parentMeta?.name ?? parentId}`));
     }
-    if (meta && meta.orbitalPeriodDays > 0) {
-      const periodText =
-        meta.orbitalPeriodDays >= 365
-          ? `${(meta.orbitalPeriodDays / 365.25).toFixed(2)} yr orbit`
-          : `${meta.orbitalPeriodDays.toFixed(1)} d orbit`;
-      badgeRow.append(createTextElement("span", "pg-badge", periodText));
+    if (body.hasSurfaceGlobe) {
+      badgeRow.append(createTextElement("span", "pg-badge pg-badge-live", "3D SURFACE TILES"));
     }
     headerCard.append(badgeRow);
     if (meta?.summary) {
       headerCard.append(createTextElement("div", "pg-meta-row", meta.summary));
     }
 
-    // 4-cell live telemetry grid
     const grid = createTextElement("div", "pg-telemetry-grid");
     const makeCell = (label: string, initialValue: string): HTMLElement => {
       const cell = createTextElement("div", "pg-telemetry-cell");
-      const lbl = createTextElement("span", "pg-telemetry-label", label);
-      const val = createTextElement("span", "pg-telemetry-value", initialValue);
-      cell.append(lbl, val);
+      cell.append(
+        createTextElement("span", "pg-telemetry-label", label),
+        createTextElement("span", "pg-telemetry-value", initialValue),
+      );
       grid.append(cell);
-      return val;
+      return cell.lastElementChild as HTMLElement;
     };
     inspectorHelioValue = makeCell("Heliocentric", formatHeliocentricAu(body.heliocentricAu));
     inspectorEarthDistValue = makeCell("Earth Distance", formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm));
@@ -2133,7 +1533,6 @@ function bootGlobeApp(): void {
     );
     headerCard.append(inspectorCoordsLine);
 
-    // PACT §25 Autonomy Latency Tier card
     const tierInfo = describePactAutonomyTier(body.pactAutonomyTier);
     const tierCard = createTextElement("div", "pg-card");
     const tierHead = createTextElement("div", "pg-meta-row");
@@ -2144,17 +1543,6 @@ function bootGlobeApp(): void {
     tierCard.append(tierHead, createTextElement("div", "pg-meta-row", tierInfo.explanation));
 
     solarInspectorBody.append(headerCard, grid, tierCard);
-
-    // Earth 4D Surface drill-down CTA (per #48: Earth hasSurfaceGlobe === true)
-    if (body.hasSurfaceGlobe && body.id === "earth") {
-      const btnEnterEarth = createTextElement("button", "pg-btn pg-btn-primary", "Enter Earth 4D Surface ->");
-      btnEnterEarth.id = "pg-enter-earth-btn";
-      btnEnterEarth.type = "button";
-      btnEnterEarth.addEventListener("click", () => {
-        switchViewMode("earth", true);
-      });
-      solarInspectorBody.append(btnEnterEarth);
-    }
 
     // Child moons / spacecraft orbiting this body OR parent link
     const children = SOLAR_SYSTEM_BODIES.filter((m) => resolveVisualParentId(m) === body.id);
@@ -2172,17 +1560,13 @@ function bootGlobeApp(): void {
         const parentMeta = getSolarBodyMetadata(parentId);
         const btnParent = createTextElement("button", "pg-btn pg-btn-compact", `<- ${parentMeta?.name ?? parentId}`);
         btnParent.type = "button";
-        btnParent.addEventListener("click", () => {
-          solarController?.focusBody(parentId);
-        });
+        btnParent.addEventListener("click", () => twinController?.flyToBody(parentId));
         chipRow.append(btnParent);
       }
       for (const child of children) {
         const btnChild = createTextElement("button", "pg-btn pg-btn-compact", child.name);
         btnChild.type = "button";
-        btnChild.addEventListener("click", () => {
-          solarController?.focusBody(child.id);
-        });
+        btnChild.addEventListener("click", () => twinController?.flyToBody(child.id));
         chipRow.append(btnChild);
       }
       navCard.append(chipRow);
@@ -2196,28 +1580,200 @@ function bootGlobeApp(): void {
     }
   }
 
-  let solarController: SolarSystemController | null = null;
-  solarController = createSolarSystemRenderer(solarViewport, {
-    onSelectBody: (body, meta) => {
-      renderSolarBodyInspector(body, meta, true);
-      syncUrlHash();
-    },
-    onEnterEarthSurface: () => {
-      switchViewMode("earth", true);
-    },
-    onTelemetryTick: (simDate, _snapshot, selectedBody, cameraZoom, scaleMode) => {
-      solarClockText.textContent = formatUtcClockTimestamp(simDate);
-      if (activeView === "system") {
-        const zFmt = `${cameraZoom.toFixed(1)}×`;
-        zoomText.textContent = zFmt;
-        projText.textContent = scaleMode === "true-au" ? "AU" : "ORR";
-        mobileZoom.textContent = zFmt;
-        if (selectedBody && solarInspectorOpen && solarInspectorMode === "body") {
-          renderSolarBodyInspector(selectedBody, getSolarBodyMetadata(selectedBody.id), false);
+  // --- Live Telemetry Fetch & Auto-Refresh ---
+  function abortEarthTelemetryFetches(): void {
+    for (const key of ["flights", "energy", "earth", "orbits"] as const) {
+      layerAbort[key]?.abort();
+      layerAbort[key] = null;
+      layerSeq[key] += 1;
+    }
+  }
+
+  async function fetchAndRenderGraph(): Promise<void> {
+    graphAbort?.abort();
+    const ac = new AbortController();
+    graphAbort = ac;
+    const mySeq = ++graphSeq;
+
+    const params = new URLSearchParams();
+    if (selectedJurisdiction) {
+      params.set("jurisdiction", selectedJurisdiction);
+    }
+    const qs = params.toString();
+    const url = qs ? `/api/globe/graph?${qs}` : "/api/globe/graph";
+    try {
+      const res = await fetch(url, { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || mySeq !== graphSeq) return;
+      const data = (await res.json()) as GlobeGraphApiResponse;
+      if (ac.signal.aborted || mySeq !== graphSeq) return;
+      earthGraphData = data;
+      twinController?.setEarthGraph(data);
+      syncContextualHud();
+    } catch {
+      // Offline or superseded.
+    }
+  }
+
+  async function fetchTelemetryLayer(
+    layerKey: TelemetryLayerKey,
+    openEnergyDrawer = false,
+  ): Promise<void> {
+    if (!activeLayers.has(layerKey)) {
+      return;
+    }
+    layerAbort[layerKey]?.abort();
+    const ac = new AbortController();
+    layerAbort[layerKey] = ac;
+    const mySeq = ++layerSeq[layerKey];
+
+    try {
+      if (layerKey === "flights") {
+        const cam = twinController?.getCameraState();
+        const lat = cam ? cam.latDeg : -25;
+        const lon = cam ? cam.lonDeg : 135;
+        const res = await fetch(`/api/globe/flights?lat=${lat.toFixed(2)}&lon=${lon.toFixed(2)}&dist=250`, {
+          signal: ac.signal,
+        });
+        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.flights || !activeLayers.has("flights")) return;
+        const payload = (await res.json()) as TelemetryResponse;
+        if (ac.signal.aborted || mySeq !== layerSeq.flights) return;
+        const items: TwinFlightItem[] = [];
+        for (const i of payload.items) {
+          if (typeof i["lat"] === "number" && Number.isFinite(i["lat"]) && typeof i["lon"] === "number" && Number.isFinite(i["lon"])) {
+            const altFt = typeof i["altBaroFt"] === "number" && Number.isFinite(i["altBaroFt"]) ? i["altBaroFt"] : 32_000;
+            items.push({
+              icao: String(i["icao"] ?? ""),
+              callsign: String(i["callsign"] ?? i["icao"] ?? "ACFT"),
+              lon: i["lon"],
+              lat: i["lat"],
+              altitudeKm: Math.max(1, altFt * 0.0003048),
+            });
+          }
+        }
+        twinController?.setFlights(items, true);
+        return;
+      }
+
+      if (layerKey === "earth") {
+        const res = await fetch("/api/globe/earth-events", { signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.earth || !activeLayers.has("earth")) return;
+        const payload = (await res.json()) as TelemetryResponse;
+        if (ac.signal.aborted || mySeq !== layerSeq.earth) return;
+        const items: TwinEventItem[] = [];
+        for (const i of payload.items) {
+          if (typeof i["lat"] === "number" && Number.isFinite(i["lat"]) && typeof i["lon"] === "number" && Number.isFinite(i["lon"])) {
+            items.push({
+              id: String(i["id"] ?? ""),
+              title: String(i["title"] ?? "Earth Event"),
+              category: String(i["category"] ?? "Natural Event"),
+              lon: i["lon"],
+              lat: i["lat"],
+            });
+          }
+        }
+        twinController?.setEarthEvents(items, true);
+        return;
+      }
+
+      if (layerKey === "orbits") {
+        const res = await fetch("/api/globe/satellites", { signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.orbits || !activeLayers.has("orbits")) return;
+        const payload = (await res.json()) as TelemetryResponse;
+        if (ac.signal.aborted || mySeq !== layerSeq.orbits) return;
+        const items: TwinSatelliteItem[] = [];
+        for (const sat of payload.items) {
+          if (typeof sat["lon"] !== "number" || !Number.isFinite(sat["lon"]) || typeof sat["lat"] !== "number" || !Number.isFinite(sat["lat"])) {
+            continue;
+          }
+          const track: { readonly lon: number; readonly lat: number }[] = [];
+          if (Array.isArray(sat["track"])) {
+            for (const rawPt of sat["track"]) {
+              if (!rawPt || typeof rawPt !== "object" || Array.isArray(rawPt)) continue;
+              const pt = rawPt as Record<string, unknown>;
+              if (typeof pt["lat"] === "number" && Number.isFinite(pt["lat"]) && typeof pt["lon"] === "number" && Number.isFinite(pt["lon"])) {
+                track.push({ lon: pt["lon"], lat: pt["lat"] });
+              }
+            }
+          }
+          items.push({
+            name: String(sat["name"] ?? "Satellite"),
+            lon: sat["lon"],
+            lat: sat["lat"],
+            altitudeKm: typeof sat["altKm"] === "number" && Number.isFinite(sat["altKm"]) ? sat["altKm"] : 420,
+            track,
+          });
+        }
+        twinController?.setSatellites(items, true);
+        return;
+      }
+
+      // energy (AEMO NEM)
+      const res = await fetch("/api/globe/energy", { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.energy || !activeLayers.has("energy")) return;
+      const payload = (await res.json()) as TelemetryResponse;
+      if (ac.signal.aborted || mySeq !== layerSeq.energy) return;
+      lastEnergyPayload = payload;
+      const markers: TwinEnergyMarker[] = [];
+      for (const item of payload.items) {
+        if (item["kind"] !== "region") continue;
+        const id = String(item["id"] ?? "");
+        const coords = NEM_REGION_COORDS[id];
+        if (!coords) continue;
+        const rrp = typeof item["rrp"] === "number" && Number.isFinite(item["rrp"]) ? `$${item["rrp"].toFixed(2)}/MWh` : "n/a";
+        const mw = typeof item["demandMw"] === "number" && Number.isFinite(item["demandMw"]) ? `${Math.round(item["demandMw"])} MW` : "n/a";
+        markers.push({
+          id,
+          label: id,
+          lon: coords[0],
+          lat: coords[1],
+          rrpText: `${rrp} · Demand ${mw}`,
+        });
+      }
+      twinController?.setEnergyMarkers(markers, true);
+      if (openEnergyDrawer) {
+        showEnergyPanel(payload);
+      }
+    } catch {
+      // Offline or aborted.
+    }
+  }
+
+  function toggleTelemetryLayer(layerKey: TelemetryLayerKey): void {
+    const turningOn = !activeLayers.has(layerKey);
+    if (turningOn) {
+      activeLayers.add(layerKey);
+    } else {
+      activeLayers.delete(layerKey);
+      layerAbort[layerKey]?.abort();
+      layerAbort[layerKey] = null;
+      layerSeq[layerKey] += 1;
+      if (layerKey === "flights") twinController?.setFlights([], false);
+      if (layerKey === "earth") twinController?.setEarthEvents([], false);
+      if (layerKey === "orbits") twinController?.setSatellites([], false);
+      if (layerKey === "energy") {
+        twinController?.setEnergyMarkers([], false);
+        if (detailMode === "energy") {
+          detailOpen = false;
+          detailMode = "none";
+          syncPanels();
         }
       }
-    },
-  });
+    }
+    syncLayerButtons();
+    syncUrlHash();
+    if (turningOn) {
+      void fetchTelemetryLayer(layerKey, layerKey === "energy");
+    }
+  }
+
+  function refreshActiveEarthLayers(): void {
+    if (document.hidden || nearSurfaceBody !== "earth") {
+      return;
+    }
+    for (const key of activeLayers) {
+      void fetchTelemetryLayer(key, false);
+    }
+  }
 
   async function fetchLiveSolarWeather(): Promise<void> {
     solarAbort?.abort();
@@ -2225,178 +1781,158 @@ function bootGlobeApp(): void {
     solarAbort = ac;
     try {
       const res = await fetch("/api/globe/solar", { signal: ac.signal });
-      if (!res.ok || ac.signal.aborted) {
-        return;
-      }
+      if (!res.ok || ac.signal.aborted) return;
       const payload = (await res.json()) as SolarApiEnvelopeLike;
-      if (ac.signal.aborted) {
-        return;
-      }
+      if (ac.signal.aborted) return;
       const weather = extractSpaceWeatherFromSolarEnvelope(payload);
       solarWeather = weather;
-      solarController?.setSpaceWeather(weather);
+      twinController?.setSpaceWeather(weather);
       const safeMode = Object.hasOwn(MODE_BADGE_CLASS_MAP, payload.mode) ? payload.mode : "reference";
-      lastSolarModeBadgeText = safeMode === "live" ? "LIVE 4D" : safeMode.toUpperCase();
-      lastSolarModeBadgeClass =
+      lastModeBadgeText = safeMode === "live" ? "LIVE 4D" : safeMode.toUpperCase();
+      lastModeBadgeClass =
         safeMode === "live" ? "pg-badge pg-badge-live" : (MODE_BADGE_CLASS_MAP[safeMode] ?? "pg-badge pg-badge-system");
-      if (activeView === "system") {
-        modeBadge.textContent = lastSolarModeBadgeText;
-        modeBadge.className = lastSolarModeBadgeClass;
-      }
+      modeBadge.textContent = lastModeBadgeText;
+      modeBadge.className = lastModeBadgeClass;
       syncSpaceWeatherUi();
       if (solarInspectorOpen && solarInspectorMode === "weather") {
         renderSolarSpaceWeatherInspector();
       }
     } catch {
-      // Offline or aborted — J2000 client ephemeris continues running seamlessly.
+      // Offline or aborted.
     }
   }
 
-  function switchViewMode(nextView: GlobeViewMode, persistHash = true): void {
-    if (nextView === activeView) {
-      return;
-    }
-    abortEarthTelemetryFetches();
-    detailOpen = false;
-    detailMode = "none";
-    datePopoverOpen = false;
-    axiomsOpen = false;
-    if (nextView === "system" && teleopOpen) {
-      setTeleopOpenState(false);
-    }
-
-    activeView = nextView;
-    syncBodyUi();
-    syncPanels();
-    if (persistHash) {
+  // --- Instantiate ONE SINGLE Unified WebGL2 Digital Twin Renderer ---
+  let twinController: DigitalTwinController | null = null;
+  twinController = createDigitalTwinRenderer(container, initialSetup.camera, {
+    onSelectBody: (body, meta, userInitiated) => {
+      activeFocusBodyId = body.id;
+      if (userInitiated && body.id !== "sun") {
+        renderSolarBodyInspector(body, meta, true);
+      } else if (body.id === "sun") {
+        solarInspectorOpen = false;
+        syncPanels();
+      }
+      syncContextualHud();
       syncUrlHash();
-    }
+    },
+    onPickFeature: (feature) => {
+      showSimpleFeatureDetail(feature);
+    },
+    onTelemetryTick: (telemetry: DigitalTwinTelemetryState) => {
+      solarClockText.textContent = formatUtcClockTimestamp(telemetry.simDate);
+      scaleReadoutPill.textContent = telemetry.scaleShort;
+      scaleReadoutPill.title = telemetry.scaleFull;
+      zoomText.textContent = telemetry.scaleShort;
+      projText.textContent = telemetry.focusBody ? telemetry.focusBody.name : "3D";
+      mobileZoom.textContent = telemetry.scaleShort;
 
-    if (nextView === "system") {
-      solarController?.start();
-      updateZoomBadges();
-      void fetchLiveSolarWeather();
-      return;
-    }
+      const prevNear = nearSurfaceBody;
+      const prevFocus = activeFocusBodyId;
+      nearSurfaceBody = telemetry.isNearSurfaceBody;
+      activeFocusBodyId = telemetry.focusBodyId;
 
-    // Switching to Earth 4D: immediately pause 3D Solar System RAF for zero background CPU burn
-    solarController?.pause();
-    solarInspectorOpen = false;
-    syncPanels();
-
-    const activeMap = ensureEarthMapInitialized();
-    if (activeMap) {
-      activeMap.resize();
-      if (mapLoaded) {
-        updateZoomBadges();
-      }
-      if (!earthGraphData) {
-        void fetchAndRenderGraph();
-      }
-      for (const layerKey of [...activeLayers]) {
-        if (
-          (layerKey === "flights" && !cachedFlightsGeoJson) ||
-          (layerKey === "earth" && !cachedEarthGeoJson) ||
-          (layerKey === "orbits" && !cachedSatellitesGeoJson)
-        ) {
-          void setTelemetryLayerState(layerKey, true, false);
+      if (prevNear !== nearSurfaceBody || prevFocus !== activeFocusBodyId) {
+        if (prevNear === "earth" && nearSurfaceBody !== "earth") {
+          abortEarthTelemetryFetches();
         }
+        if (nearSurfaceBody === "earth" && !earthTelemetryLoadedOnce) {
+          earthTelemetryLoadedOnce = true;
+          refreshActiveEarthLayers();
+        }
+        syncContextualHud();
       }
-    }
-  }
 
-  // --- Search Modal Rendering & Focus Trap (REQ-PG-UX-002) ---
+      if (telemetry.focusBody && solarInspectorOpen && solarInspectorMode === "body") {
+        renderSolarBodyInspector(telemetry.focusBody, getSolarBodyMetadata(telemetry.focusBody.id), false);
+      }
+    },
+  });
+
+  // --- Search Modal (Unified across Solar System + Earth/Moon/Mars 4D records!) ---
   function renderSearchResults(query: string): void {
     searchResults.replaceChildren();
     const q = query.trim().toLowerCase();
 
-    if (activeView === "system") {
-      const snapshot = solarController?.getLatestSnapshot() ?? [];
-      const matches = snapshot.filter((body) => {
-        const meta = getSolarBodyMetadata(body.id);
-        if (!q) {
-          return true;
-        }
-        return (
-          body.id.toLowerCase().includes(q) ||
-          body.name.toLowerCase().includes(q) ||
-          body.kind.toLowerCase().includes(q) ||
-          (body.parentId?.toLowerCase().includes(q) ?? false) ||
-          (meta?.summary.toLowerCase().includes(q) ?? false)
-        );
-      });
-      for (const body of matches.slice(0, 14)) {
-        const btn = createTextElement("button", "pg-card-btn");
-        btn.type = "button";
-        btn.append(
-          createTextElement("strong", undefined, body.name),
-          createTextElement(
-            "span",
-            "pg-meta-row",
-            `${body.kind.toUpperCase()} · ${formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm)} · c ${formatLightTimeSeconds(body.oneWayLightSeconds)}`,
-          ),
-        );
-        btn.addEventListener("click", () => {
-          searchOpen = false;
-          syncPanels();
-          solarController?.focusBody(body.id);
-        });
-        searchResults.append(btn);
-      }
-      if (matches.length === 0) {
-        searchResults.append(createTextElement("div", "pg-meta-row", "No matching Solar System bodies."));
-      }
-      return;
-    }
-
-    const activeGraph = getActiveGraphData();
-    if (!activeGraph) {
-      searchResults.append(createTextElement("div", "pg-meta-row", "Loading 4D graph..."));
-      return;
-    }
-    const allNodes = [...activeGraph.snapshot.groundNodes, ...activeGraph.snapshot.universalAxioms];
-    const matches = allNodes.filter((n) => {
-      const meta = Object.hasOwn(activeGraph.metadata, n.id) ? activeGraph.metadata[n.id] : undefined;
-      if (!q) {
-        return true;
-      }
+    const snapshot = twinController?.getLatestSnapshot() ?? [];
+    const bodyMatches = snapshot.filter((body) => {
+      const meta = getSolarBodyMetadata(body.id);
+      if (!q) return true;
       return (
-        n.id.toLowerCase().includes(q) ||
-        (meta?.title.toLowerCase().includes(q) ?? false) ||
-        (n.jurisdiction?.toLowerCase().includes(q) ?? false) ||
-        (n.authorityHq?.city.toLowerCase().includes(q) ?? false)
+        body.id.toLowerCase().includes(q) ||
+        body.name.toLowerCase().includes(q) ||
+        body.kind.toLowerCase().includes(q) ||
+        (body.parentId?.toLowerCase().includes(q) ?? false) ||
+        (meta?.summary.toLowerCase().includes(q) ?? false)
       );
     });
-    for (const node of matches.slice(0, 12)) {
-      const meta = Object.hasOwn(activeGraph.metadata, node.id) ? activeGraph.metadata[node.id] : undefined;
+
+    for (const body of bodyMatches.slice(0, 8)) {
       const btn = createTextElement("button", "pg-card-btn");
       btn.type = "button";
       btn.append(
-        createTextElement("strong", undefined, meta?.title ?? node.id),
+        createTextElement("strong", undefined, body.name),
         createTextElement(
           "span",
           "pg-meta-row",
-          `${node.jurisdiction ?? "INTL"} · Z=${node.z} · ${node.placeless ? "Universal Axiom" : (node.authorityHq?.city ?? "")}`,
+          `${body.kind.toUpperCase()} · ${formatEarthDistance(body.earthDistanceAu, body.earthDistanceKm)} · c ${formatLightTimeSeconds(body.oneWayLightSeconds)}`,
         ),
       );
       btn.addEventListener("click", () => {
         searchOpen = false;
         syncPanels();
-        if (
-          map &&
-          typeof node.x === "number" &&
-          Number.isFinite(node.x) &&
-          typeof node.y === "number" &&
-          Number.isFinite(node.y)
-        ) {
-          map.flyTo({ center: [node.x, node.y], zoom: 4.5, duration: 700 });
-        }
-        showEntityDetail(node, meta);
+        twinController?.flyToBody(body.id);
       });
       searchResults.append(btn);
     }
-    if (matches.length === 0) {
-      searchResults.append(createTextElement("div", "pg-meta-row", "No matching public records."));
+
+    const graphs: readonly { readonly bodyId: TiledBodyId; readonly data: GlobeGraphApiResponse }[] = [
+      ...(earthGraphData ? [{ bodyId: "earth" as const, data: earthGraphData }] : []),
+      { bodyId: "moon" as const, data: buildCelestialGraphData("moon") },
+      { bodyId: "mars" as const, data: buildCelestialGraphData("mars") },
+    ];
+
+    let recordCount = 0;
+    for (const entry of graphs) {
+      if (recordCount >= 8) break;
+      const allNodes = [...entry.data.snapshot.groundNodes, ...entry.data.snapshot.universalAxioms];
+      for (const node of allNodes) {
+        if (recordCount >= 8) break;
+        const meta = Object.hasOwn(entry.data.metadata, node.id) ? entry.data.metadata[node.id] : undefined;
+        const matches =
+          !q ||
+          node.id.toLowerCase().includes(q) ||
+          (meta?.title.toLowerCase().includes(q) ?? false) ||
+          (node.jurisdiction?.toLowerCase().includes(q) ?? false) ||
+          (node.authorityHq?.city.toLowerCase().includes(q) ?? false);
+        if (!matches) continue;
+        recordCount += 1;
+        const btn = createTextElement("button", "pg-card-btn");
+        btn.type = "button";
+        btn.append(
+          createTextElement("strong", undefined, meta?.title ?? node.id),
+          createTextElement(
+            "span",
+            "pg-meta-row",
+            `${entry.bodyId.toUpperCase()} · ${node.jurisdiction ?? "INTL"} · Z=${node.z}`,
+          ),
+        );
+        btn.addEventListener("click", () => {
+          searchOpen = false;
+          syncPanels();
+          if (typeof node.x === "number" && Number.isFinite(node.x) && typeof node.y === "number" && Number.isFinite(node.y)) {
+            twinController?.flyToLatLon(entry.bodyId, node.x, node.y);
+          } else {
+            twinController?.flyToBody(entry.bodyId);
+          }
+          showEntityDetail(node, meta);
+        });
+        searchResults.append(btn);
+      }
+    }
+
+    if (searchResults.childElementCount === 0) {
+      searchResults.append(createTextElement("div", "pg-meta-row", "No matching Solar System bodies or 4D records."));
     }
   }
 
@@ -2420,15 +1956,30 @@ function bootGlobeApp(): void {
   }
 
   // --- Wire UI Event Listeners ---
-  btnViewSystem.addEventListener("click", () => switchViewMode("system", true));
-  btnViewEarth.addEventListener("click", () => switchViewMode("earth", true));
+  for (const [id, btn] of quickFocusButtons.entries()) {
+    btn.addEventListener("click", () => {
+      if (id === "sun") {
+        twinController?.flyToOverview();
+      } else {
+        twinController?.flyToBody(id);
+      }
+    });
+  }
+
+  solarJumpSelect.addEventListener("change", () => {
+    if (solarJumpSelect.value === "sun") {
+      twinController?.flyToOverview();
+    } else if (solarJumpSelect.value) {
+      twinController?.flyToBody(solarJumpSelect.value);
+    }
+  });
 
   let activeWarpIndex = 0;
   function applySolarWarpPreset(index: number): void {
     const safeIdx = ((index % SOLAR_TIME_WARP_PRESETS.length) + SOLAR_TIME_WARP_PRESETS.length) % SOLAR_TIME_WARP_PRESETS.length;
     activeWarpIndex = safeIdx;
     const preset = SOLAR_TIME_WARP_PRESETS[safeIdx]!;
-    solarController?.setTimeWarpMultiplier(preset.multiplier);
+    twinController?.setTimeWarpMultiplier(preset.multiplier);
     btnMobileSolarWarp.textContent = preset.shortLabel;
     for (const [id, wb] of warpButtons.entries()) {
       const active = id === preset.id;
@@ -2438,7 +1989,7 @@ function bootGlobeApp(): void {
   }
 
   function syncSolarPlayButtons(): void {
-    const isPlaying = solarController?.isPlaying() ?? true;
+    const isPlaying = twinController?.isPlaying() ?? true;
     const glyph = isPlaying ? "⏸" : "▶";
     btnSolarPlay.textContent = glyph;
     btnSolarPlay.setAttribute("aria-pressed", String(isPlaying));
@@ -2449,131 +2000,103 @@ function bootGlobeApp(): void {
   }
 
   btnSolarPlay.addEventListener("click", () => {
-    if (!solarController) return;
-    solarController.setPlaying(!solarController.isPlaying());
+    if (!twinController) return;
+    twinController.setPlaying(!twinController.isPlaying());
     syncSolarPlayButtons();
   });
   btnMobileSolarPlay.addEventListener("click", () => {
-    if (!solarController) return;
-    solarController.setPlaying(!solarController.isPlaying());
+    if (!twinController) return;
+    twinController.setPlaying(!twinController.isPlaying());
     syncSolarPlayButtons();
   });
 
   for (let i = 0; i < SOLAR_TIME_WARP_PRESETS.length; i += 1) {
     const preset = SOLAR_TIME_WARP_PRESETS[i]!;
-    const wb = warpButtons.get(preset.id);
-    wb?.addEventListener("click", () => {
+    warpButtons.get(preset.id)?.addEventListener("click", () => {
       applySolarWarpPreset(i);
-      if (solarController && !solarController.isPlaying()) {
-        solarController.setPlaying(true);
+      if (twinController && !twinController.isPlaying()) {
+        twinController.setPlaying(true);
         syncSolarPlayButtons();
       }
     });
   }
-  btnMobileSolarWarp.addEventListener("click", () => {
-    applySolarWarpPreset(activeWarpIndex + 1);
-  });
+  btnMobileSolarWarp.addEventListener("click", () => applySolarWarpPreset(activeWarpIndex + 1));
 
   btnSolarNow.addEventListener("click", () => {
-    solarController?.resetToLiveNow();
+    twinController?.resetToLiveNow();
     applySolarWarpPreset(0);
     syncSolarPlayButtons();
   });
 
-  btnSolarScale.addEventListener("click", () => {
-    if (!solarController) return;
-    const next: SolarScaleMode = solarController.getScaleMode() === "orrery" ? "true-au" : "orrery";
-    solarController.setScaleMode(next);
-    btnSolarScale.textContent = next === "orrery" ? "Orrery" : "True AU";
-    btnSolarScale.setAttribute("aria-pressed", String(next === "true-au"));
-    updateZoomBadges();
-  });
-
   btnSolarOrbits.addEventListener("click", () => {
-    if (!solarController) return;
-    const next = !solarController.getShowOrbits();
-    solarController.setShowOrbits(next);
+    if (!twinController) return;
+    const next = !twinController.getShowOrbits();
+    twinController.setShowOrbits(next);
     btnSolarOrbits.setAttribute("aria-pressed", String(next));
     btnSolarOrbits.classList.toggle("pg-btn-active", next);
   });
 
-  solarJumpSelect.addEventListener("change", () => {
-    if (solarJumpSelect.value) {
-      solarController?.focusBody(solarJumpSelect.value);
-    }
-  });
-
   btnSolarOverview.addEventListener("click", () => {
     solarInspectorOpen = false;
-    solarController?.resetView();
+    twinController?.flyToOverview();
+    syncPanels();
+  });
+  btnMobileOverview.addEventListener("click", () => {
     solarInspectorOpen = false;
+    twinController?.flyToOverview();
     syncPanels();
   });
 
-  btnSolarWeather.addEventListener("click", () => {
+  const toggleWeatherInspector = (): void => {
     if (solarInspectorOpen && solarInspectorMode === "weather") {
       solarInspectorOpen = false;
       syncPanels();
     } else {
       renderSolarSpaceWeatherInspector();
     }
-  });
-  btnMobileSolarWeather.addEventListener("click", () => {
-    if (solarInspectorOpen && solarInspectorMode === "weather") {
-      solarInspectorOpen = false;
-      syncPanels();
-    } else {
-      renderSolarSpaceWeatherInspector();
-    }
-  });
-  btnMobileSolarBodies.addEventListener("click", openSearchModal);
-
+  };
+  btnSolarWeather.addEventListener("click", toggleWeatherInspector);
+  btnMobileSolarWeather.addEventListener("click", toggleWeatherInspector);
   btnCloseSolarInspector.addEventListener("click", () => {
     solarInspectorOpen = false;
     syncPanels();
   });
 
-  btnProjection.addEventListener("click", () => {
-    projectionMode = projectionMode === "globe" ? "mercator" : "globe";
-    btnProjection.textContent = projectionMode === "globe" ? "3D" : "2D";
-    btnProjection.setAttribute("aria-pressed", String(projectionMode === "globe"));
-    if (map) {
-      setMapProjectionSafe(map, projectionMode);
-    }
-    updateZoomBadges();
-  });
+  const applyBasemap = (mode: BasemapMode): void => {
+    basemapMode = mode;
+    twinController?.setBasemapMode(mode);
+    syncBasemapButtons();
+  };
+  btnBasemapDark.addEventListener("click", () => applyBasemap("dark"));
+  btnBasemapLight.addEventListener("click", () => applyBasemap("light"));
+  btnBasemapSatellite.addEventListener("click", () => applyBasemap("satellite"));
 
-  btnBasemapDark.addEventListener("click", () => applyBasemapMode("dark"));
-  btnBasemapLight.addEventListener("click", () => applyBasemapMode("light"));
-  btnBasemapSatellite.addEventListener("click", () => applyBasemapMode("satellite"));
+  btnFlights.addEventListener("click", () => toggleTelemetryLayer("flights"));
+  btnEnergy.addEventListener("click", () => toggleTelemetryLayer("energy"));
+  btnEarth.addEventListener("click", () => toggleTelemetryLayer("earth"));
+  btnOrbits.addEventListener("click", () => toggleTelemetryLayer("orbits"));
 
-  btnFlights.addEventListener("click", () => void setTelemetryLayerState("flights", !activeLayers.has("flights"), true));
-  btnEnergy.addEventListener("click", () => void setTelemetryLayerState("energy", !activeLayers.has("energy"), true));
-  btnEarth.addEventListener("click", () => void setTelemetryLayerState("earth", !activeLayers.has("earth"), true));
-  btnOrbits.addEventListener("click", () => void setTelemetryLayerState("orbits", !activeLayers.has("orbits"), true));
   btnSearch.addEventListener("click", openSearchModal);
-  btnMobileSearch.addEventListener("click", openSearchModal);
   btnCloseSearch.addEventListener("click", closeSearchModal);
   searchInput.addEventListener("input", () => renderSearchResults(searchInput.value));
   modalBackdrop.addEventListener("click", (ev) => {
-    if (ev.target === modalBackdrop) {
-      closeSearchModal();
-    }
+    if (ev.target === modalBackdrop) closeSearchModal();
   });
 
   const setTeleopOpenState = (open: boolean): void => {
     teleopOpen = open;
     if (teleopOpen) {
       datePopoverOpen = false;
+      solarInspectorOpen = false;
       if (window.innerWidth < 1120) {
         axiomsOpen = false;
         detailOpen = false;
         detailMode = "none";
       }
     } else {
-      // Closing cockpit always disconnects any active bridge and halts POV + drive polling!
       disconnectBridge(true);
     }
+    syncTeleopUi();
     syncPanels();
   };
 
@@ -2581,7 +2104,7 @@ function bootGlobeApp(): void {
   btnMobileTeleop.addEventListener("click", () => setTeleopOpenState(!teleopOpen));
   btnCloseTeleop.addEventListener("click", () => setTeleopOpenState(false));
 
-  const toggleAxioms = (): void => {
+  btnAxioms.addEventListener("click", () => {
     const next = !axiomsOpen;
     closeAllFloating();
     axiomsOpen = next;
@@ -2589,9 +2112,7 @@ function bootGlobeApp(): void {
       setTeleopOpenState(false);
     }
     syncPanels();
-  };
-  btnAxioms.addEventListener("click", toggleAxioms);
-  btnMobileAxioms.addEventListener("click", toggleAxioms);
+  });
   btnCloseAxioms.addEventListener("click", () => {
     axiomsOpen = false;
     syncPanels();
@@ -2603,17 +2124,12 @@ function bootGlobeApp(): void {
     syncPanels();
   });
 
-  const toggleDatePopover = (): void => {
+  btnDateDesktop.addEventListener("click", () => {
     const next = !datePopoverOpen;
     closeAllFloating();
     datePopoverOpen = next;
-    if (next && window.innerWidth < 640 && teleopOpen) {
-      setTeleopOpenState(false);
-    }
     syncPanels();
-  };
-  btnDateDesktop.addEventListener("click", toggleDatePopover);
-  btnMobileDate.addEventListener("click", toggleDatePopover);
+  });
   btnCloseDate.addEventListener("click", () => {
     datePopoverOpen = false;
     syncPanels();
@@ -2627,48 +2143,20 @@ function bootGlobeApp(): void {
     }
     utcImageryDate = valid;
     dateStatus.textContent = `UTC ${utcImageryDate}`;
-    if (activeView === "system") {
-      solarController?.setSimulationDate(new Date(`${valid}T12:00:00Z`));
-    } else {
-      applyBasemapMode("satellite", true);
-    }
+    twinController?.setUtcImageryDate(valid);
+    twinController?.setSimulationDate(new Date(`${valid}T12:00:00Z`));
     syncUrlHash();
     datePopoverOpen = false;
     syncPanels();
   });
 
-  dockRange.addEventListener("input", () => {
-    selectedYear = Number(dockRange.value);
-    dockYearLabel.textContent = `T <= ${selectedYear}`;
-    btnLiveReset.classList.remove("pg-btn-active");
-    syncUrlHash();
-    void fetchAndRenderGraph();
-  });
-
-  btnLiveReset.addEventListener("click", () => {
-    selectedYear = null;
-    dockRange.value = "2026";
-    dockYearLabel.textContent = "Live (All T)";
-    btnLiveReset.classList.add("pg-btn-active");
-    syncUrlHash();
-    void fetchAndRenderGraph();
-  });
-
-  jurSelect.addEventListener("change", () => {
-    selectedJurisdiction = jurSelect.value;
-    syncUrlHash();
-    void fetchAndRenderGraph();
-  });
-
-  // --- Teleop D-Pad & Posture Controls ---
+  // --- Teleop D-Pad, Posture, Sliders, PACT §25 Hardware Gate & Loopback WS ---
   function bindDpadButton(
     btn: HTMLButtonElement,
     patch: { forward?: -1 | 0 | 1; strafe?: -1 | 0 | 1; yaw?: -1 | 0 | 1 },
   ): void {
     const engage = (): void => {
-      if (!canSendDriveHeartbeat(teleopState)) {
-        return;
-      }
+      if (!canSendDriveHeartbeat(teleopState)) return;
       dpadInput = {
         forward: patch.forward ?? 0,
         strafe: patch.strafe ?? 0,
@@ -2684,14 +2172,11 @@ function bootGlobeApp(): void {
     btn.addEventListener("pointercancel", release);
     btn.addEventListener("blur", release);
   }
-
   bindDpadButton(btnDriveFwd, { forward: 1 });
   bindDpadButton(btnDriveRev, { forward: -1 });
   bindDpadButton(btnDriveLeft, { yaw: 1 });
   bindDpadButton(btnDriveRight, { yaw: -1 });
-  btnDriveStop.addEventListener("click", () => {
-    clearActiveDriveInputs();
-  });
+  btnDriveStop.addEventListener("click", clearActiveDriveInputs);
 
   for (const posture of ["stand", "walk", "damp"] as const) {
     postureButtons[posture].addEventListener("click", () => {
@@ -2704,11 +2189,8 @@ function bootGlobeApp(): void {
     });
   }
 
-  // --- Teleop Embodiment, Speed/Geofence Sliders & PACT §25 Hardware Gate ---
   embodimentSelect.addEventListener("change", () => {
-    if (isModeSelectorDisabled(teleopState)) {
-      return;
-    }
+    if (isModeSelectorDisabled(teleopState)) return;
     const profile = resolveActiveProfile(embodimentSelect.value || UNITREE_H1_REFERENCE_PROFILE.profileId);
     teleopState = createInitialTeleopState(profile);
     speedSlider.value = profile.maxVxMps.toFixed(2);
@@ -2735,36 +2217,29 @@ function bootGlobeApp(): void {
     }
     syncTeleopUi();
   }
-
   speedSlider.addEventListener("input", handleMandateLimitsSliderEdit);
   fenceSlider.addEventListener("input", handleMandateLimitsSliderEdit);
 
   attestedCheckbox.addEventListener("change", () => {
     teleopState = {
       ...teleopState,
-      mandate: {
-        ...teleopState.mandate,
-        humanAttested: attestedCheckbox.checked,
-      },
+      mandate: { ...teleopState.mandate, humanAttested: attestedCheckbox.checked },
       hardwareGateAllowed: attestedCheckbox.checked ? teleopState.hardwareGateAllowed : false,
     };
     syncTeleopUi();
   });
 
   btnComputeJcs.addEventListener("click", () => {
-    const mandateId = mandateIdInput.value.trim();
     const canonicalJson = buildMandateJcsPayloadJson({
-      mandateId,
+      mandateId: mandateIdInput.value.trim(),
       robotId: teleopState.robotId,
       maxVxMps: teleopState.mandate.maxVxMps,
       geofenceRadiusM: teleopState.mandate.geofenceRadiusM,
     });
     void computeSha256Base64Url(canonicalJson).then((hash) => {
-      if (hash) {
-        hwGateMsg.textContent = `JCS SHA-256 payload_hash: ${hash}`;
-      } else {
-        hwGateMsg.textContent = "WebCrypto unavailable for JCS SHA-256 digest";
-      }
+      hwGateMsg.textContent = hash
+        ? `JCS SHA-256 payload_hash: ${hash}`
+        : "WebCrypto unavailable for JCS SHA-256 digest";
     });
   });
 
@@ -2835,25 +2310,19 @@ function bootGlobeApp(): void {
       let hadError = false;
       teleopWs = ws;
       ws.addEventListener("open", () => {
-        if (teleopWs !== ws || closingSockets.has(ws)) {
-          return;
-        }
+        if (teleopWs !== ws || closingSockets.has(ws)) return;
         teleopState = applyTeleopSocketOpen(teleopState);
         bridgeStatus.textContent = "Bridge: connected — awaiting initial teleop.state...";
         btnBridgeToggle.textContent = "Disconnect Bridge";
         syncTeleopUi();
       });
       ws.addEventListener("message", (ev) => {
-        if (teleopWs !== ws || closingSockets.has(ws)) {
-          return;
-        }
+        if (teleopWs !== ws || closingSockets.has(ws)) return;
         try {
           const parsed = JSON.parse(String(ev.data)) as unknown;
           const prevCamUrl = teleopState.cameraUrl;
           const res = applyInboundTeleopState(teleopState, parsed, Date.now());
-          if (!res.accepted) {
-            return;
-          }
+          if (!res.accepted) return;
           teleopState = res.state;
           if (res.estopTripped || teleopState.estop) {
             clearActiveDriveInputs();
@@ -2872,16 +2341,12 @@ function bootGlobeApp(): void {
         }
       });
       ws.addEventListener("error", () => {
-        if (teleopWs !== ws || closingSockets.has(ws)) {
-          return;
-        }
+        if (teleopWs !== ws || closingSockets.has(ws)) return;
         hadError = true;
         bridgeStatus.textContent = "Bridge: unavailable on loopback ws://127.0.0.1:8765";
       });
       ws.addEventListener("close", () => {
-        if (teleopWs !== ws) {
-          return;
-        }
+        if (teleopWs !== ws) return;
         const wasIntentionalClose = closingSockets.has(ws);
         teleopWs = null;
         clearActiveDriveInputs();
@@ -2908,7 +2373,7 @@ function bootGlobeApp(): void {
     }
   });
 
-  // Stop driving cleanly on window blur / tab hidden
+  // --- Window & Keyboard Events ---
   window.addEventListener("blur", () => {
     clearActiveDriveInputs();
     stopDriveHeartbeat();
@@ -2922,7 +2387,6 @@ function bootGlobeApp(): void {
 
   const DRIVE_KEY_CODES = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
 
-  // Global keyboard handler: REQ-PG-UX-002 modifier guards + focus trap + REQ-PG-TELEOP-003 Spacebar E-Stop + WASD/Arrows
   window.addEventListener("keydown", (ev: KeyboardEvent) => {
     if (teleopOpen && !searchOpen && (ev.code === "Space" || ev.key === " " || ev.key === "Spacebar")) {
       const targetEl = ev.target instanceof HTMLElement ? ev.target : null;
@@ -2987,9 +2451,7 @@ function bootGlobeApp(): void {
       searchOpen,
     );
 
-    if (!a11y.shortcutHandled) {
-      return;
-    }
+    if (!a11y.shortcutHandled) return;
     const lower = ev.key.toLowerCase();
     if (lower === "escape") {
       if (searchOpen) {
@@ -2998,19 +2460,13 @@ function bootGlobeApp(): void {
       } else if (datePopoverOpen || axiomsOpen || detailOpen || teleopOpen || solarInspectorOpen) {
         ev.preventDefault();
         closeAllFloating();
-        if (teleopOpen) {
-          setTeleopOpenState(false);
-        } else {
-          syncPanels();
-        }
+        if (teleopOpen) setTeleopOpenState(false);
+        else syncPanels();
       }
     } else if (lower === "/" && !searchOpen) {
       ev.preventDefault();
       openSearchModal();
-    } else if (lower === "g" && !searchOpen && activeView === "earth") {
-      ev.preventDefault();
-      btnProjection.click();
-    } else if (lower === "t" && !searchOpen && activeView === "earth") {
+    } else if (lower === "t" && !searchOpen) {
       ev.preventDefault();
       setTeleopOpenState(!teleopOpen);
     }
@@ -3024,10 +2480,7 @@ function bootGlobeApp(): void {
 
   window.addEventListener("resize", () => {
     syncPanels();
-    if (activeView === "system") {
-      solarController?.resize();
-    }
-    map?.resize();
+    twinController?.resize();
   });
 
   window.addEventListener("pagehide", () => {
@@ -3037,34 +2490,43 @@ function bootGlobeApp(): void {
       window.clearInterval(solarWeatherPollTimer);
       solarWeatherPollTimer = null;
     }
-    solarController?.dispose();
+    if (earthRefreshTimer !== null) {
+      window.clearInterval(earthRefreshTimer);
+      earthRefreshTimer = null;
+    }
+    twinController?.dispose();
     abortEarthTelemetryFetches();
     disconnectBridge(true);
   });
 
-  syncBodyUi();
-  syncBasemapButtons();
+  // --- Boot Always-Live Digital Twin ---
+  if (initialHash.utcImageryDate) {
+    twinController.setUtcImageryDate(initialHash.utcImageryDate);
+    twinController.setSimulationDate(new Date(`${initialHash.utcImageryDate}T12:00:00Z`));
+  }
+  syncContextualHud();
   syncPanels();
   syncTeleopUi();
   renderPovState();
+  twinController.start();
 
-  if (activeView === "system") {
-    if (initialHash.utcImageryDate) {
-      solarController?.setSimulationDate(new Date(`${initialHash.utcImageryDate}T12:00:00Z`));
-    }
-    solarController?.start();
-    if (initialResolution.focusBodyId !== "sun") {
-      solarController?.focusBody(initialResolution.focusBodyId);
-    }
-    void fetchLiveSolarWeather();
-    solarWeatherPollTimer = window.setInterval(() => {
-      if (activeView === "system" && !document.hidden) {
-        void fetchLiveSolarWeather();
-      }
-    }, 300_000);
-  } else {
-    ensureEarthMapInitialized();
+  // Immediately hydrate live 4D graph + NOAA SWPC space weather + Earth telemetry if starting on Earth
+  void fetchAndRenderGraph();
+  void fetchLiveSolarWeather();
+  if (nearSurfaceBody === "earth") {
+    earthTelemetryLoadedOnce = true;
+    refreshActiveEarthLayers();
   }
+
+  solarWeatherPollTimer = window.setInterval(() => {
+    if (!document.hidden) {
+      void fetchLiveSolarWeather();
+    }
+  }, 300_000);
+
+  earthRefreshTimer = window.setInterval(() => {
+    refreshActiveEarthLayers();
+  }, 45_000);
 }
 
 if (document.readyState === "loading") {

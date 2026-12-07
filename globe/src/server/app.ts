@@ -200,9 +200,7 @@ function renderGlobePageHtml(defaultBody: "system" | "earth"): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${title}</title>
-  <link rel="stylesheet" href="/assets/maplibre-gl.css" />
   <link rel="stylesheet" href="/assets/globe.css" />
-  <script src="/assets/maplibre-gl-csp.js" defer></script>
   <script src="/assets/globe-app.js" defer></script>
 </head>
 <body data-surface="pact-globe" data-tier="globe" data-default-body="${defaultBody}" data-stack="PACT Globe (4D) -> Loom (3D) -> Fabric (2D) -> Thread (1D) -> Strand (0D) | Seam: Fabric <-> Fabric">

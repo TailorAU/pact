@@ -33,6 +33,7 @@ export const GLOBE_TELEMETRY_FEEDS = [
   "satellites",
   "weather",
   "infra",
+  "solar",
 ] as const;
 
 export type GlobeTelemetryFeedName = (typeof GLOBE_TELEMETRY_FEEDS)[number];
@@ -176,9 +177,12 @@ const LANDING_HTML = `<!doctype html>
     <p>Neutral open-protocol public Earth, epistemic truth/consensus graph, and Fabric-to-Fabric Seam verification plane.</p>
     <nav aria-label="PACT Globe routes">
       <ul>
-        <li><a href="/globe">Interactive PACT Globe (4D)</a></li>
+        <li><a href="/globe">Interactive PACT System &amp; Globe (4D)</a></li>
+        <li><a href="/globe/system">PACT System (4D) — Live Solar System</a></li>
+        <li><a href="/map">PACT Globe (4D) — Earth Surface</a></li>
         <li><a href="/globe/embed">Read-Only Embed Surface</a></li>
         <li><a href="/api/globe/graph">4D Epistemic Graph API</a></li>
+        <li><a href="/api/globe/solar">Live Solar System &amp; Space Weather API</a></li>
         <li><a href="/api/v1/pact/truth">PACT Public Truth API</a></li>
         <li><a href="/healthz">Health Status</a></li>
       </ul>
@@ -188,22 +192,28 @@ const LANDING_HTML = `<!doctype html>
 </html>
 `;
 
-const GLOBE_PAGE_HTML = `<!doctype html>
+function renderGlobePageHtml(defaultBody: "system" | "earth"): string {
+  const title = defaultBody === "system" ? "PACT System (4D)" : "PACT Globe (4D)";
+  return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PACT Globe (4D)</title>
+  <title>${title}</title>
   <link rel="stylesheet" href="/assets/maplibre-gl.css" />
   <link rel="stylesheet" href="/assets/globe.css" />
   <script src="/assets/maplibre-gl-csp.js" defer></script>
   <script src="/assets/globe-app.js" defer></script>
 </head>
-<body data-surface="pact-globe" data-tier="globe" data-stack="PACT Globe (4D) -> Loom (3D) -> Fabric (2D) -> Thread (1D) -> Strand (0D) | Seam: Fabric <-> Fabric">
+<body data-surface="pact-globe" data-tier="globe" data-default-body="${defaultBody}" data-stack="PACT Globe (4D) -> Loom (3D) -> Fabric (2D) -> Thread (1D) -> Strand (0D) | Seam: Fabric <-> Fabric">
   <main id="pact-globe-viewport" class="pg-viewport" role="application" aria-label="PACT Globe 4D spatial viewport"></main>
 </body>
 </html>
 `;
+}
+
+const GLOBE_SYSTEM_PAGE_HTML = renderGlobePageHtml("system");
+const GLOBE_MAP_PAGE_HTML = renderGlobePageHtml("earth");
 
 function renderEmbedPageHtml(embedHeaders: RouteHeaderMap): string {
   const safeOrigins = escapeHtmlAttr(extractSanitizedEmbedOrigins(embedHeaders));
@@ -305,7 +315,14 @@ export function classifyRouteSecurityTier(pathname: string): RouteSecurityTier {
   if (pathname === "/maplibre-gl-worker.js") {
     return "worker";
   }
-  if (pathname === "/globe" || pathname === "/globe/" || pathname === "/map" || pathname === "/map/") {
+  if (
+    pathname === "/globe" ||
+    pathname === "/globe/" ||
+    pathname === "/globe/system" ||
+    pathname === "/globe/system/" ||
+    pathname === "/map" ||
+    pathname === "/map/"
+  ) {
     return "globe";
   }
   if (pathname === "/globe/embed" || pathname === "/globe/embed/") {
@@ -630,14 +647,31 @@ async function handleRequest(
     return;
   }
 
-  if (url.pathname === "/globe" || url.pathname === "/globe/" || url.pathname === "/map" || url.pathname === "/map/") {
-    if (!requireGetOrHead(method, url.pathname === "/map" || url.pathname === "/map/" ? "/map" : "/globe", req, res, secHeaders)) {
+  if (
+    url.pathname === "/globe" ||
+    url.pathname === "/globe/" ||
+    url.pathname === "/globe/system" ||
+    url.pathname === "/globe/system/" ||
+    url.pathname === "/map" ||
+    url.pathname === "/map/"
+  ) {
+    const isMapRoute = url.pathname === "/map" || url.pathname === "/map/";
+    const isSystemRoute = url.pathname === "/globe/system" || url.pathname === "/globe/system/";
+    const routeLabel = isMapRoute ? "/map" : isSystemRoute ? "/globe/system" : "/globe";
+    if (!requireGetOrHead(method, routeLabel, req, res, secHeaders)) {
       return;
     }
-    sendBody(req, res, 200, "text/html; charset=utf-8", GLOBE_PAGE_HTML, {
-      ...secHeaders,
-      "Cache-Control": "no-store",
-    });
+    sendBody(
+      req,
+      res,
+      200,
+      "text/html; charset=utf-8",
+      isMapRoute ? GLOBE_MAP_PAGE_HTML : GLOBE_SYSTEM_PAGE_HTML,
+      {
+        ...secHeaders,
+        "Cache-Control": "no-store",
+      },
+    );
     return;
   }
 

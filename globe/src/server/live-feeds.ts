@@ -16,6 +16,7 @@ import {
   type MaritimeSocketLike,
 } from "../slices/feeds/index.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
+import { computeSolarSystemSnapshot, type SolarSpaceWeatherSummary } from "../slices/solar/index.js";
 import type { GlobeTelemetryFeedName } from "./app.js";
 
 export type FetchLike = (
@@ -40,6 +41,7 @@ export interface LiveTelemetryOptions {
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 const AVIATION_RACE_TIMEOUT_MS = 2_000;
+const SOLAR_WEATHER_TIMEOUT_MS = 2_500;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_AIRCRAFT_ITEMS = 250;
@@ -55,6 +57,9 @@ const NEMWEB_DIR_URL = "https://nemweb.com.au/Reports/Current/DispatchIS_Reports
 const EONET_OPEN_URL = "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=40";
 const USGS_QUAKES_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson";
 const RAINVIEWER_MAPS_URL = "https://api.rainviewer.com/public/weather-maps.json";
+const NOAA_SWPC_KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
+const NOAA_SWPC_PLASMA_URL = "https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind-1-hour.json";
+const NOAA_SWPC_XRAYS_URL = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json";
 // Real AEMO NEMWEB DispatchIS filenames carry 12-digit timestamps and 16-digit sequence numbers (allow 14..18).
 const NEMWEB_ZIP_RE = /PUBLIC_DISPATCHIS_(\d{12})_(\d{14,18})\.zip/g;
 const FLIGHT_ICAO_RE = /^[0-9a-f]{6}$/i;
@@ -536,6 +541,251 @@ function parseRainViewerFrames(payload: unknown): Record<string, unknown>[] {
   return out;
 }
 
+function parseFiniteNum(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function parseNoaaTimeTag(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const cleaned = raw.replace(CONTROL_CHARS_RE, " ").trim();
+  if (cleaned.length === 0 || cleaned.length > 64) {
+    return null;
+  }
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(cleaned)
+      ? `${cleaned.replace(" ", "T")}Z`
+      : cleaned;
+  return safeIsoOrNull(Date.parse(normalized));
+}
+
+export function classifyGeomagneticStormScale(kpIndex: number): string {
+  if (!Number.isFinite(kpIndex) || kpIndex < 5) {
+    return "G0 (Quiet)";
+  }
+  if (kpIndex >= 9) {
+    return "G5 (Extreme)";
+  }
+  if (kpIndex >= 8) {
+    return "G4 (Severe)";
+  }
+  if (kpIndex >= 7) {
+    return "G3 (Strong)";
+  }
+  if (kpIndex >= 6) {
+    return "G2 (Moderate)";
+  }
+  return "G1 (Minor)";
+}
+
+export function classifyXrayFlare(fluxWm2: number): { readonly xrayClass: string; readonly rScale: string } {
+  if (!Number.isFinite(fluxWm2) || fluxWm2 <= 0) {
+    return { xrayClass: "A1.0", rScale: "R0" };
+  }
+  let letter = "A";
+  let scale = 1e-8;
+  if (fluxWm2 >= 1e-4) {
+    letter = "X";
+    scale = 1e-4;
+  } else if (fluxWm2 >= 1e-5) {
+    letter = "M";
+    scale = 1e-5;
+  } else if (fluxWm2 >= 1e-6) {
+    letter = "C";
+    scale = 1e-6;
+  } else if (fluxWm2 >= 1e-7) {
+    letter = "B";
+    scale = 1e-7;
+  }
+  const magnitude = Math.max(0.1, fluxWm2 / scale);
+  const xrayClass = `${letter}${magnitude.toFixed(1)}`;
+
+  let rScale = "R0";
+  if (fluxWm2 >= 2e-3) {
+    rScale = "R5";
+  } else if (fluxWm2 >= 1e-3) {
+    rScale = "R4";
+  } else if (fluxWm2 >= 1e-4) {
+    rScale = "R3";
+  } else if (fluxWm2 >= 5e-5) {
+    rScale = "R2";
+  } else if (fluxWm2 >= 1e-5) {
+    rScale = "R1";
+  }
+  return { xrayClass, rScale };
+}
+
+export function parseNoaaPlanetaryKp(
+  payload: unknown,
+): { readonly kpIndex: number; readonly observedAt: string | null } | null {
+  if (!Array.isArray(payload) || payload.length === 0) {
+    return null;
+  }
+  if (Array.isArray(payload[0])) {
+    const header = (payload[0] as unknown[]).map((col) =>
+      typeof col === "string" ? col.trim().toLowerCase() : "",
+    );
+    const kpCol = header.findIndex((h) => h === "kp" || h === "kp_index");
+    const timeCol = header.findIndex((h) => h === "time_tag" || h === "time");
+    if (kpCol < 0) {
+      return null;
+    }
+    for (let i = payload.length - 1; i >= 1; i -= 1) {
+      const row = payload[i];
+      if (!Array.isArray(row)) {
+        continue;
+      }
+      const kp = parseFiniteNum(row[kpCol]);
+      if (kp !== null && kp >= 0 && kp <= 9.5) {
+        return {
+          kpIndex: Number(kp.toFixed(2)),
+          observedAt: timeCol >= 0 ? parseNoaaTimeTag(row[timeCol]) : null,
+        };
+      }
+    }
+    return null;
+  }
+
+  for (let i = payload.length - 1; i >= 0; i -= 1) {
+    const entry = payload[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const kp = parseFiniteNum(rec["Kp"] ?? rec["kp"] ?? rec["kp_index"]);
+    if (kp !== null && kp >= 0 && kp <= 9.5) {
+      return {
+        kpIndex: Number(kp.toFixed(2)),
+        observedAt: parseNoaaTimeTag(rec["time_tag"] ?? rec["time"]),
+      };
+    }
+  }
+  return null;
+}
+
+export function parseNoaaSolarWindPlasma(
+  payload: unknown,
+): { readonly solarWindKms: number; readonly protonDensity: number; readonly observedAt: string | null } | null {
+  if (!Array.isArray(payload) || payload.length === 0) {
+    return null;
+  }
+  if (Array.isArray(payload[0])) {
+    const header = (payload[0] as unknown[]).map((col) =>
+      typeof col === "string" ? col.trim().toLowerCase() : "",
+    );
+    const speedCol = header.findIndex((h) => h === "speed" || h === "bulk_speed");
+    const densityCol = header.findIndex((h) => h === "density" || h === "proton_density");
+    const timeCol = header.findIndex((h) => h === "time_tag" || h === "time");
+    if (speedCol < 0 || densityCol < 0) {
+      return null;
+    }
+    for (let i = payload.length - 1; i >= 1; i -= 1) {
+      const row = payload[i];
+      if (!Array.isArray(row)) {
+        continue;
+      }
+      const speed = parseFiniteNum(row[speedCol]);
+      const density = parseFiniteNum(row[densityCol]);
+      if (speed !== null && speed > 0 && speed <= 3_000 && density !== null && density >= 0 && density <= 1_000) {
+        return {
+          solarWindKms: Number(speed.toFixed(1)),
+          protonDensity: Number(density.toFixed(2)),
+          observedAt: timeCol >= 0 ? parseNoaaTimeTag(row[timeCol]) : null,
+        };
+      }
+    }
+    return null;
+  }
+
+  for (let i = payload.length - 1; i >= 0; i -= 1) {
+    const entry = payload[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const speed = parseFiniteNum(rec["speed"] ?? rec["bulk_speed"]);
+    const density = parseFiniteNum(rec["density"] ?? rec["proton_density"]);
+    if (speed !== null && speed > 0 && speed <= 3_000 && density !== null && density >= 0 && density <= 1_000) {
+      return {
+        solarWindKms: Number(speed.toFixed(1)),
+        protonDensity: Number(density.toFixed(2)),
+        observedAt: parseNoaaTimeTag(rec["time_tag"] ?? rec["time"]),
+      };
+    }
+  }
+  return null;
+}
+
+export function parseNoaaGoesXrays(
+  payload: unknown,
+): { readonly xrayFluxWm2: number; readonly xrayClass: string; readonly rScale: string; readonly observedAt: string | null } | null {
+  if (!Array.isArray(payload) || payload.length === 0) {
+    return null;
+  }
+  let fallbackCandidate: {
+    readonly xrayFluxWm2: number;
+    readonly xrayClass: string;
+    readonly rScale: string;
+    readonly observedAt: string | null;
+  } | null = null;
+
+  for (let i = payload.length - 1; i >= 0; i -= 1) {
+    const entry = payload[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const flux = parseFiniteNum(rec["flux"] ?? rec["observed_flux"]);
+    if (flux === null || flux <= 0 || flux > 1) {
+      continue;
+    }
+    const energy = typeof rec["energy"] === "string" ? rec["energy"].trim().toLowerCase() : "";
+    const { xrayClass, rScale } = classifyXrayFlare(flux);
+    const parsed = {
+      xrayFluxWm2: flux,
+      xrayClass,
+      rScale,
+      observedAt: parseNoaaTimeTag(rec["time_tag"] ?? rec["time"]),
+    };
+    if (energy === "0.1-0.8nm") {
+      return parsed;
+    }
+    if (fallbackCandidate === null) {
+      fallbackCandidate = parsed;
+    }
+  }
+  return fallbackCandidate;
+}
+
+function buildReferenceSpaceWeather(fetchedAt: string): SolarSpaceWeatherSummary {
+  return {
+    kind: "space-weather",
+    id: "noaa-swpc",
+    mode: "reference",
+    kpIndex: 1.7,
+    solarWindKms: 380.0,
+    protonDensity: 4.0,
+    xrayFluxWm2: 2.5e-7,
+    xrayClass: "B2.5",
+    stormScale: "G0 (Quiet)",
+    rScale: "R0",
+    fetchedAt,
+    source: "pact-globe-solar-reference",
+  };
+}
+
 /**
  * Builds bounded, stale-grace-cached live public telemetry route handlers for /api/globe/*
  * reusing Stage 5 feeds slice adapters, PKZIP/stream guards, NER Clause 3.9.3 parser, and orbit guards.
@@ -551,6 +801,7 @@ export function createLiveTelemetryHandlers(
       ? Math.max(1, Math.min(15_000, Math.floor(options.timeoutMs)))
       : DEFAULT_FETCH_TIMEOUT_MS;
   const aviationTimeoutMs = Math.min(timeoutMs, AVIATION_RACE_TIMEOUT_MS);
+  const solarTimeoutMs = Math.min(timeoutMs, SOLAR_WEATHER_TIMEOUT_MS);
   const rawNow = options.now ?? (() => Date.now());
   const safeNowMs = (): number => {
     const value = rawNow();
@@ -571,6 +822,10 @@ export function createLiveTelemetryHandlers(
   );
   const weatherCache = createStaleGraceCache(
     { namespace: "weather", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const solarWeatherCache = createStaleGraceCache(
+    { namespace: "solar", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
     safeNowMs,
   );
 
@@ -954,5 +1209,124 @@ export function createLiveTelemetryHandlers(
       staleReason: null,
       items: CURATED_INFRA_REFERENCE,
     }),
+
+    solar: async (_url, reqSignal) => {
+      const fallbackController = new AbortController();
+      const effectiveSignal = reqSignal ?? fallbackController.signal;
+      return invokeTelemetryAdapter(
+        {
+          adapterId: "pact-globe:solar",
+          fetch: async () => {
+            const nowMs = safeNowMs();
+            const nowIso = safeIsoTimestamp(nowMs);
+            const bodies = computeSolarSystemSnapshot(new Date(nowMs));
+
+            try {
+              const cached = await solarWeatherCache.getOrLoad("noaa-swpc-latest", async () => {
+                const sharedController = new AbortController();
+                const [kpRes, plasmaRes, xrayRes] = await Promise.allSettled([
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    NOAA_SWPC_KP_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    solarTimeoutMs,
+                    sharedController.signal,
+                  ).then((b) => parseNoaaPlanetaryKp(JSON.parse(Buffer.from(b).toString("utf8")))),
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    NOAA_SWPC_PLASMA_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    solarTimeoutMs,
+                    sharedController.signal,
+                  ).then((b) => parseNoaaSolarWindPlasma(JSON.parse(Buffer.from(b).toString("utf8")))),
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    NOAA_SWPC_XRAYS_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    solarTimeoutMs,
+                    sharedController.signal,
+                  ).then((b) => parseNoaaGoesXrays(JSON.parse(Buffer.from(b).toString("utf8")))),
+                ]);
+
+                const kp = kpRes.status === "fulfilled" ? kpRes.value : null;
+                const plasma = plasmaRes.status === "fulfilled" ? plasmaRes.value : null;
+                const xray = xrayRes.status === "fulfilled" ? xrayRes.value : null;
+
+                if (!kp && !plasma && !xray) {
+                  throw new Error("NOAA SWPC space-weather feeds unavailable");
+                }
+
+                const missing: string[] = [];
+                if (!kp) missing.push("kp");
+                if (!plasma) missing.push("plasma");
+                if (!xray) missing.push("xrays");
+
+                const fetchedAtMs = safeNowMs();
+                const kpIndex = kp ? kp.kpIndex : 1.7;
+                const solarWindKms = plasma ? plasma.solarWindKms : 380.0;
+                const protonDensity = plasma ? plasma.protonDensity : 4.0;
+                const xrayFluxWm2 = xray ? xray.xrayFluxWm2 : 2.5e-7;
+                const xrayClass = xray ? xray.xrayClass : "B2.5";
+                const rScale = xray ? xray.rScale : "R0";
+
+                return {
+                  kpIndex,
+                  solarWindKms,
+                  protonDensity,
+                  xrayFluxWm2,
+                  xrayClass,
+                  stormScale: classifyGeomagneticStormScale(kpIndex),
+                  rScale,
+                  source: missing.length === 0 ? "noaa-swpc" : "noaa-swpc-partial",
+                  partialStaleReason:
+                    missing.length > 0 ? `noaa_swpc_${missing.join("_")}_unavailable` : null,
+                  fetchedAtMs,
+                };
+              });
+
+              const isDegraded =
+                cached.mode === "degraded" || cached.value.partialStaleReason !== null;
+              const staleReason =
+                cached.mode === "degraded"
+                  ? (cached.staleReason ?? cached.value.partialStaleReason ?? "stale_cache")
+                  : cached.value.partialStaleReason;
+              const weatherFetchedAt = safeIsoTimestamp(cached.value.fetchedAtMs);
+              const weatherSummary: SolarSpaceWeatherSummary = {
+                kind: "space-weather",
+                id: "noaa-swpc",
+                mode: isDegraded ? "degraded" : "live",
+                kpIndex: cached.value.kpIndex,
+                solarWindKms: cached.value.solarWindKms,
+                protonDensity: cached.value.protonDensity,
+                xrayFluxWm2: cached.value.xrayFluxWm2,
+                xrayClass: cached.value.xrayClass,
+                stormScale: cached.value.stormScale,
+                rScale: cached.value.rScale,
+                fetchedAt: weatherFetchedAt,
+                source: cached.value.source,
+              };
+              return {
+                mode: isDegraded ? "degraded" : "live",
+                source: cached.value.source,
+                fetchedAt: weatherFetchedAt,
+                staleReason,
+                items: [weatherSummary, ...bodies],
+              };
+            } catch {
+              const refWeather = buildReferenceSpaceWeather(nowIso);
+              return {
+                mode: "reference",
+                source: "pact-globe-solar-reference",
+                fetchedAt: nowIso,
+                staleReason: "noaa_swpc_unavailable",
+                items: [refWeather, ...bodies],
+              };
+            }
+          },
+        },
+        {},
+        effectiveSignal,
+      );
+    },
   };
 }

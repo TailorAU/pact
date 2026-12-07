@@ -36,6 +36,10 @@ test("classifyRouteSecurityTier maps exact four security tiers without leaking o
   assert.equal(classifyRouteSecurityTier("/globe"), "globe");
   assert.equal(classifyRouteSecurityTier("/globe/"), "globe");
   assert.equal(classifyRouteSecurityTier("/globe///"), "default");
+  assert.equal(classifyRouteSecurityTier("/globe/system"), "globe");
+  assert.equal(classifyRouteSecurityTier("/globe/system/"), "globe");
+  assert.equal(classifyRouteSecurityTier("/globe/system///"), "default");
+  assert.equal(classifyRouteSecurityTier("/globe/system/nonexistent"), "default");
   assert.equal(classifyRouteSecurityTier("/map"), "globe");
   assert.equal(classifyRouteSecurityTier("/map/"), "globe");
   assert.equal(classifyRouteSecurityTier("/map///"), "default");
@@ -129,8 +133,8 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
     assert.equal(healthJson.surface, "PACT Globe (4D)");
     assert.deepEqual(healthJson.requirements, { total: 40, done: 40 });
 
-    // 3. GET /globe, /globe/, /map, /map/ (PGB-002) and /favicon.ico (PGB-007)
-    for (const p of ["/globe", "/globe/", "/map", "/map/"]) {
+    // 3. GET /globe, /globe/, /globe/system, /globe/system/, /map, /map/ (PGB-002) and /favicon.ico (PGB-007)
+    for (const p of ["/globe", "/globe/", "/globe/system", "/globe/system/", "/map", "/map/"]) {
       const globeRes = await fetch(`${base}${p}`);
       assert.equal(globeRes.status, 200, `Expected 200 for ${p}`);
       assert.match(globeRes.headers.get("content-type") ?? "", /^text\/html;/);
@@ -139,6 +143,13 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       const globeHtml = await globeRes.text();
       assert.match(globeHtml, /PACT Globe \(4D\)/);
       assert.match(globeHtml, /Fabric/);
+      if (p.startsWith("/map")) {
+        assert.match(globeHtml, /<title>PACT Globe \(4D\)<\/title>/);
+        assert.match(globeHtml, /data-default-body="earth"/);
+      } else {
+        assert.match(globeHtml, /<title>PACT System \(4D\)<\/title>/);
+        assert.match(globeHtml, /data-default-body="system"/);
+      }
       assertExternalScriptsOnly(globeHtml, ["/assets/maplibre-gl-csp.js", "/assets/globe-app.js"]);
     }
 
@@ -315,6 +326,7 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       "/healthz",
       "/favicon.ico",
       "/globe",
+      "/globe/system",
       "/map",
       "/globe/embed",
       "/maplibre-gl-worker.js",
@@ -324,6 +336,7 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
       "/api/globe/earth",
       "/api/globe/weather",
       "/api/globe/infra",
+      "/api/globe/solar",
     ]) {
       const mRes = await fetch(`${base}${roPath}`, { method: "POST" });
       assert.equal(mRes.status, 405, `Expected 405 for POST ${roPath}`);
@@ -332,7 +345,15 @@ test("Stage 5 live HTTP server serves /, /healthz, /globe, /globe/embed, /maplib
 
     // 9. 404 PACT §A.1 error emits default CSP (zero privilege leak on /globe///, /map///, or /globe/embed///)
     //    and static description (zero pathname reflection)
-    for (const nfPath of ["/does-not-exist", "/globe///", "/map///", "/globe/embed///", "/<script>alert(1)</script>"]) {
+    for (const nfPath of [
+      "/does-not-exist",
+      "/globe///",
+      "/globe/system///",
+      "/globe/system/nonexistent",
+      "/map///",
+      "/globe/embed///",
+      "/<script>alert(1)</script>",
+    ]) {
       const notFound = await fetch(`${base}${nfPath}`);
       assert.equal(notFound.status, 404, `Expected 404 for ${nfPath}`);
       const nfCsp = parseCspDirectiveTokens(notFound.headers.get("content-security-policy") ?? "").directives;
@@ -462,7 +483,7 @@ test("Celestial CSP allowlist: default imagery origins permit Moon & Mars tiles 
     assert.equal(rootCsp.get("connect-src")?.has(celestialOrigin), false);
     assert.equal(rootCsp.get("img-src")?.has(celestialOrigin), false);
 
-    for (const route of ["/globe", "/map", "/maplibre-gl-worker.js", "/globe/embed"]) {
+    for (const route of ["/globe", "/globe/system", "/map", "/maplibre-gl-worker.js", "/globe/embed"]) {
       const res = await fetch(`${base}${route}`);
       assert.equal(res.status, 200);
       const csp = parseCspDirectiveTokens(res.headers.get("content-security-policy") ?? "").directives;

@@ -402,8 +402,10 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
     "https://partner.example.test",
   ]);
   assert.deepEqual(envCfg.imageryOrigins, DEFAULT_IMAGERY_ORIGINS);
-  assert.equal(envCfg.imageryOrigins.includes("https://gibs.earthdata.nasa.gov"), true);
-  assert.equal(envCfg.imageryOrigins.includes("https://cartocdn-gusc.global.ssl.fastly.net"), true);
+  assert.deepEqual(envCfg.imageryOrigins, [
+    "https://gibs.earthdata.nasa.gov",
+    "https://cartocdn-gusc.global.ssl.fastly.net",
+  ]);
 
   // Subprocess verification of compiled CLI entrypoint (including effective embed ancestor count & PORT env)
   const cliScript = path.join(GLOBE_PACKAGE_ROOT, "dist", "src", "server", "cli.js");

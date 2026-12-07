@@ -42,7 +42,7 @@ interface MapLibreMapInstance {
   on(event: string, layerId: string, listener: (ev: MapLibreMapEvent) => void): void;
   once(event: string, listener: (ev?: MapLibreMapEvent) => void): void;
   setProjection(spec: { readonly type: "globe" | "mercator" }): void;
-  setStyle(style: string | Record<string, unknown>): void;
+  setStyle(style: string | Record<string, unknown>, options?: { readonly diff?: boolean }): void;
   getStyle(): MapLibreStyleSummary | undefined;
   addSource(id: string, spec: Record<string, unknown>): void;
   getSource(id: string): MapLibreGeoJsonSource | undefined;

@@ -286,3 +286,24 @@ export function pickForegroundEpistemicFeatureId(
   }
   return generateAntimeridianArcAndPick(0, 0, candidates).pickedId;
 }
+
+export {
+  buildCelestialGraphData,
+  buildCelestialMapStyle,
+  CELESTIAL_BODIES,
+  CELESTIAL_IMAGERY_ORIGIN,
+  CELESTIAL_SURFACE_LAYER_PREFIX,
+  CELESTIAL_SURFACE_SOURCE_PREFIX,
+  EARTH_BODY_SPEC,
+  getCelestialBodySpec,
+  getCelestialSurfaceLayerId,
+  getCelestialSurfaceSourceId,
+  isCelestialBodyId,
+  isEarthOnlyTelemetryAllowed,
+  MARS_BODY_SPEC,
+  MARS_OPM_TILE_URL,
+  MOON_BODY_SPEC,
+  MOON_OPM_TILE_URL,
+  type CelestialBodyId,
+  type CelestialBodySpec,
+} from "./celestial-bodies.js";

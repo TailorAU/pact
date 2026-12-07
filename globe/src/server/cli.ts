@@ -36,10 +36,16 @@ function splitCsvEnv(value: string | undefined, fallback: readonly string[]): re
     .filter((entry) => entry.length > 0);
 }
 
+export const DEFAULT_TILE_ORIGINS: readonly string[] = ["https://tiles.openfreemap.org"];
+export const DEFAULT_IMAGERY_ORIGINS: readonly string[] = [
+  "https://gibs.earthdata.nasa.gov",
+  "https://cartocdn-gusc.global.ssl.fastly.net",
+];
+
 export function loadSecurityConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SecurityPolicyConfig {
   return {
-    tileOrigins: splitCsvEnv(env["PACT_TILE_ORIGINS"], ["https://tiles.openfreemap.org"]),
-    imageryOrigins: splitCsvEnv(env["PACT_IMAGERY_ORIGINS"], ["https://gibs.earthdata.nasa.gov"]),
+    tileOrigins: splitCsvEnv(env["PACT_TILE_ORIGINS"], DEFAULT_TILE_ORIGINS),
+    imageryOrigins: splitCsvEnv(env["PACT_IMAGERY_ORIGINS"], DEFAULT_IMAGERY_ORIGINS),
     teleopRelayOrigins: splitCsvEnv(env["PACT_TELEOP_RELAY_ORIGINS"], []),
     embedFrameAncestors: splitCsvEnv(env["PACT_EMBED_FRAME_ANCESTORS"], []),
     radarAllowedHosts: splitCsvEnv(env["PACT_RADAR_ALLOWED_HOSTS"], ["tilecache.rainviewer.com"]),

@@ -281,6 +281,23 @@ test("M6 UX-004: strict ICAO hex, UTC imagery dates, UNIVERSAL jurisdiction, cas
   assert.equal(univ.jurisdiction, "UNIVERSAL");
   assert.equal(univ.serializedHash, "#gv=q:UNIVERSAL");
 
+  // Celestial body deep-link tokens (b:moon / b:mars) normalize cleanly, omit default earth, reject invalid bodies, and never weaken r: stripping
+  const moonHash = ux.parseAndSerializeGlobeHash("#gv=b:MOON;r:-27.12345,153.54321", true);
+  assert.equal(moonHash.body, "moon");
+  assert.equal(moonHash.serializedHash, "#gv=b:moon");
+
+  const marsHash = ux.parseAndSerializeGlobeHash("#gv=m:epistemic;b:mars;robot:-27.12,153.54", true);
+  assert.equal(marsHash.body, "mars");
+  assert.equal(marsHash.serializedHash, "#gv=m:epistemic;b:mars");
+
+  const earthHash = ux.parseAndSerializeGlobeHash("#gv=b:earth", false);
+  assert.equal(earthHash.body, "earth");
+  assert.equal(earthHash.serializedHash, "");
+
+  const invalidBodyHash = ux.parseAndSerializeGlobeHash("#gv=b:pluto", false);
+  assert.equal(invalidBodyHash.body, null);
+  assert.equal(invalidBodyHash.serializedHash, "");
+
   // serializeGlobeHash normalizes mixed case across all fields consistently
   assert.equal(
     ux.serializeGlobeHash({

@@ -33,20 +33,26 @@ import {
 } from "../slices/ux/index.js";
 import {
   type BasemapMode,
+  buildCelestialGraphData,
+  buildCelestialMapStyle,
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
   buildGibsTileUrl,
+  CELESTIAL_BODIES,
+  type CelestialBodyId,
   createEpistemicWebGl2CustomLayer,
   createTextElement,
   EARTH_SOURCE_ID,
   EPISTEMIC_EDGES_SOURCE_ID,
   EPISTEMIC_NODES_SOURCE_ID,
   FLIGHTS_SOURCE_ID,
+  getCelestialBodySpec,
   GIBS_LAYER_ID,
   GIBS_SOURCE_ID,
   type GlobeGraphApiResponse,
   type GraphMetaEntry,
   installPactDataLayers,
+  isEarthOnlyTelemetryAllowed,
   OPENFREEMAP_DARK_STYLE,
   OPENFREEMAP_LIGHT_STYLE,
   PACT_WEBGL2_LAYER_ID,
@@ -143,13 +149,16 @@ function bootGlobeApp(): void {
   maplibregl.setWorkerUrl("/maplibre-gl-worker.js");
 
   const initialHash = parseGlobeHash(window.location.hash);
+  let activeBody: CelestialBodyId = initialHash.body ?? "earth";
   let projectionMode: "globe" | "mercator" = "globe";
   let basemapMode: BasemapMode = "dark";
   let vectorBaseStyle: "dark" | "light" = "dark";
   let utcImageryDate = initialHash.utcImageryDate ?? defaultUtcImageryDate();
   let selectedJurisdiction = initialHash.jurisdiction ?? "";
   let selectedYear: number | null = parseYearFromTimeHorizon(initialHash.timeHorizon);
-  let graphData: GlobeGraphApiResponse | null = null;
+  let earthGraphData: GlobeGraphApiResponse | null = null;
+  let lastEarthModeBadgeText = "REFERENCE";
+  let lastEarthModeBadgeClass = "pg-badge pg-badge-reference";
   let detailMode: "none" | "entity" | "energy" = "none";
   const initialToggleLayers: TelemetryLayerKey[] = initialHash.layers.filter((l): l is TelemetryLayerKey =>
     TOGGLEABLE_LAYERS.has(l as TelemetryLayerKey),
@@ -161,10 +170,18 @@ function bootGlobeApp(): void {
   let detailOpen = false;
   let searchOpen = false;
   let mapLoaded = false;
+  let styleChangeSeq = 0;
   let lastLayoutZoom = 2.1;
   let activeCustomLayerCount = 0;
   let lastFocusedBeforeSearch: HTMLElement | null = null;
   const webgl2LayerHandle = createEpistemicWebGl2CustomLayer();
+
+  function getActiveGraphData(): GlobeGraphApiResponse | null {
+    if (activeBody === "earth") {
+      return earthGraphData;
+    }
+    return buildCelestialGraphData(activeBody);
+  }
 
   // Per-channel fetch cancellation & sequencing (prevents stale async races)
   let graphAbort: AbortController | null = null;
@@ -217,6 +234,7 @@ function bootGlobeApp(): void {
       jurisdiction: selectedJurisdiction || null,
       layers: [...activeLayers],
       timeHorizon: selectedYear !== null ? `${String(selectedYear).padStart(4, "0")}-12-31` : "now",
+      body: activeBody,
     });
   }
 
@@ -257,7 +275,31 @@ function bootGlobeApp(): void {
   const modePill = createTextElement("nav", "pg-surface pg-mode-pill");
   modePill.id = "hud-mode-pill";
   modePill.dataset["hud"] = "top-mode-pill";
-  modePill.setAttribute("aria-label", "PACT Globe view and layer controls");
+  modePill.setAttribute("aria-label", "PACT Globe planetary body, view, and layer controls");
+
+  const bodyGroup = createTextElement("div", "pg-body-group");
+  bodyGroup.id = "hud-body-switcher";
+  bodyGroup.setAttribute("role", "group");
+  bodyGroup.setAttribute("aria-label", "Planetary body switcher");
+
+  const bodyButtonMap = {} as Record<CelestialBodyId, HTMLButtonElement>;
+  for (const bodyId of CELESTIAL_BODIES) {
+    const spec = getCelestialBodySpec(bodyId);
+    const isInitial = bodyId === activeBody;
+    const btn = createTextElement(
+      "button",
+      isInitial ? "pg-btn pg-btn-compact pg-body-btn pg-btn-active" : "pg-btn pg-btn-compact pg-body-btn",
+      spec.label,
+    );
+    btn.type = "button";
+    btn.dataset["body"] = bodyId;
+    btn.setAttribute("aria-pressed", String(isInitial));
+    bodyButtonMap[bodyId] = btn;
+    bodyGroup.append(btn);
+  }
+
+  const pillDivider = createTextElement("span", "pg-pill-divider");
+  pillDivider.setAttribute("aria-hidden", "true");
 
   const btnProjection = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "3D");
   btnProjection.type = "button";
@@ -286,8 +328,9 @@ function bootGlobeApp(): void {
   btnEnergy.type = "button";
   btnEnergy.setAttribute("aria-pressed", "false");
 
-  const btnEarth = createTextElement("button", "pg-btn pg-btn-compact", "Earth");
+  const btnEarth = createTextElement("button", "pg-btn pg-btn-compact", "Events");
   btnEarth.type = "button";
+  btnEarth.setAttribute("aria-label", "Toggle Earth natural events layer");
   btnEarth.setAttribute("aria-pressed", "false");
 
   const btnOrbits = createTextElement("button", "pg-btn pg-btn-compact", "Orbits");
@@ -304,7 +347,19 @@ function bootGlobeApp(): void {
     orbits: btnOrbits,
   };
 
+  const earthOnlyControls: readonly HTMLButtonElement[] = [
+    btnBasemapDark,
+    btnBasemapLight,
+    btnBasemapSatellite,
+    btnFlights,
+    btnEnergy,
+    btnEarth,
+    btnOrbits,
+  ];
+
   modePill.append(
+    bodyGroup,
+    pillDivider,
     btnProjection,
     btnBasemapDark,
     btnBasemapLight,
@@ -757,12 +812,45 @@ function bootGlobeApp(): void {
   );
 
   // --- Panel visibility coordinator (guarantees zero overlap across viewports) ---
+  function syncBodyUi(): void {
+    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
+    const spec = getCelestialBodySpec(activeBody);
+    document.body.dataset["body"] = activeBody;
+    brandTitle.textContent = spec.brandTitle;
+    searchInput.placeholder = spec.searchPlaceholder;
+    if (activeBody === "moon") {
+      modeBadge.textContent = spec.badgeLabel;
+      modeBadge.className = "pg-badge pg-badge-moon";
+    } else if (activeBody === "mars") {
+      modeBadge.textContent = spec.badgeLabel;
+      modeBadge.className = "pg-badge pg-badge-mars";
+    } else {
+      modeBadge.textContent = lastEarthModeBadgeText;
+      modeBadge.className = lastEarthModeBadgeClass;
+    }
+    for (const bodyId of CELESTIAL_BODIES) {
+      const btn = bodyButtonMap[bodyId];
+      const active = bodyId === activeBody;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("pg-btn-active", active);
+    }
+    for (const ctrl of earthOnlyControls) {
+      ctrl.hidden = !isEarth;
+    }
+    btnDateDesktop.hidden = !isEarth;
+    btnMobileDate.hidden = !isEarth;
+    if (!isEarth) {
+      datePopoverOpen = false;
+    }
+  }
+
   function syncPanels(): void {
     const isNarrow = window.innerWidth < 1120;
-    // REQ-PG-UX-001: 4D dock hides automatically whenever Teleop Cockpit opens!
-    dock4d.hidden = teleopOpen;
+    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
+    // REQ-PG-UX-001: 4D dock hides automatically whenever Teleop Cockpit opens (or on Moon/Mars)!
+    dock4d.hidden = teleopOpen || !isEarth;
     teleopDrawer.hidden = !teleopOpen;
-    datePopover.hidden = !datePopoverOpen;
+    datePopover.hidden = !datePopoverOpen || !isEarth;
     axiomsDrawer.hidden = !axiomsOpen || (isNarrow && (teleopOpen || datePopoverOpen));
     detailDrawer.hidden = !detailOpen || (isNarrow && (teleopOpen || datePopoverOpen));
     modalBackdrop.hidden = !searchOpen;
@@ -1018,17 +1106,31 @@ function bootGlobeApp(): void {
   }
 
   // --- MapLibre GL Initialization (PGB-006: compact attributionControl) ---
+  const initialBodySpec = getCelestialBodySpec(activeBody);
+  const initialMapStyle: string | Record<string, unknown> =
+    activeBody === "earth" ? OPENFREEMAP_DARK_STYLE : buildCelestialMapStyle(activeBody, projectionMode);
   const map = new maplibregl.Map({
     container,
-    style: OPENFREEMAP_DARK_STYLE,
-    center: [135, -24],
-    zoom: 2.1,
-    pitch: 22,
+    style: initialMapStyle,
+    center: [...initialBodySpec.defaultCenter],
+    zoom: initialBodySpec.defaultZoom,
+    pitch: initialBodySpec.defaultPitch,
     bearing: 0,
     attributionControl: { compact: true },
   });
 
+  function abortEarthTelemetryFetches(): void {
+    for (const key of ["flights", "energy", "earth", "orbits"] as const) {
+      layerAbort[key]?.abort();
+      layerAbort[key] = null;
+      layerSeq[key] += 1;
+    }
+  }
+
   function applyVisibleTelemetryLayers(): void {
+    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+      return;
+    }
     if (map.getLayer("pact-live-flights-layer")) {
       map.setLayoutProperty("pact-live-flights-layer", "visibility", activeLayers.has("flights") ? "visible" : "none");
       if (cachedFlightsGeoJson) {
@@ -1053,18 +1155,36 @@ function bootGlobeApp(): void {
 
   function hydrateMapLayers(): void {
     mapLoaded = true;
+    const isEarth = isEarthOnlyTelemetryAllowed(activeBody);
     setMapProjectionSafe(map, projectionMode);
     activeCustomLayerCount = installPactDataLayers(
       map,
-      basemapMode === "satellite",
+      isEarth && basemapMode === "satellite",
       utcImageryDate,
       webgl2LayerHandle.layer,
+      isEarth,
     );
-    applyVisibleTelemetryLayers();
-    if (graphData) {
-      renderGraphOnMap(graphData);
+    if (isEarth) {
+      applyVisibleTelemetryLayers();
+    }
+    const activeGraph = getActiveGraphData();
+    if (activeGraph) {
+      renderGraphOnMap(activeGraph);
     }
     updateZoomBadges();
+  }
+
+  function loadStyleWithHydration(styleSpec: string | Record<string, unknown>, onReady?: () => void): void {
+    const mySeq = ++styleChangeSeq;
+    mapLoaded = false;
+    map.once("style.load", () => {
+      if (mySeq !== styleChangeSeq) {
+        return;
+      }
+      hydrateMapLayers();
+      onReady?.();
+    });
+    map.setStyle(styleSpec, { diff: false });
   }
 
   const canvas = map.getCanvas();
@@ -1240,8 +1360,8 @@ function bootGlobeApp(): void {
       if (ac.signal.aborted || mySeq !== graphSeq) {
         return;
       }
-      graphData = data;
-      if (mapLoaded) {
+      earthGraphData = data;
+      if (mapLoaded && activeBody === "earth") {
         renderGraphOnMap(data);
       }
     } catch {
@@ -1254,6 +1374,9 @@ function bootGlobeApp(): void {
     turningOn: boolean,
     persistHash: boolean,
   ): Promise<void> {
+    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+      return;
+    }
     const btn = layerButtonMap[layerKey];
     layerAbort[layerKey]?.abort();
     layerAbort[layerKey] = null;
@@ -1284,16 +1407,29 @@ function bootGlobeApp(): void {
         const res = await fetch(`/api/globe/flights?lat=${c.lat.toFixed(2)}&lon=${c.lng.toFixed(2)}&dist=250`, {
           signal: ac.signal,
         });
-        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.flights || !activeLayers.has("flights")) {
+        if (
+          !res.ok ||
+          ac.signal.aborted ||
+          mySeq !== layerSeq.flights ||
+          !activeLayers.has("flights") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const payload = (await res.json()) as TelemetryResponse;
-        if (ac.signal.aborted || mySeq !== layerSeq.flights || !activeLayers.has("flights")) {
+        if (
+          ac.signal.aborted ||
+          mySeq !== layerSeq.flights ||
+          !activeLayers.has("flights") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const safeMode = Object.hasOwn(MODE_BADGE_CLASS_MAP, payload.mode) ? payload.mode : "reference";
-        modeBadge.textContent = safeMode.toUpperCase();
-        modeBadge.className = MODE_BADGE_CLASS_MAP[safeMode] ?? "pg-badge pg-badge-reference";
+        lastEarthModeBadgeText = safeMode.toUpperCase();
+        lastEarthModeBadgeClass = MODE_BADGE_CLASS_MAP[safeMode] ?? "pg-badge pg-badge-reference";
+        modeBadge.textContent = lastEarthModeBadgeText;
+        modeBadge.className = lastEarthModeBadgeClass;
         const features = payload.items
           .filter(
             (i) =>
@@ -1326,11 +1462,22 @@ function bootGlobeApp(): void {
       layerAbort.earth = ac;
       try {
         const res = await fetch("/api/globe/earth-events", { signal: ac.signal });
-        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.earth || !activeLayers.has("earth")) {
+        if (
+          !res.ok ||
+          ac.signal.aborted ||
+          mySeq !== layerSeq.earth ||
+          !activeLayers.has("earth") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const payload = (await res.json()) as TelemetryResponse;
-        if (ac.signal.aborted || mySeq !== layerSeq.earth || !activeLayers.has("earth")) {
+        if (
+          ac.signal.aborted ||
+          mySeq !== layerSeq.earth ||
+          !activeLayers.has("earth") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const features = payload.items
@@ -1367,11 +1514,22 @@ function bootGlobeApp(): void {
       layerAbort.orbits = ac;
       try {
         const res = await fetch("/api/globe/satellites", { signal: ac.signal });
-        if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.orbits || !activeLayers.has("orbits")) {
+        if (
+          !res.ok ||
+          ac.signal.aborted ||
+          mySeq !== layerSeq.orbits ||
+          !activeLayers.has("orbits") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const payload = (await res.json()) as TelemetryResponse;
-        if (ac.signal.aborted || mySeq !== layerSeq.orbits || !activeLayers.has("orbits")) {
+        if (
+          ac.signal.aborted ||
+          mySeq !== layerSeq.orbits ||
+          !activeLayers.has("orbits") ||
+          !isEarthOnlyTelemetryAllowed(activeBody)
+        ) {
           return;
         }
         const features: Record<string, unknown>[] = [];
@@ -1436,11 +1594,22 @@ function bootGlobeApp(): void {
     layerAbort.energy = ac;
     try {
       const res = await fetch("/api/globe/energy", { signal: ac.signal });
-      if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.energy || !activeLayers.has("energy")) {
+      if (
+        !res.ok ||
+        ac.signal.aborted ||
+        mySeq !== layerSeq.energy ||
+        !activeLayers.has("energy") ||
+        !isEarthOnlyTelemetryAllowed(activeBody)
+      ) {
         return;
       }
       const payload = (await res.json()) as TelemetryResponse;
-      if (ac.signal.aborted || mySeq !== layerSeq.energy || !activeLayers.has("energy")) {
+      if (
+        ac.signal.aborted ||
+        mySeq !== layerSeq.energy ||
+        !activeLayers.has("energy") ||
+        !isEarthOnlyTelemetryAllowed(activeBody)
+      ) {
         return;
       }
       showEnergyPanel(payload);
@@ -1464,6 +1633,9 @@ function bootGlobeApp(): void {
   }
 
   function applyBasemapMode(nextMode: BasemapMode, forceSatelliteRefresh = false): void {
+    if (!isEarthOnlyTelemetryAllowed(activeBody)) {
+      return;
+    }
     const prevMode = basemapMode;
     basemapMode = nextMode;
     syncBasemapButtons();
@@ -1471,11 +1643,7 @@ function bootGlobeApp(): void {
     if (nextMode === "dark" || nextMode === "light") {
       if (vectorBaseStyle !== nextMode) {
         vectorBaseStyle = nextMode;
-        mapLoaded = false;
-        map.once("style.load", () => {
-          hydrateMapLayers();
-        });
-        map.setStyle(nextMode === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE);
+        loadStyleWithHydration(nextMode === "light" ? OPENFREEMAP_LIGHT_STYLE : OPENFREEMAP_DARK_STYLE);
         return;
       }
       if (mapLoaded && map.getLayer(GIBS_LAYER_ID)) {
@@ -1517,17 +1685,66 @@ function bootGlobeApp(): void {
     }
   }
 
+  function switchCelestialBody(nextBody: CelestialBodyId, persistHash = true): void {
+    if (nextBody === activeBody) {
+      return;
+    }
+    abortEarthTelemetryFetches();
+    detailOpen = false;
+    detailMode = "none";
+    datePopoverOpen = false;
+    activeBody = nextBody;
+    syncBodyUi();
+    syncPanels();
+    if (persistHash) {
+      syncUrlHash();
+    }
+
+    const spec = getCelestialBodySpec(nextBody);
+    const nextStyle: string | Record<string, unknown> =
+      nextBody === "earth"
+        ? vectorBaseStyle === "light"
+          ? OPENFREEMAP_LIGHT_STYLE
+          : OPENFREEMAP_DARK_STYLE
+        : buildCelestialMapStyle(nextBody, projectionMode);
+
+    loadStyleWithHydration(nextStyle, () => {
+      map.flyTo({
+        center: [...spec.defaultCenter],
+        zoom: spec.defaultZoom,
+        pitch: spec.defaultPitch,
+        bearing: 0,
+        duration: 600,
+      });
+      if (nextBody === "earth") {
+        if (!earthGraphData) {
+          void fetchAndRenderGraph();
+        }
+        for (const layerKey of [...activeLayers]) {
+          if (
+            (layerKey === "flights" && !cachedFlightsGeoJson) ||
+            (layerKey === "earth" && !cachedEarthGeoJson) ||
+            (layerKey === "orbits" && !cachedSatellitesGeoJson)
+          ) {
+            void setTelemetryLayerState(layerKey, true, false);
+          }
+        }
+      }
+    });
+  }
+
   // --- Search Modal Rendering & Focus Trap (REQ-PG-UX-002) ---
   function renderSearchResults(query: string): void {
     searchResults.replaceChildren();
-    if (!graphData) {
+    const activeGraph = getActiveGraphData();
+    if (!activeGraph) {
       searchResults.append(createTextElement("div", "pg-meta-row", "Loading 4D graph..."));
       return;
     }
     const q = query.trim().toLowerCase();
-    const allNodes = [...graphData.snapshot.groundNodes, ...graphData.snapshot.universalAxioms];
+    const allNodes = [...activeGraph.snapshot.groundNodes, ...activeGraph.snapshot.universalAxioms];
     const matches = allNodes.filter((n) => {
-      const meta = Object.hasOwn(graphData!.metadata, n.id) ? graphData!.metadata[n.id] : undefined;
+      const meta = Object.hasOwn(activeGraph.metadata, n.id) ? activeGraph.metadata[n.id] : undefined;
       if (!q) {
         return true;
       }
@@ -1539,7 +1756,7 @@ function bootGlobeApp(): void {
       );
     });
     for (const node of matches.slice(0, 12)) {
-      const meta = Object.hasOwn(graphData.metadata, node.id) ? graphData.metadata[node.id] : undefined;
+      const meta = Object.hasOwn(activeGraph.metadata, node.id) ? activeGraph.metadata[node.id] : undefined;
       const btn = createTextElement("button", "pg-card-btn");
       btn.type = "button";
       btn.append(
@@ -1597,6 +1814,10 @@ function bootGlobeApp(): void {
     setMapProjectionSafe(map, projectionMode);
     updateZoomBadges();
   });
+
+  for (const bodyId of CELESTIAL_BODIES) {
+    bodyButtonMap[bodyId].addEventListener("click", () => switchCelestialBody(bodyId, true));
+  }
 
   btnBasemapDark.addEventListener("click", () => applyBasemapMode("dark"));
   btnBasemapLight.addEventListener("click", () => applyBasemapMode("light"));
@@ -2077,25 +2298,36 @@ function bootGlobeApp(): void {
   map.on("load", () => {
     hydrateMapLayers();
     void fetchAndRenderGraph();
-    for (const layerKey of initialToggleLayers) {
-      void setTelemetryLayerState(layerKey, true, false);
+    if (isEarthOnlyTelemetryAllowed(activeBody)) {
+      for (const layerKey of initialToggleLayers) {
+        void setTelemetryLayerState(layerKey, true, false);
+      }
     }
   });
 
   map.on("zoom", updateZoomBadges);
   map.on("zoomend", () => {
-    if (!graphData || !mapLoaded) {
+    const activeGraph = getActiveGraphData();
+    if (!activeGraph || !mapLoaded) {
       return;
     }
     const nextZoom = map.getZoom();
     if (Math.abs(nextZoom - lastLayoutZoom) >= 0.4) {
-      renderGraphOnMap(graphData);
+      renderGraphOnMap(activeGraph);
     }
   });
 
+  map.on("mouseenter", "pact-4d-nodes-core", () => {
+    canvas.style.cursor = "pointer";
+  });
+  map.on("mouseleave", "pact-4d-nodes-core", () => {
+    canvas.style.cursor = "";
+  });
+
   map.on("click", "pact-4d-nodes-core", (ev) => {
+    const activeGraph = getActiveGraphData();
     const id = pickForegroundEpistemicFeatureId(ev.features);
-    if (!id || !graphData) {
+    if (!id || !activeGraph) {
       return;
     }
     if (id.startsWith("cluster:")) {
@@ -2105,9 +2337,9 @@ function bootGlobeApp(): void {
       }
       return;
     }
-    const found = graphData.snapshot.groundNodes.find((n) => n.id === id);
+    const found = activeGraph.snapshot.groundNodes.find((n) => n.id === id);
     if (found) {
-      const meta = Object.hasOwn(graphData.metadata, id) ? graphData.metadata[id] : undefined;
+      const meta = Object.hasOwn(activeGraph.metadata, id) ? activeGraph.metadata[id] : undefined;
       showEntityDetail(found, meta);
     }
   });
@@ -2119,12 +2351,11 @@ function bootGlobeApp(): void {
 
   window.addEventListener("pagehide", () => {
     graphAbort?.abort();
-    for (const k of ["flights", "energy", "earth", "orbits"] as const) {
-      layerAbort[k]?.abort();
-    }
+    abortEarthTelemetryFetches();
     disconnectBridge(true);
   });
 
+  syncBodyUi();
   syncBasemapButtons();
   syncPanels();
   syncTeleopUi();

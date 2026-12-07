@@ -5,8 +5,13 @@ import zlib from "node:zlib";
 import { STAGE4_CSP_TEST_CONFIG } from "../../src/gates/csp-gate.js";
 import { createGlobeServer, GLOBE_TELEMETRY_FEEDS } from "../../src/server/app.js";
 import {
+  classifyGeomagneticStormScale,
+  classifyXrayFlare,
   createLiveTelemetryHandlers,
   type FetchLike,
+  parseNoaaGoesXrays,
+  parseNoaaPlanetaryKp,
+  parseNoaaSolarWindPlasma,
   selectLatestNemwebDispatchZip,
 } from "../../src/server/live-feeds.js";
 import {
@@ -290,6 +295,36 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         }),
       );
     }
+    if (parsedUrl.hostname === "services.swpc.noaa.gov") {
+      if (parsedUrl.pathname.endsWith("noaa-planetary-k-index.json")) {
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify([
+            ["time_tag", "Kp", "a_running", "station_count"],
+            ["2026-12-04 03:00:00.000", "3.33", "18", "8"],
+          ]),
+        );
+      }
+      if (parsedUrl.pathname.endsWith("propagated-solar-wind-1-hour.json")) {
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify([
+            ["time_tag", "speed", "density", "temperature"],
+            ["2026-12-04T03:50:00Z", 462.8, 5.4, 92000],
+            ["2026-12-04T03:55:00Z", null, null, null],
+          ]),
+        );
+      }
+      if (parsedUrl.pathname.endsWith("xrays-6-hour.json")) {
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify([
+            { time_tag: "2026-12-04T03:58:00Z", flux: 2.1e-7, energy: "0.05-0.4nm" },
+            { time_tag: "2026-12-04T03:59:00Z", flux: 2.4e-6, energy: "0.1-0.8nm" },
+          ]),
+        );
+      }
+    }
     return makeStreamingMockResponse(404, "not found");
   };
 
@@ -360,6 +395,20 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         assert.equal(body.mode, "reference");
         assert.equal(body.source, "pact-globe-infra-reference");
         assert.ok(body.items.length >= 4);
+      } else if (feed === "solar") {
+        assert.equal(body.mode, "live");
+        assert.equal(body.source, "noaa-swpc");
+        assert.equal(body.items.length, 26);
+        const weather = body.items[0]!;
+        assert.equal(weather["kind"], "space-weather");
+        assert.equal(weather["kpIndex"], 3.33);
+        assert.equal(weather["solarWindKms"], 462.8);
+        assert.equal(weather["protonDensity"], 5.4);
+        assert.equal(weather["xrayClass"], "C2.4");
+        assert.equal(weather["stormScale"], "G0 (Quiet)");
+        assert.equal(weather["rScale"], "R0");
+        const voyager1 = body.items.find((i) => i["id"] === "voyager-1");
+        assert.ok(voyager1 && typeof voyager1["heliocentricAu"] === "number" && voyager1["heliocentricAu"] > 155);
       }
     }
 
@@ -549,4 +598,98 @@ test("M7 regressions: single-flight client disconnect isolation, stalled stream 
   assert.equal(liveSpatial.mode, "live");
   assert.equal(liveSpatial.source, "pact-globe-spatial-db");
   assert.equal(liveSpatial.items.length, 1);
+});
+
+test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preservation, cold reference fallback, and 2,500 ms timeout", async () => {
+  const validateEnvelope = getCompiledPactSchema(
+    "https://pact-spec.dev/schemas/globe/v1/telemetry-envelope.schema.json",
+  );
+  assert.ok(validateEnvelope);
+
+  // 1. Unit checks for NOAA SWPC parsers (array-of-arrays + array-of-objects + flare/storm scales)
+  assert.equal(classifyGeomagneticStormScale(3.0), "G0 (Quiet)");
+  assert.equal(classifyGeomagneticStormScale(5.0), "G1 (Minor)");
+  assert.equal(classifyGeomagneticStormScale(6.3), "G2 (Moderate)");
+  assert.equal(classifyGeomagneticStormScale(7.0), "G3 (Strong)");
+  assert.equal(classifyGeomagneticStormScale(8.0), "G4 (Severe)");
+  assert.equal(classifyGeomagneticStormScale(9.0), "G5 (Extreme)");
+
+  assert.deepEqual(classifyXrayFlare(4.2e-7), { xrayClass: "B4.2", rScale: "R0" });
+  assert.deepEqual(classifyXrayFlare(1.8e-6), { xrayClass: "C1.8", rScale: "R0" });
+  assert.deepEqual(classifyXrayFlare(2.5e-5), { xrayClass: "M2.5", rScale: "R1" });
+  assert.deepEqual(classifyXrayFlare(1.5e-4), { xrayClass: "X1.5", rScale: "R3" });
+
+  assert.equal(parseNoaaPlanetaryKp([{ time_tag: "2026-12-07T09:00:00Z", kp_index: 5.33 }])?.kpIndex, 5.33);
+  assert.equal(parseNoaaSolarWindPlasma([{ time_tag: "2026-12-07T10:00:00Z", bulk_speed: 520.4, proton_density: 7.2 }])?.solarWindKms, 520.4);
+  assert.equal(parseNoaaGoesXrays([{ time_tag: "2026-12-07T10:00:00Z", flux: 5.5e-5, energy: "0.1-0.8nm" }])?.rScale, "R2");
+
+  // 2. Partial NOAA outage (xrays 503) -> degraded with partial reason + live 25 J2000 bodies
+  let nowMs = Date.UTC(2026, 11, 7, 11, 0, 0);
+  let failAll = false;
+  const partialHandlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 1_500,
+    fetchImpl: async (input) => {
+      if (failAll) {
+        return makeStreamingMockResponse(503, "down");
+      }
+      const u = new URL(input);
+      if (u.pathname.endsWith("noaa-planetary-k-index.json")) {
+        return makeStreamingMockResponse(200, JSON.stringify([["time_tag", "Kp"], ["2026-12-07 09:00:00.000", "5.67"]]));
+      }
+      if (u.pathname.endsWith("propagated-solar-wind-1-hour.json")) {
+        return makeStreamingMockResponse(200, JSON.stringify([["time_tag", "speed", "density"], ["2026-12-07T10:55:00Z", 540.5, 8.1]]));
+      }
+      return makeStreamingMockResponse(503, "xrays down");
+    },
+  });
+
+  const partialRes = await partialHandlers.solar(new URL("http://127.0.0.1/api/globe/solar"));
+  assert.equal(Boolean(validateEnvelope(partialRes)), true);
+  assert.equal(partialRes.mode, "degraded");
+  assert.equal(partialRes.source, "noaa-swpc-partial");
+  assert.equal(partialRes.staleReason, "noaa_swpc_xrays_unavailable");
+  assert.equal(partialRes.items.length, 26);
+  const partialWeather = partialRes.items[0] as Record<string, unknown>;
+  assert.equal(partialWeather["kpIndex"], 5.67);
+  assert.equal(partialWeather["stormScale"], "G1 (Minor)");
+
+  // 3. Stale-grace hit after 120s TTL expiry when all NOAA upstreams fail
+  const originalFetchedAt = partialRes.fetchedAt;
+  nowMs += 150_000;
+  failAll = true;
+  const staleRes = await partialHandlers.solar(new URL("http://127.0.0.1/api/globe/solar"));
+  assert.equal(Boolean(validateEnvelope(staleRes)), true);
+  assert.equal(staleRes.mode, "degraded");
+  assert.equal(staleRes.fetchedAt, originalFetchedAt);
+  assert.equal(staleRes.items.length, 26);
+
+  // 4. Cold total outage (no cache) -> reference mode with quiet-sun fallback + 25 live J2000 bodies
+  const coldFailHandlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 1_000,
+    fetchImpl: async () => makeStreamingMockResponse(503, "all noaa down"),
+  });
+  const refRes = await coldFailHandlers.solar(new URL("http://127.0.0.1/api/globe/solar"));
+  assert.equal(Boolean(validateEnvelope(refRes)), true);
+  assert.equal(refRes.mode, "reference");
+  assert.equal(refRes.source, "pact-globe-solar-reference");
+  assert.equal(refRes.items.length, 26);
+  const refWeather = refRes.items[0] as Record<string, unknown>;
+  assert.equal(refWeather["kind"], "space-weather");
+  assert.equal(refWeather["mode"], "reference");
+
+  // 5. Hanging NOAA SWPC endpoints respect <= 2,500 ms timeout bound even when default timeoutMs is 8,000 ms
+  const hangingSolarHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+  });
+  const t0 = Date.now();
+  const hungSolar = await hangingSolarHandlers.solar(new URL("http://127.0.0.1/api/globe/solar"));
+  const elapsed = Date.now() - t0;
+  assert.equal(hungSolar.mode, "reference");
+  assert.equal(hungSolar.items.length, 26);
+  assert.ok(elapsed < 3_200, `Expected <= 2500ms solar weather timeout (with jitter margin), took ${elapsed}ms`);
 });

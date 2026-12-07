@@ -10,6 +10,7 @@ import {
   GLOBE_TELEMETRY_FEEDS,
 } from "../../src/server/app.js";
 import {
+  DEFAULT_IMAGERY_ORIGINS,
   isCanonicalLoopbackHost,
   loadSecurityConfigFromEnv,
   parseGlobeCliArgs,
@@ -400,6 +401,9 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
     "https://loom.example.test",
     "https://partner.example.test",
   ]);
+  assert.deepEqual(envCfg.imageryOrigins, DEFAULT_IMAGERY_ORIGINS);
+  assert.equal(envCfg.imageryOrigins.includes("https://gibs.earthdata.nasa.gov"), true);
+  assert.equal(envCfg.imageryOrigins.includes("https://cartocdn-gusc.global.ssl.fastly.net"), true);
 
   // Subprocess verification of compiled CLI entrypoint (including effective embed ancestor count & PORT env)
   const cliScript = path.join(GLOBE_PACKAGE_ROOT, "dist", "src", "server", "cli.js");
@@ -439,4 +443,36 @@ test("Stage 5 CLI enforces canonical loopback bind defaults, strict flag/port pa
   });
   assert.equal(badHostRun.status, 2);
   assert.match(badHostRun.stderr, /Refusing non-loopback/);
+});
+
+test("Celestial CSP allowlist: default imagery origins permit Moon & Mars tiles on /globe, /maplibre-gl-worker.js, and /globe/embed with zero leakage to / or WS", async () => {
+  const defaultCfg = loadSecurityConfigFromEnv({
+    PACT_EMBED_FRAME_ANCESTORS: "https://loom.example.test",
+  });
+  const server = createGlobeServer({ securityConfig: defaultCfg });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const celestialOrigin = "https://cartocdn-gusc.global.ssl.fastly.net";
+
+    const rootCsp = parseCspDirectiveTokens((await fetch(`${base}/`)).headers.get("content-security-policy") ?? "").directives;
+    assert.equal(rootCsp.get("connect-src")?.has(celestialOrigin), false);
+    assert.equal(rootCsp.get("img-src")?.has(celestialOrigin), false);
+
+    for (const route of ["/globe", "/map", "/maplibre-gl-worker.js", "/globe/embed"]) {
+      const res = await fetch(`${base}${route}`);
+      assert.equal(res.status, 200);
+      const csp = parseCspDirectiveTokens(res.headers.get("content-security-policy") ?? "").directives;
+      assert.equal(csp.get("connect-src")?.has(celestialOrigin), true, `Expected ${celestialOrigin} in ${route} connect-src`);
+      assert.equal(csp.get("img-src")?.has(celestialOrigin), true, `Expected ${celestialOrigin} in ${route} img-src`);
+      if (route === "/maplibre-gl-worker.js" || route === "/globe/embed") {
+        for (const token of csp.get("connect-src") ?? []) {
+          assert.equal(isLoopbackOrWsToken(token), false, `Leaked WS/loopback token ${token} in ${route}`);
+        }
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
 });

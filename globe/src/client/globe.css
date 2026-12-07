@@ -48,6 +48,14 @@ body {
   background: radial-gradient(circle at 50% 45%, #0c182e 0%, #050a14 72%);
 }
 
+body[data-body="moon"] .pg-viewport {
+  background: radial-gradient(circle at 50% 45%, #0b1120 0%, #02060f 75%);
+}
+
+body[data-body="mars"] .pg-viewport {
+  background: radial-gradient(circle at 50% 45%, #1d0c09 0%, #080406 75%);
+}
+
 /* Base floating glass HUD surface */
 .pg-surface {
   position: fixed;
@@ -123,6 +131,8 @@ body {
 .pg-badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 2px 7px;
   border-radius: 999px;
   font-family: var(--pg-mono);
@@ -195,6 +205,55 @@ body {
 
 .pg-mode-pill::-webkit-scrollbar {
   display: none;
+}
+
+.pg-body-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.58);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  flex-shrink: 0;
+}
+
+.pg-body-btn {
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.pg-body-btn[data-body="moon"][aria-pressed="true"] {
+  background: rgba(148, 163, 184, 0.28);
+  border-color: #cbd5e1;
+  color: #f8fafc;
+}
+
+.pg-body-btn[data-body="mars"][aria-pressed="true"] {
+  background: rgba(194, 65, 12, 0.38);
+  border-color: #fb923c;
+  color: #ffedd5;
+}
+
+.pg-pill-divider {
+  width: 1px;
+  height: 20px;
+  background: rgba(148, 163, 184, 0.28);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.pg-badge-moon {
+  border-color: rgba(203, 213, 225, 0.55);
+  color: #e2e8f0;
+}
+
+.pg-badge-mars {
+  border-color: rgba(251, 146, 60, 0.65);
+  color: #fdba74;
 }
 
 .pg-top-right {
@@ -550,7 +609,7 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
     max-width: 164px;
   }
   .pg-mode-pill {
-    max-width: calc(100vw - 392px);
+    max-width: calc(100vw - 416px);
   }
   .pg-bottom-left {
     max-width: 172px;

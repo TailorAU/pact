@@ -25,6 +25,7 @@ export {
   parseGlobeHash,
   parseStrictUtcImageryDate,
   serializeGlobeHash,
+  type CelestialBodyId,
   type GlobeHashState,
   type ParsedGlobeHashState,
 } from "./url-hash-state.js";

@@ -18,15 +18,33 @@ import {
 
 export {
   type BasemapMode,
+  buildCelestialGraphData,
+  buildCelestialMapStyle,
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
   buildGibsTileUrl,
+  CELESTIAL_BODIES,
+  CELESTIAL_IMAGERY_ORIGIN,
+  CELESTIAL_SURFACE_LAYER_PREFIX,
+  CELESTIAL_SURFACE_SOURCE_PREFIX,
+  type CelestialBodyId,
+  type CelestialBodySpec,
   computeLaidOutNodePositions,
+  EARTH_BODY_SPEC,
+  getCelestialBodySpec,
+  getCelestialSurfaceLayerId,
+  getCelestialSurfaceSourceId,
   type GlobeGraphApiResponse,
   type GraphEdgeEntry,
   type GraphMetaEntry,
+  isCelestialBodyId,
+  isEarthOnlyTelemetryAllowed,
   isOpaqueOriginValue,
   type LaidOutNodePosition,
+  MARS_BODY_SPEC,
+  MARS_OPM_TILE_URL,
+  MOON_BODY_SPEC,
+  MOON_OPM_TILE_URL,
   OPENFREEMAP_DARK_STYLE,
   OPENFREEMAP_LIGHT_STYLE,
   pickForegroundEpistemicFeatureId,
@@ -350,24 +368,27 @@ export function installPactDataLayers(
   satelliteEnabled: boolean,
   satelliteDateUtc: string,
   customLayer?: MapLibreCustomLayerInterface,
+  includeEarthLayers = true,
 ): number {
-  if (!map.getSource(GIBS_SOURCE_ID)) {
-    map.addSource(GIBS_SOURCE_ID, {
-      type: "raster",
-      tiles: [buildGibsTileUrl(satelliteDateUtc)],
-      tileSize: 256,
-      maxzoom: 9,
-      attribution: "NASA GIBS VIIRS",
-    });
-  }
-  if (!map.getLayer(GIBS_LAYER_ID)) {
-    map.addLayer({
-      id: GIBS_LAYER_ID,
-      type: "raster",
-      source: GIBS_SOURCE_ID,
-      layout: { visibility: satelliteEnabled ? "visible" : "none" },
-      paint: { "raster-opacity": 0.88 },
-    });
+  if (includeEarthLayers) {
+    if (!map.getSource(GIBS_SOURCE_ID)) {
+      map.addSource(GIBS_SOURCE_ID, {
+        type: "raster",
+        tiles: [buildGibsTileUrl(satelliteDateUtc)],
+        tileSize: 256,
+        maxzoom: 9,
+        attribution: "NASA GIBS VIIRS",
+      });
+    }
+    if (!map.getLayer(GIBS_LAYER_ID)) {
+      map.addLayer({
+        id: GIBS_LAYER_ID,
+        type: "raster",
+        source: GIBS_SOURCE_ID,
+        layout: { visibility: satelliteEnabled ? "visible" : "none" },
+        paint: { "raster-opacity": 0.88 },
+      });
+    }
   }
 
   if (!map.getSource(EPISTEMIC_EDGES_SOURCE_ID)) {
@@ -436,82 +457,84 @@ export function installPactDataLayers(
     });
   }
 
-  if (!map.getSource(FLIGHTS_SOURCE_ID)) {
-    map.addSource(FLIGHTS_SOURCE_ID, {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
-  }
-  if (!map.getLayer("pact-live-flights-layer")) {
-    map.addLayer({
-      id: "pact-live-flights-layer",
-      type: "circle",
-      source: FLIGHTS_SOURCE_ID,
-      layout: { visibility: "none" },
-      paint: {
-        "circle-radius": 4,
-        "circle-color": "#38bdf8",
-        "circle-stroke-width": 1,
-        "circle-stroke-color": "#0f172a",
-      },
-    });
-  }
+  if (includeEarthLayers) {
+    if (!map.getSource(FLIGHTS_SOURCE_ID)) {
+      map.addSource(FLIGHTS_SOURCE_ID, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+    }
+    if (!map.getLayer("pact-live-flights-layer")) {
+      map.addLayer({
+        id: "pact-live-flights-layer",
+        type: "circle",
+        source: FLIGHTS_SOURCE_ID,
+        layout: { visibility: "none" },
+        paint: {
+          "circle-radius": 4,
+          "circle-color": "#38bdf8",
+          "circle-stroke-width": 1,
+          "circle-stroke-color": "#0f172a",
+        },
+      });
+    }
 
-  if (!map.getSource(EARTH_SOURCE_ID)) {
-    map.addSource(EARTH_SOURCE_ID, {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
-  }
-  if (!map.getLayer("pact-live-earth-layer")) {
-    map.addLayer({
-      id: "pact-live-earth-layer",
-      type: "circle",
-      source: EARTH_SOURCE_ID,
-      layout: { visibility: "none" },
-      paint: {
-        "circle-radius": 6,
-        "circle-color": "#f97316",
-        "circle-stroke-width": 1.5,
-        "circle-stroke-color": "#fff7ed",
-      },
-    });
-  }
+    if (!map.getSource(EARTH_SOURCE_ID)) {
+      map.addSource(EARTH_SOURCE_ID, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+    }
+    if (!map.getLayer("pact-live-earth-layer")) {
+      map.addLayer({
+        id: "pact-live-earth-layer",
+        type: "circle",
+        source: EARTH_SOURCE_ID,
+        layout: { visibility: "none" },
+        paint: {
+          "circle-radius": 6,
+          "circle-color": "#f97316",
+          "circle-stroke-width": 1.5,
+          "circle-stroke-color": "#fff7ed",
+        },
+      });
+    }
 
-  if (!map.getSource(SATELLITES_SOURCE_ID)) {
-    map.addSource(SATELLITES_SOURCE_ID, {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
-  }
-  if (!map.getLayer("pact-ref-satellites-track")) {
-    map.addLayer({
-      id: "pact-ref-satellites-track",
-      type: "line",
-      source: SATELLITES_SOURCE_ID,
-      filter: ["==", ["geometry-type"], "LineString"],
-      layout: { visibility: "none" },
-      paint: {
-        "line-color": "#a78bfa",
-        "line-width": 1.2,
-        "line-opacity": 0.55,
-      },
-    });
-  }
-  if (!map.getLayer("pact-ref-satellites-pos")) {
-    map.addLayer({
-      id: "pact-ref-satellites-pos",
-      type: "circle",
-      source: SATELLITES_SOURCE_ID,
-      filter: ["==", ["geometry-type"], "Point"],
-      layout: { visibility: "none" },
-      paint: {
-        "circle-radius": 5,
-        "circle-color": "#c084fc",
-        "circle-stroke-width": 1.5,
-        "circle-stroke-color": "#faf5ff",
-      },
-    });
+    if (!map.getSource(SATELLITES_SOURCE_ID)) {
+      map.addSource(SATELLITES_SOURCE_ID, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+    }
+    if (!map.getLayer("pact-ref-satellites-track")) {
+      map.addLayer({
+        id: "pact-ref-satellites-track",
+        type: "line",
+        source: SATELLITES_SOURCE_ID,
+        filter: ["==", ["geometry-type"], "LineString"],
+        layout: { visibility: "none" },
+        paint: {
+          "line-color": "#a78bfa",
+          "line-width": 1.2,
+          "line-opacity": 0.55,
+        },
+      });
+    }
+    if (!map.getLayer("pact-ref-satellites-pos")) {
+      map.addLayer({
+        id: "pact-ref-satellites-pos",
+        type: "circle",
+        source: SATELLITES_SOURCE_ID,
+        filter: ["==", ["geometry-type"], "Point"],
+        layout: { visibility: "none" },
+        paint: {
+          "circle-radius": 5,
+          "circle-color": "#c084fc",
+          "circle-stroke-width": 1.5,
+          "circle-stroke-color": "#faf5ff",
+        },
+      });
+    }
   }
 
   if (customLayer) {

@@ -3,7 +3,10 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const ICAO_HEX_RE = /^[0-9a-f]{6}$/i;
 const STRICT_UTC_DATE_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const VALID_MODES = new Set(["epistemic", "telemetry", "hybrid"]);
+const VALID_BODIES = new Set<CelestialBodyId>(["earth", "moon", "mars"]);
 const VALID_JURISDICTION_RE = /^(?:UNIVERSAL|[A-Z]{2,4}(?:-[A-Z0-9]{1,8})?)$/;
+
+export type CelestialBodyId = "earth" | "moon" | "mars";
 const VALID_LAYER_TOKEN_RE = /^[a-z][a-z0-9-]{0,23}$/;
 const VALID_TIME_PRESET_RE = /^(?:now|past|ahead|\d{4}-\d{2}-\d{2})$/;
 const PRIVATE_ROBOT_KEY_RE = /^(?:r|robot)$/i;
@@ -78,6 +81,7 @@ export interface ParsedGlobeHashState {
   readonly jurisdiction: string | null;
   readonly layers: readonly string[];
   readonly timeHorizon: string | null;
+  readonly body?: CelestialBodyId | null;
 }
 
 export interface GlobeHashState extends ParsedGlobeHashState {
@@ -91,6 +95,7 @@ const EMPTY_PARSED: ParsedGlobeHashState = {
   jurisdiction: null,
   layers: [],
   timeHorizon: null,
+  body: null,
 };
 
 /**
@@ -131,6 +136,7 @@ export function parseGlobeHash(rawHash: string): ParsedGlobeHashState {
   let mode: string | null = null;
   let jurisdiction: string | null = null;
   let timeHorizon: string | null = null;
+  let bodyId: CelestialBodyId | null = null;
   const layerSet = new Set<string>();
 
   for (const rawPart of body.split(/[;&]+/)) {
@@ -182,6 +188,14 @@ export function parseGlobeHash(rawHash: string): ParsedGlobeHashState {
       continue;
     }
 
+    if (key === "b") {
+      const lowerBody = val.toLowerCase() as CelestialBodyId;
+      if (VALID_BODIES.has(lowerBody)) {
+        bodyId = lowerBody;
+      }
+      continue;
+    }
+
     if (key === "q") {
       const upperJurisdiction = val.toUpperCase();
       if (VALID_JURISDICTION_RE.test(upperJurisdiction)) {
@@ -222,6 +236,7 @@ export function parseGlobeHash(rawHash: string): ParsedGlobeHashState {
     jurisdiction,
     layers: [...layerSet].sort(),
     timeHorizon,
+    body: bodyId,
   };
 }
 
@@ -279,6 +294,12 @@ export function serializeGlobeHash(state: ParsedGlobeHashState): string {
       if (validT !== null) {
         outTokens.push(`t:${validT}`);
       }
+    }
+  }
+  if (typeof state.body === "string") {
+    const lowerBody = state.body.trim().toLowerCase() as CelestialBodyId;
+    if (lowerBody === "moon" || lowerBody === "mars") {
+      outTokens.push(`b:${lowerBody}`);
     }
   }
   return outTokens.length > 0 ? `#gv=${outTokens.join(";")}` : "";

@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildCelestialGraphData,
+  buildCelestialMapStyle,
   buildEpistemicEdgesGeoJson,
   buildEpistemicNodesGeoJson,
+  CELESTIAL_BODIES,
+  CELESTIAL_IMAGERY_ORIGIN,
   computeLaidOutNodePositions,
+  getCelestialBodySpec,
+  getCelestialSurfaceLayerId,
+  getCelestialSurfaceSourceId,
+  isCelestialBodyId,
+  isEarthOnlyTelemetryAllowed,
   isOpaqueOriginValue,
+  MARS_OPM_TILE_URL,
+  MOON_OPM_TILE_URL,
   OPENFREEMAP_DARK_STYLE,
   OPENFREEMAP_LIGHT_STYLE,
   pickForegroundEpistemicFeatureId,
@@ -12,6 +23,7 @@ import {
 } from "../../src/client/map-helpers.js";
 import type { ProjectedNode4D } from "../../src/ports/epistemic-graph.js";
 import { PROJECTED_REFERENCE_GRAPH, REFERENCE_EPISTEMIC_EDGES, REFERENCE_EPISTEMIC_METADATA } from "../../src/server/reference-graph.js";
+import { validateExternalEntityUrl } from "../../src/slices/security/index.js";
 
 function makeCanberraNode(id: string, z = 1): ProjectedNode4D {
   return {
@@ -104,4 +116,83 @@ test("PGB-004: resolveHandshakeReadyOrigin initializes exact allowlisted origin 
   assert.equal(isOpaqueOriginValue("null", "null"), true);
   assert.equal(isOpaqueOriginValue("null", "http://127.0.0.1:8090"), true);
   assert.equal(isOpaqueOriginValue("http://127.0.0.1:8090", "http://127.0.0.1:8090"), false);
+});
+
+test("Celestial switcher: Earth | Moon | Mars specs, CORS WebMercator tiles, telemetry suppression, and planetary landmark graphs", () => {
+  assert.deepEqual(CELESTIAL_BODIES, ["earth", "moon", "mars"]);
+  assert.equal(isCelestialBodyId("earth"), true);
+  assert.equal(isCelestialBodyId("moon"), true);
+  assert.equal(isCelestialBodyId("mars"), true);
+  assert.equal(isCelestialBodyId("venus"), false);
+
+  // Earth-only telemetry strictly allowed on Earth and suppressed on Moon & Mars
+  assert.equal(isEarthOnlyTelemetryAllowed("earth"), true);
+  assert.equal(isEarthOnlyTelemetryAllowed("moon"), false);
+  assert.equal(isEarthOnlyTelemetryAllowed("mars"), false);
+
+  // Verified single public HTTPS origin for both Moon & Mars WebMercator XYZ tiles
+  assert.equal(new URL(MOON_OPM_TILE_URL).origin, CELESTIAL_IMAGERY_ORIGIN);
+  assert.equal(new URL(MARS_OPM_TILE_URL).origin, CELESTIAL_IMAGERY_ORIGIN);
+  assert.match(MOON_OPM_TILE_URL, /\{z\}\/\{x\}\/\{y\}\.png$/);
+  assert.match(MARS_OPM_TILE_URL, /\{z\}\/\{x\}\/\{y\}\.png$/);
+
+  for (const body of ["moon", "mars"] as const) {
+    const spec = getCelestialBodySpec(body);
+    assert.equal(spec.id, body);
+    assert.ok(spec.tileUrl !== null);
+    assert.equal(new URL(spec.tileUrl!).origin, CELESTIAL_IMAGERY_ORIGIN);
+
+    const style = buildCelestialMapStyle(body, "globe") as {
+      version: number;
+      projection: { type: string };
+      sources: Record<string, { type: string; tiles: string[]; maxzoom: number }>;
+      layers: { id: string; type: string }[];
+      glyphs?: unknown;
+      sprite?: unknown;
+    };
+    assert.equal(style.version, 8);
+    assert.equal(style.projection.type, "globe");
+    assert.equal(style.glyphs, undefined, "Celestial style must not fetch external font glyphs");
+    assert.equal(style.sprite, undefined, "Celestial style must not fetch external sprites");
+    const expectedSourceId = getCelestialSurfaceSourceId(body);
+    const expectedLayerId = getCelestialSurfaceLayerId(body);
+    assert.equal(style.sources[expectedSourceId]?.type, "raster");
+    assert.deepEqual(style.sources[expectedSourceId]?.tiles, [spec.tileUrl]);
+    assert.ok(style.layers.some((l) => l.id === expectedLayerId && l.type === "raster"));
+
+    const graph = buildCelestialGraphData(body);
+    assert.equal(graph.snapshot.groundNodes.length, 6);
+    assert.ok(graph.snapshot.universalAxioms.length >= 2);
+    assert.ok(graph.edges.length >= 4);
+
+    for (const node of graph.snapshot.groundNodes) {
+      assert.equal(typeof node.x, "number");
+      assert.equal(typeof node.y, "number");
+      assert.ok((node.x as number) >= -180 && (node.x as number) <= 180);
+      assert.ok((node.y as number) >= -85 && (node.y as number) <= 85);
+      const meta = graph.metadata[node.id];
+      assert.ok(meta, `Missing metadata for ${node.id}`);
+      if (meta.sourceUrl) {
+        assert.equal(validateExternalEntityUrl(meta.sourceUrl), true, `Invalid external URL for ${node.id}`);
+      }
+    }
+
+    const nodesGeo = buildEpistemicNodesGeoJson(graph.snapshot.groundNodes, graph.metadata, 2.0) as {
+      features: { geometry: { coordinates: [number, number] }; properties: { id: string } }[];
+    };
+    assert.equal(nodesGeo.features.length, 6);
+    const edgesGeo = buildEpistemicEdgesGeoJson(graph.snapshot.groundNodes, graph.edges, 2.0) as {
+      features: { geometry: { type: string; coordinates: [number, number][] } }[];
+    };
+    assert.ok(edgesGeo.features.length >= graph.edges.length);
+    for (const feat of edgesGeo.features) {
+      assert.equal(feat.geometry.type, "LineString");
+      assert.ok(feat.geometry.coordinates.length >= 2);
+    }
+  }
+
+  // Earth restoration spec carries default Earth camera and zero planetary tile override
+  const earthSpec = getCelestialBodySpec("earth");
+  assert.equal(earthSpec.tileUrl, null);
+  assert.deepEqual(earthSpec.defaultCenter, [135, -24]);
 });

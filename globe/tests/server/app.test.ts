@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -502,5 +503,100 @@ test("Celestial CSP allowlist: default imagery origins permit Moon & Mars tiles 
     }
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("Public read-only CORS: wildcard ACAO emitted strictly on public GET/HEAD API & SDK assets, never on HTML shells or POST routes", async () => {
+  const clientDistDir = path.join(GLOBE_PACKAGE_ROOT, "dist", "client");
+  const createdTempFiles: string[] = [];
+  const syntheticAssets: readonly [string, string][] = [
+    ["pact-globe-sdk.js", "export function mountPactGlobe() { return null; }\n"],
+    ["pact-globe-sdk.js.map", '{"version":3,"sources":[],"mappings":""}\n'],
+  ];
+
+  fs.mkdirSync(clientDistDir, { recursive: true });
+  for (const [filename, content] of syntheticAssets) {
+    const full = path.join(clientDistDir, filename);
+    if (!fs.existsSync(full)) {
+      fs.writeFileSync(full, content, "utf8");
+      createdTempFiles.push(full);
+    }
+  }
+
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Read-only public endpoints MUST emit Access-Control-Allow-Origin: * and omit Vary: Origin
+    for (const corsRoute of [
+      "/api/globe/graph",
+      "/api/globe/energy",
+      "/api/globe/flights",
+      "/api/globe/solar",
+      "/api/globe/weather",
+      "/api/globe/earth-events",
+      "/api/v1/pact/truth",
+      "/assets/globe.css",
+      "/assets/pact-globe-sdk.js",
+      "/assets/pact-globe-sdk.js.map",
+    ]) {
+      for (const method of ["GET", "HEAD"] as const) {
+        const res = await fetch(`${base}${corsRoute}`, { method });
+        assert.equal(res.status, 200, `Expected 200 for ${method} ${corsRoute}`);
+        assert.equal(
+          res.headers.get("access-control-allow-origin"),
+          "*",
+          `Expected Access-Control-Allow-Origin: * on ${method} ${corsRoute}`,
+        );
+        assert.equal(res.headers.get("vary"), null, `Expected clean stateless wildcard without Vary on ${method} ${corsRoute}`);
+      }
+
+      // POST on read-only CORS routes must return 405 WITHOUT wildcard CORS
+      const postRes = await fetch(`${base}${corsRoute}`, { method: "POST" });
+      assert.equal(postRes.status, 405, `Expected 405 for POST ${corsRoute}`);
+      assert.equal(
+        postRes.headers.get("access-control-allow-origin"),
+        null,
+        `POST ${corsRoute} must not emit Access-Control-Allow-Origin`,
+      );
+    }
+
+    // HTML shells, non-SDK bundles, and POST endpoints MUST NOT emit Access-Control-Allow-Origin
+    for (const noCorsRoute of [
+      "/",
+      "/healthz",
+      "/globe",
+      "/globe/system",
+      "/map",
+      "/globe/embed",
+      "/assets/globe-app.js",
+      "/assets/globe-embed.js",
+    ]) {
+      const res = await fetch(`${base}${noCorsRoute}`);
+      assert.equal(res.status, 200, `Expected 200 for ${noCorsRoute}`);
+      assert.equal(
+        res.headers.get("access-control-allow-origin"),
+        null,
+        `Unexpected Access-Control-Allow-Origin on ${noCorsRoute}`,
+      );
+    }
+
+    const verifyPost = await fetch(`${base}/api/v1/pact/seams/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(
+      verifyPost.headers.get("access-control-allow-origin"),
+      null,
+      "POST /api/v1/pact/seams/verify must not emit Access-Control-Allow-Origin",
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    for (const tempFile of createdTempFiles) {
+      fs.rmSync(tempFile, { force: true });
+    }
   }
 });

@@ -70,7 +70,12 @@ interface StaticAssetSpec {
   readonly filename: string;
   readonly contentType: string;
   readonly cacheControl: string;
+  readonly publicReadOnlyCors?: boolean;
 }
+
+const PUBLIC_READONLY_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+} as const;
 
 const STATIC_ASSET_ALLOWLIST: ReadonlyMap<string, StaticAssetSpec> = new Map([
   [
@@ -103,6 +108,7 @@ const STATIC_ASSET_ALLOWLIST: ReadonlyMap<string, StaticAssetSpec> = new Map([
       filename: "globe.css",
       contentType: "text/css; charset=utf-8",
       cacheControl: "public, max-age=300",
+      publicReadOnlyCors: true,
     },
   ],
   [
@@ -119,6 +125,24 @@ const STATIC_ASSET_ALLOWLIST: ReadonlyMap<string, StaticAssetSpec> = new Map([
       filename: "globe-embed.js",
       contentType: "application/javascript; charset=utf-8",
       cacheControl: "public, max-age=300",
+    },
+  ],
+  [
+    "/assets/pact-globe-sdk.js",
+    {
+      filename: "pact-globe-sdk.js",
+      contentType: "application/javascript; charset=utf-8",
+      cacheControl: "public, max-age=300",
+      publicReadOnlyCors: true,
+    },
+  ],
+  [
+    "/assets/pact-globe-sdk.js.map",
+    {
+      filename: "pact-globe-sdk.js.map",
+      contentType: "application/json; charset=utf-8",
+      cacheControl: "public, max-age=300",
+      publicReadOnlyCors: true,
     },
   ],
 ]);
@@ -333,6 +357,7 @@ type ResponseHeaders = RouteHeaderMap & {
   readonly Allow?: string;
   readonly Connection?: string;
   readonly "Cache-Control"?: string;
+  readonly "Access-Control-Allow-Origin"?: string;
 };
 
 function sendBody(
@@ -694,6 +719,7 @@ async function handleRequest(
       sendBody(req, res, 200, staticAsset.contentType, payload, {
         ...secHeaders,
         "Cache-Control": staticAsset.cacheControl,
+        ...(staticAsset.publicReadOnlyCors ? PUBLIC_READONLY_CORS_HEADERS : {}),
       });
       return;
     }
@@ -713,14 +739,20 @@ async function handleRequest(
       return;
     }
     if (hasDuplicateSearchParams(url)) {
-      sendPactError(req, res, 400, "graph.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+      sendPactError(req, res, 400, "graph.invalid_query", "Duplicate query parameters are not permitted", {
+        ...secHeaders,
+        ...PUBLIC_READONLY_CORS_HEADERS,
+      });
       return;
     }
     const rawJurisdiction = url.searchParams.get("jurisdiction");
     let jurisdiction: string | undefined;
     if (rawJurisdiction !== null) {
       if (!STRICT_JURISDICTION_RE.test(rawJurisdiction)) {
-        sendPactError(req, res, 400, "graph.invalid_query", "Invalid jurisdiction filter", secHeaders);
+        sendPactError(req, res, 400, "graph.invalid_query", "Invalid jurisdiction filter", {
+          ...secHeaders,
+          ...PUBLIC_READONLY_CORS_HEADERS,
+        });
         return;
       }
       jurisdiction = rawJurisdiction.toUpperCase();
@@ -732,7 +764,10 @@ async function handleRequest(
       try {
         maxEffectiveTimestampMs = parseEffectiveTimestampMs(rawAsOf);
       } catch {
-        sendPactError(req, res, 400, "graph.invalid_query", "Invalid ISO-8601 asOf parameter", secHeaders);
+        sendPactError(req, res, 400, "graph.invalid_query", "Invalid ISO-8601 asOf parameter", {
+          ...secHeaders,
+          ...PUBLIC_READONLY_CORS_HEADERS,
+        });
         return;
       }
     }
@@ -767,7 +802,7 @@ async function handleRequest(
         edges,
         metadata,
       },
-      { ...secHeaders, "Cache-Control": "no-store" },
+      { ...secHeaders, ...PUBLIC_READONLY_CORS_HEADERS, "Cache-Control": "no-store" },
     );
     return;
   }
@@ -781,7 +816,10 @@ async function handleRequest(
         return;
       }
       if (hasDuplicateSearchParams(url)) {
-        sendPactError(req, res, 400, "feed.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+        sendPactError(req, res, 400, "feed.invalid_query", "Duplicate query parameters are not permitted", {
+          ...secHeaders,
+          ...PUBLIC_READONLY_CORS_HEADERS,
+        });
         return;
       }
       const handler = options.telemetryHandlers?.[feedName];
@@ -822,6 +860,7 @@ async function handleRequest(
       }
       sendBody(req, res, 200, "application/json; charset=utf-8", serializedEnvelope, {
         ...secHeaders,
+        ...PUBLIC_READONLY_CORS_HEADERS,
         "Cache-Control": "no-store",
       });
       return;
@@ -832,8 +871,12 @@ async function handleRequest(
     if (!requireGetOrHead(method, "/api/v1/pact/truth", req, res, secHeaders)) {
       return;
     }
+    const truthHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
     if (hasDuplicateSearchParams(url)) {
-      sendPactError(req, res, 400, "truth.invalid_query", "Duplicate query parameters are not permitted", secHeaders);
+      sendPactError(req, res, 400, "truth.invalid_query", "Duplicate query parameters are not permitted", truthHeaders);
       return;
     }
 
@@ -846,7 +889,7 @@ async function handleRequest(
     let kind: PublicTruthItem["kind"] | undefined;
     if (rawKind !== null) {
       if (!PUBLIC_TRUTH_KINDS.has(rawKind as PublicTruthItem["kind"])) {
-        sendPactError(req, res, 400, "truth.invalid_query", "Unsupported truth kind query parameter", secHeaders);
+        sendPactError(req, res, 400, "truth.invalid_query", "Unsupported truth kind query parameter", truthHeaders);
         return;
       }
       kind = rawKind as PublicTruthItem["kind"];
@@ -855,7 +898,7 @@ async function handleRequest(
     let limit: number | undefined;
     if (rawLimit !== null) {
       if (!STRICT_LIMIT_RE.test(rawLimit)) {
-        sendPactError(req, res, 400, "truth.invalid_query", "limit must be an integer between 1 and 100", secHeaders);
+        sendPactError(req, res, 400, "truth.invalid_query", "limit must be an integer between 1 and 100", truthHeaders);
         return;
       }
       limit = Number.parseInt(rawLimit, 10);
@@ -869,10 +912,10 @@ async function handleRequest(
         ...(cursor !== undefined ? { cursor } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
-      sendJson(req, res, 200, payload, secHeaders);
+      sendJson(req, res, 200, payload, truthHeaders);
     } catch (err) {
       const desc = err instanceof Error ? err.message : "Invalid truth query parameters";
-      sendPactError(req, res, 400, "truth.invalid_query", desc, secHeaders);
+      sendPactError(req, res, 400, "truth.invalid_query", desc, truthHeaders);
     }
     return;
   }

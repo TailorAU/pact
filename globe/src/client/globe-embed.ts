@@ -28,6 +28,10 @@ import {
   resolveHandshakeReadyOrigin,
   setMapProjectionSafe,
 } from "./globe-shared.js";
+import {
+  handleEmbedFabricOverlayMessage,
+  type EmbedGeoJsonOverlayPayload,
+} from "./tile-quadtree.js";
 
 function parseAllowedParentOrigins(): readonly string[] {
   const raw = document.body.dataset["embedOrigins"] ?? "";
@@ -86,9 +90,96 @@ function bootEmbed(): void {
   let mapLoaded = false;
   let pendingLayers: readonly string[] | null = null;
   let pendingEntityId: string | null = null;
+  let activeTimeIso: string | null = null;
+  const mountedOverlays = new Map<string, EmbedGeoJsonOverlayPayload>();
   let activeCustomLayerCount = 0;
   let lastLayoutZoom = 2.0;
   const satelliteDateUtc = defaultUtcImageryDate();
+
+  function overlaySourceId(id: string): string {
+    return `pact-embed-overlay-${id}`;
+  }
+
+  function applyLocalOverlay(overlay: EmbedGeoJsonOverlayPayload): void {
+    if (!map || !mapLoaded) {
+      return;
+    }
+    const srcId = overlaySourceId(overlay.id);
+    const fillId = `${srcId}-fill`;
+    const lineId = `${srcId}-line`;
+    const ptId = `${srcId}-point`;
+    const existing = map.getSource(srcId);
+    if (existing) {
+      existing.setData(overlay.data);
+    } else {
+      map.addSource(srcId, { type: "geojson", data: overlay.data });
+    }
+    const vis = overlay.visible === false ? "none" : "visible";
+    const fillColor = overlay.style?.fillColor ?? "#38bdf8";
+    const strokeColor = overlay.style?.strokeColor ?? "#7dd3fc";
+    const strokeWidth = overlay.style?.strokeWidth ?? 2;
+    const pointColor = overlay.style?.pointColor ?? "#f59e0b";
+    const pointRadius = overlay.style?.pointRadiusPx ?? 6;
+    const opacity = overlay.style?.opacity ?? 0.55;
+
+    for (const lid of [ptId, lineId, fillId]) {
+      if (map.getLayer(lid)) {
+        map.removeLayer(lid);
+      }
+    }
+    map.addLayer({
+      id: fillId,
+      type: "fill",
+      source: srcId,
+      filter: ["==", ["geometry-type"], "Polygon"],
+      layout: { visibility: vis },
+      paint: { "fill-color": fillColor, "fill-opacity": opacity },
+    });
+    map.addLayer({
+      id: lineId,
+      type: "line",
+      source: srcId,
+      filter: ["any", ["==", ["geometry-type"], "LineString"], ["==", ["geometry-type"], "Polygon"]],
+      layout: { visibility: vis },
+      paint: { "line-color": strokeColor, "line-width": strokeWidth, "line-opacity": Math.min(1, opacity + 0.25) },
+    });
+    map.addLayer({
+      id: ptId,
+      type: "circle",
+      source: srcId,
+      filter: ["==", ["geometry-type"], "Point"],
+      layout: { visibility: vis },
+      paint: {
+        "circle-color": pointColor,
+        "circle-radius": pointRadius,
+        "circle-opacity": Math.min(1, opacity + 0.35),
+        "circle-stroke-width": 1.5,
+        "circle-stroke-color": "#f8fafc",
+      },
+    });
+  }
+
+  function removeLocalOverlay(id: string): void {
+    mountedOverlays.delete(id);
+    if (!map) {
+      return;
+    }
+    const srcId = overlaySourceId(id);
+    for (const lid of [`${srcId}-point`, `${srcId}-line`, `${srcId}-fill`]) {
+      if (map.getLayer(lid)) {
+        map.removeLayer(lid);
+      }
+    }
+    if (map.getSource(srcId)) {
+      map.removeSource(srcId);
+    }
+  }
+
+  function replayLocalOverlays(): void {
+    for (const overlay of mountedOverlays.values()) {
+      applyLocalOverlay(overlay);
+    }
+  }
 
   function postToVerifiedParent(payload: Record<string, unknown>): void {
     if (!verifiedParentOrigin || verifiedParentOrigin === "*" || window.parent === window) {
@@ -171,12 +262,13 @@ function bootEmbed(): void {
     webgl2LayerHandle.setNodes(data.snapshot.groundNodes, zoom);
   }
 
-  async function loadGraph(): Promise<void> {
+  async function loadGraph(asOfIso?: string): Promise<void> {
     if (opaqueOrigin) {
       return;
     }
     try {
-      const res = await fetch("/api/globe/graph");
+      const url = asOfIso ? `/api/globe/graph?asOf=${encodeURIComponent(asOfIso)}` : "/api/globe/graph";
+      const res = await fetch(url);
       if (!res.ok) {
         return;
       }
@@ -213,6 +305,7 @@ function bootEmbed(): void {
       if (pendingLayers) {
         applyLayerSelection(pendingLayers);
       }
+      replayLocalOverlays();
     });
 
     activeMap.on("load", () => {
@@ -222,7 +315,8 @@ function bootEmbed(): void {
       if (pendingLayers) {
         applyLayerSelection(pendingLayers);
       }
-      void loadGraph();
+      replayLocalOverlays();
+      void loadGraph(activeTimeIso ?? undefined);
       if (!verifiedParentOrigin) {
         verifiedParentOrigin = resolveHandshakeReadyOrigin(policy.allowedParentOrigins, document.referrer);
       }
@@ -256,34 +350,58 @@ function bootEmbed(): void {
       window.parent,
       policy,
     );
-    if (!result.accepted || !result.command || !result.outbound) {
+    if (result.accepted && result.command && result.outbound) {
+      verifiedParentOrigin = result.outbound.targetOrigin;
+      const cmd = result.command;
+
+      if (cmd.type === "flyTo" && map) {
+        map.flyTo({
+          center: [cmd.lon, cmd.lat],
+          zoom: cmd.zoom,
+          ...(cmd.pitch !== undefined ? { pitch: cmd.pitch } : {}),
+          ...(cmd.bearing !== undefined ? { bearing: cmd.bearing } : {}),
+          duration: 600,
+        });
+      } else if (cmd.type === "selectEntity") {
+        if (graphData && mapLoaded) {
+          flyToEntityIfPresent(cmd.entityId);
+        } else {
+          pendingEntityId = cmd.entityId;
+        }
+      } else if (cmd.type === "setLayers") {
+        pendingLayers = cmd.layers;
+        if (mapLoaded) {
+          applyLayerSelection(cmd.layers);
+        }
+      }
+
+      postToVerifiedParent(result.outbound.payload as unknown as Record<string, unknown>);
       return;
     }
-    verifiedParentOrigin = result.outbound.targetOrigin;
-    const cmd = result.command;
 
-    if (cmd.type === "flyTo" && map) {
-      map.flyTo({
-        center: [cmd.lon, cmd.lat],
-        zoom: cmd.zoom,
-        ...(cmd.pitch !== undefined ? { pitch: cmd.pitch } : {}),
-        ...(cmd.bearing !== undefined ? { bearing: cmd.bearing } : {}),
-        duration: 600,
-      });
-    } else if (cmd.type === "selectEntity") {
-      if (graphData && mapLoaded) {
-        flyToEntityIfPresent(cmd.entityId);
-      } else {
-        pendingEntityId = cmd.entityId;
-      }
-    } else if (cmd.type === "setLayers") {
-      pendingLayers = cmd.layers;
-      if (mapLoaded) {
-        applyLayerSelection(cmd.layers);
-      }
+    const overlayResult = handleEmbedFabricOverlayMessage(
+      { origin: event.origin, source: event.source, data: event.data },
+      window.parent,
+      policy,
+    );
+    if (!overlayResult.accepted || !overlayResult.command || !overlayResult.outbound) {
+      return;
     }
-
-    postToVerifiedParent(result.outbound.payload as unknown as Record<string, unknown>);
+    verifiedParentOrigin = overlayResult.outbound.targetOrigin;
+    const ocmd = overlayResult.command;
+    if (ocmd.type === "setTime") {
+      activeTimeIso = ocmd.isoDate;
+      container.dataset["timeIso"] = ocmd.isoDate;
+      void loadGraph(ocmd.isoDate);
+    } else if (ocmd.type === "mountGeoJsonOverlay") {
+      mountedOverlays.set(ocmd.overlay.id, ocmd.overlay);
+      if (mapLoaded) {
+        applyLocalOverlay(ocmd.overlay);
+      }
+    } else if (ocmd.type === "unmountOverlay") {
+      removeLocalOverlay(ocmd.id);
+    }
+    postToVerifiedParent(overlayResult.outbound.payload as unknown as Record<string, unknown>);
   });
 }
 

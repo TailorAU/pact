@@ -28,12 +28,22 @@ import {
 } from "./digital-twin.js";
 import type {
   FeatureSelectEvent,
+  GeoJsonOverlaySpec,
   PactGlobeBasemap,
   PactGlobeConfig,
   PactGlobeFlyToTarget,
   PactGlobeHandle,
   Timeline4dMode,
 } from "./fabric-overlay-types.js";
+import {
+  parseQldAirQualityEnvelope,
+  parseQldEmergenciesEnvelope,
+  parseQldPlanningEnvelope,
+  parseQldSummaryEnvelope,
+  parseQldTransitEnvelope,
+  QLD_TRANSIT_REFRESH_MS,
+  resolveQldPublicFeeds,
+} from "./qld-state.js";
 import {
   extractSpaceWeatherFromSolarEnvelope,
   formatUtcClockTimestamp,
@@ -77,6 +87,7 @@ export type {
   PactGlobeInitialBody,
   PactGlobeInitialView,
   PublicFeedsConfig,
+  QldPublicFeedsConfig,
   TerrainDemConfig,
   TerrainDemEncoding,
   Timeline4dConfig,
@@ -134,6 +145,13 @@ export {
   resolveTimelineState,
   type ResolvedTimelineState,
 } from "./tile-quadtree.js";
+
+export {
+  QLD_REGION_PRESETS,
+  resolveQldPublicFeeds,
+  type QldRegionPreset,
+  type ResolvedQldPublicFeeds,
+} from "./qld-state.js";
 
 const NEM_COORDS: Readonly<Record<string, readonly [number, number]>> = {
   QLD1: [153.0251, -27.4698],
@@ -525,8 +543,30 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   // --- Read-Only Public 4D Feed Pass-Through ---
   const baseUrl = normalizePublicTruthBaseUrl(config.publicTruthBaseUrl);
   const feedFlags = resolvePublicFeedsFlags(config);
+  const qldFeeds = resolveQldPublicFeeds(feedFlags.qld);
   const feedAbort = new AbortController();
   let feedPollTimer: number | null = null;
+  let qldTransitTimer: number | null = null;
+  let activeQldPlanningOverlays: readonly GeoJsonOverlaySpec[] = [];
+
+  async function hydrateQldTransit(): Promise<void> {
+    if (disposed || feedAbort.signal.aborted || !qldFeeds.transit) return;
+    const bboxSuffix = qldFeeds.bboxQuery ? `?bbox=${encodeURIComponent(qldFeeds.bboxQuery)}` : "";
+    try {
+      const r = await fetch(`${baseUrl}/api/globe/qld/transit${bboxSuffix}`, {
+        mode: "cors",
+        signal: feedAbort.signal,
+      });
+      if (!r.ok || disposed || feedAbort.signal.aborted) return;
+      const parsed = parseQldTransitEnvelope(await r.json());
+      if (parsed && !disposed) {
+        twin.setQldTransit(parsed.items, true);
+        root.dataset["publicQldTransitCount"] = String(parsed.items.length);
+      }
+    } catch {
+      // Offline or aborted.
+    }
+  }
 
   async function hydratePublicFeeds(): Promise<void> {
     if (disposed || feedAbort.signal.aborted) return;
@@ -658,10 +698,83 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
           .catch(() => {}),
       );
     }
+    if (qldFeeds.enabled) {
+      if (qldFeeds.energyQld1) {
+        tasks.push(
+          fetch(`${baseUrl}/api/globe/qld`, { mode: "cors", signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              const parsed = parseQldSummaryEnvelope(payload);
+              if (parsed && !disposed) {
+                twin.setQldEnergyMarkers(parsed.energyMarkers, true);
+                root.dataset["publicQldEnergyCount"] = String(parsed.energyMarkers.length);
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      if (qldFeeds.transit) {
+        tasks.push(hydrateQldTransit());
+      }
+      if (qldFeeds.airQuality) {
+        tasks.push(
+          fetch(`${baseUrl}/api/globe/qld/air-quality`, { mode: "cors", signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              const parsed = parseQldAirQualityEnvelope(payload);
+              if (parsed && !disposed) {
+                twin.setQldAirQuality(parsed.items, true);
+                root.dataset["publicQldAirCount"] = String(parsed.items.length);
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      if (qldFeeds.emergencies) {
+        tasks.push(
+          fetch(`${baseUrl}/api/globe/qld/emergencies`, { mode: "cors", signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              const parsed = parseQldEmergenciesEnvelope(payload);
+              if (parsed && !disposed) {
+                twin.setQldIncidents(parsed.incidents, true);
+                root.dataset["publicQldIncidentsCount"] = String(parsed.incidents.length);
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      if (qldFeeds.planning) {
+        const bboxSuffix = qldFeeds.bboxQuery ? `?bbox=${encodeURIComponent(qldFeeds.bboxQuery)}` : "";
+        tasks.push(
+          fetch(`${baseUrl}/api/globe/qld/planning${bboxSuffix}`, { mode: "cors", signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((payload) => {
+              const parsed = parseQldPlanningEnvelope(payload);
+              if (parsed && !disposed) {
+                activeQldPlanningOverlays = [parsed.sdaOverlay, parsed.pdaOverlay];
+                for (const ov of activeQldPlanningOverlays) {
+                  twin.upsertOverlay(ov);
+                }
+                root.dataset["publicQldPlanningCount"] = String(parsed.sdaCount + parsed.pdaCount);
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+    }
     await Promise.all(tasks);
   }
 
-  const anyPublicFeedEnabled = Object.values(feedFlags).some(Boolean);
+  const anyPublicFeedEnabled =
+    feedFlags.energy ||
+    feedFlags.flights ||
+    feedFlags.solar ||
+    feedFlags.earthEvents ||
+    feedFlags.weather ||
+    feedFlags.graph ||
+    feedFlags.truth ||
+    qldFeeds.enabled;
   if (anyPublicFeedEnabled) {
     void hydratePublicFeeds();
     if (typeof window !== "undefined") {
@@ -670,6 +783,13 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
           void hydratePublicFeeds();
         }
       }, 60_000);
+      if (qldFeeds.transit) {
+        qldTransitTimer = window.setInterval(() => {
+          if (!document.hidden) {
+            void hydrateQldTransit();
+          }
+        }, QLD_TRANSIT_REFRESH_MS);
+      }
     }
   }
 
@@ -729,7 +849,12 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   return {
     sampleElevationM: (lat, lon) => twin.sampleElevationM(lat, lon),
     sampleElevationAsync: (lat, lon) => twin.sampleElevationAsync(lat, lon),
-    updateOverlays: (overlays) => twin.updateOverlays(overlays),
+    updateOverlays: (overlays) => {
+      twin.updateOverlays(overlays);
+      for (const qldOv of activeQldPlanningOverlays) {
+        twin.upsertOverlay(qldOv);
+      }
+    },
     setOverlayVisibility: (id, visible) => twin.setOverlayVisibility(id, visible),
     removeOverlay: (id) => twin.removeOverlay(id),
     setRasterLayer: (layer) => twin.setRasterLayer(layer),
@@ -771,6 +896,11 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
         window.clearInterval(feedPollTimer);
         feedPollTimer = null;
       }
+      if (qldTransitTimer !== null && typeof window !== "undefined") {
+        window.clearInterval(qldTransitTimer);
+        qldTransitTimer = null;
+      }
+      activeQldPlanningOverlays = [];
       resizeObserver?.disconnect();
       if (typeof window !== "undefined") {
         window.removeEventListener("resize", onWinResize);

@@ -932,6 +932,7 @@ export function resolvePublicFeedsFlags(
     weather: f?.weather ?? false,
     graph: f?.graph ?? defaultWhenBaseConfigured,
     truth: f?.truth ?? false,
+    qld: f?.qld ?? false,
   };
 }
 

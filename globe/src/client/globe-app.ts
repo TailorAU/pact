@@ -100,7 +100,35 @@ import {
   resolveTimelineState,
   type TiledBodyId,
 } from "./tile-quadtree.js";
-import type { Timeline4dConfig, Timeline4dMode, TimelineMilestone } from "./fabric-overlay-types.js";
+import type {
+  FeatureSelectEvent,
+  Timeline4dConfig,
+  Timeline4dMode,
+  TimelineMilestone,
+} from "./fabric-overlay-types.js";
+import {
+  formatQldFreshnessBadge,
+  formatSignedMw,
+  parseQldAirQualityEnvelope,
+  parseQldEmergenciesEnvelope,
+  parseQldPlanningEnvelope,
+  parseQldSummaryEnvelope,
+  parseQldTransitEnvelope,
+  QLD_AIR_QUALITY_REFRESH_MS,
+  QLD_EMERGENCIES_REFRESH_MS,
+  QLD_PLANNING_PDA_OVERLAY_ID,
+  QLD_PLANNING_SDA_OVERLAY_ID,
+  QLD_REGION_PRESETS,
+  QLD_SUMMARY_REFRESH_MS,
+  QLD_TRANSIT_REFRESH_MS,
+  type ParsedQldAirQuality,
+  type ParsedQldEmergencies,
+  type ParsedQldPlanning,
+  type ParsedQldSummary,
+  type ParsedQldTransit,
+  type QldLayerKey,
+  type QldRegionPreset,
+} from "./qld-state.js";
 
 interface TelemetryResponse {
   readonly mode: "live" | "degraded" | "reference";
@@ -269,8 +297,36 @@ function bootGlobeApp(): void {
   let axiomsOpen = false;
   let detailOpen = false;
   let detailMode: "none" | "entity" | "energy" = "none";
+  let qldDrawerOpen = false;
   let searchOpen = false;
   let lastFocusedBeforeSearch: HTMLElement | null = null;
+
+  // Queensland Live Operations state (strictly opt-in, collapsed by default, auto-aborted off Earth)
+  const activeQldLayers = new Set<QldLayerKey>();
+  let activeQldRegionId: QldRegionPreset["id"] = "all-qld";
+  let lastQldSummary: ParsedQldSummary | null = null;
+  let lastQldTransit: ParsedQldTransit | null = null;
+  let lastQldAir: ParsedQldAirQuality | null = null;
+  let lastQldEmergencies: ParsedQldEmergencies | null = null;
+  let lastQldPlanning: ParsedQldPlanning | null = null;
+  let qldSummaryAbort: AbortController | null = null;
+  let qldSummarySeq = 0;
+  const qldLayerAbort: Record<QldLayerKey, AbortController | null> = {
+    transit: null,
+    airQuality: null,
+    emergencies: null,
+    planning: null,
+  };
+  const qldLayerSeq: Record<QldLayerKey, number> = {
+    transit: 0,
+    airQuality: 0,
+    emergencies: 0,
+    planning: 0,
+  };
+  let qldSummaryTimer: number | null = null;
+  let qldTransitTimer: number | null = null;
+  let qldEmergenciesTimer: number | null = null;
+  let qldAirTimer: number | null = null;
 
   // Per-channel fetch cancellation & sequencing
   let graphAbort: AbortController | null = null;
@@ -476,6 +532,13 @@ function bootGlobeApp(): void {
   const btnSearch = createTextElement("button", "pg-btn pg-btn-compact", "Search /");
   btnSearch.type = "button";
 
+  const btnQldPill = createTextElement("button", "pg-btn pg-btn-compact pg-qld-pill-btn", "QLD");
+  btnQldPill.id = "pg-qld-pill-btn";
+  btnQldPill.type = "button";
+  btnQldPill.setAttribute("aria-pressed", "false");
+  btnQldPill.setAttribute("aria-label", "Focus Queensland and open QLD Live operational feeds");
+  btnQldPill.title = "Fly to Queensland & open QLD Live feeds";
+
   const layerButtonMap: Readonly<Record<TelemetryLayerKey, HTMLButtonElement>> = {
     flights: btnFlights,
     energy: btnEnergy,
@@ -495,6 +558,7 @@ function bootGlobeApp(): void {
 
   modePill.append(
     quickFocusGroup,
+    btnQldPill,
     solarJumpSelect,
     scaleReadoutPill,
     pillDivider,
@@ -821,6 +885,141 @@ function bootGlobeApp(): void {
   const detailBody = createTextElement("div", "pg-drawer-body");
   detailDrawer.append(detailHead, detailBody);
 
+  // 11b. Queensland Live Operations Drawer (collapsed by default on cold load — zero HUD overlaps)
+  const qldDrawer = createTextElement("aside", "pg-surface pg-qld-drawer");
+  qldDrawer.id = "hud-qld-drawer";
+  qldDrawer.dataset["hud"] = "qld-live-drawer";
+  qldDrawer.setAttribute("aria-label", "Queensland Live Public Data");
+  qldDrawer.hidden = true;
+
+  const qldHead = createTextElement("div", "pg-drawer-head");
+  const qldHeadMeta = createTextElement("div", "pg-qld-head-meta");
+  const qldTitle = createTextElement("h2", "pg-drawer-title", "QLD Live");
+  const qldFreshnessBadge = createTextElement("span", "pg-badge pg-badge-reference", "REF");
+  qldFreshnessBadge.id = "pg-qld-freshness-badge";
+  qldHeadMeta.append(qldTitle, qldFreshnessBadge);
+  const btnCloseQld = createTextElement("button", "pg-btn pg-btn-compact", "Close");
+  btnCloseQld.type = "button";
+  qldHead.append(qldHeadMeta, btnCloseQld);
+
+  const qldBody = createTextElement("div", "pg-drawer-body");
+
+  // Regional Focus Presets
+  const qldPresetCard = createTextElement("div", "pg-card");
+  qldPresetCard.append(createTextElement("span", "pg-telemetry-label", "Queensland Focus"));
+  const qldPresetRow = createTextElement("div", "pg-qld-preset-row");
+  const qldPresetButtons = new Map<QldRegionPreset["id"], HTMLButtonElement>();
+  for (const preset of QLD_REGION_PRESETS) {
+    const pb = createTextElement("button", "pg-btn pg-qld-preset-btn", preset.label);
+    pb.type = "button";
+    pb.dataset["qldRegion"] = preset.id;
+    pb.setAttribute("aria-pressed", String(preset.id === activeQldRegionId));
+    qldPresetButtons.set(preset.id, pb);
+    qldPresetRow.append(pb);
+  }
+  qldPresetCard.append(qldPresetRow);
+
+  // Live QLD1 Grid Bar
+  const qldGridBar = createTextElement("div", "pg-qld-grid-bar");
+  qldGridBar.id = "pg-qld-grid-bar";
+  const qldGridHead = createTextElement("div", "pg-qld-grid-head");
+  qldGridHead.append(createTextElement("span", "pg-telemetry-label", "QLD1 Grid (AEMO NEM)"));
+  const qldGridBadge = createTextElement("span", "pg-badge pg-badge-reference", "REF");
+  qldGridHead.append(qldGridBadge);
+  const qldGridMetrics = createTextElement("div", "pg-qld-grid-metrics");
+  const makeQldMetricCell = (label: string, id: string): HTMLElement => {
+    const cell = createTextElement("div", "pg-telemetry-cell");
+    cell.append(createTextElement("span", "pg-telemetry-label", label));
+    const val = createTextElement("span", "pg-telemetry-value", "—");
+    val.id = id;
+    cell.append(val);
+    qldGridMetrics.append(cell);
+    return val;
+  };
+  const qldDemandVal = makeQldMetricCell("Demand", "pg-qld-demand");
+  const qldSpotVal = makeQldMetricCell("Spot Price", "pg-qld-price");
+  const qldQniVal = makeQldMetricCell("QNI Flow", "pg-qld-qni");
+  const qldTerranoraVal = makeQldMetricCell("Terranora", "pg-qld-terranora");
+  qldGridBar.append(qldGridHead, qldGridMetrics);
+
+  // Live QLD Layer Toggles
+  const qldLayersCard = createTextElement("div", "pg-card");
+  qldLayersCard.append(createTextElement("span", "pg-telemetry-label", "Live Queensland Layers"));
+  const qldLayerList = createTextElement("div", "pg-qld-layer-list");
+
+  const makeQldLayerButton = (
+    key: QldLayerKey,
+    name: string,
+    subtitle: string,
+    dotHex: string,
+  ): { readonly btn: HTMLButtonElement; readonly badge: HTMLElement; readonly sub: HTMLElement } => {
+    const btn = createTextElement("button", "pg-btn pg-qld-layer-btn");
+    btn.type = "button";
+    btn.dataset["qldLayer"] = key;
+    btn.setAttribute("aria-pressed", "false");
+    const left = createTextElement("div", "pg-qld-layer-left");
+    const dot = createTextElement("span", "pg-qld-layer-dot");
+    dot.style.background = dotHex;
+    const textWrap = createTextElement("div", "pg-qld-layer-text");
+    const nameEl = createTextElement("span", "pg-qld-layer-name", name);
+    const subEl = createTextElement("span", "pg-qld-layer-sub", subtitle);
+    textWrap.append(nameEl, subEl);
+    left.append(dot, textWrap);
+    const badge = createTextElement("span", "pg-badge", "OFF");
+    btn.append(left, badge);
+    qldLayerList.append(btn);
+    return { btn, badge, sub: subEl };
+  };
+
+  const qldTransitCtrl = makeQldLayerButton("transit", "SEQ Transit", "TransLink GTFS-RT (20 s)", "#38bdf8");
+  const qldTransitLegend = createTextElement("div", "pg-qld-legend-row");
+  qldTransitLegend.id = "pg-qld-transit-legend";
+  for (const [label, hex] of [
+    ["Rail", "#38bdf8"],
+    ["Ferry", "#2dd4bf"],
+    ["Tram", "#facc15"],
+    ["Bus", "#c084fc"],
+  ] as const) {
+    const item = createTextElement("span", "pg-qld-legend-item");
+    const sw = createTextElement("span", "pg-qld-legend-swatch");
+    sw.style.background = hex;
+    item.append(sw, document.createTextNode(label));
+    qldTransitLegend.append(item);
+  }
+  qldTransitLegend.hidden = true;
+  qldLayerList.append(qldTransitLegend);
+
+  const qldAirCtrl = makeQldLayerButton("airQuality", "Air Quality", "QLD DESI Live Stations", "#10b981");
+  const qldEmergenciesCtrl = makeQldLayerButton("emergencies", "Incidents & Warnings", "QFD Fire · BOM QLD", "#f97316");
+  const qldPlanningCtrl = makeQldLayerButton("planning", "QLD Planning", "Gazetted SDAs & PDAs", "#f59e0b");
+
+  const qldLayerControls: Readonly<
+    Record<QldLayerKey, { readonly btn: HTMLButtonElement; readonly badge: HTMLElement; readonly sub: HTMLElement }>
+  > = {
+    transit: qldTransitCtrl,
+    airQuality: qldAirCtrl,
+    emergencies: qldEmergenciesCtrl,
+    planning: qldPlanningCtrl,
+  };
+  qldLayersCard.append(qldLayerList);
+
+  // Live BOM Warnings & Active QFD Incidents List (shown inside drawer when emergencies active or warnings exist)
+  const qldWarningsCard = createTextElement("div", "pg-card");
+  qldWarningsCard.id = "pg-qld-warnings-card";
+  qldWarningsCard.hidden = true;
+  const qldWarningsHead = createTextElement("span", "pg-telemetry-label", "BOM QLD Warnings & Active Incidents");
+  const qldWarningsList = createTextElement("div", "pg-qld-warnings-list");
+  qldWarningsCard.append(qldWarningsHead, qldWarningsList);
+
+  const qldAttribNote = createTextElement(
+    "div",
+    "pg-qld-attrib",
+    "Public Open Data: CC BY 4.0 Queensland Government (TransLink, DESI, QFD, Spatial Info QLD), AEMO & BOM.",
+  );
+
+  qldBody.append(qldPresetCard, qldGridBar, qldLayersCard, qldWarningsCard, qldAttribNote);
+  qldDrawer.append(qldHead, qldBody);
+
   // 12. Local Teleop Cockpit (/globe ONLY)
   const teleopDrawer = createTextElement("aside", "pg-surface pg-drawer-right");
   teleopDrawer.id = "hud-teleop-cockpit";
@@ -1092,6 +1291,7 @@ function bootGlobeApp(): void {
     datePopover,
     axiomsDrawer,
     detailDrawer,
+    qldDrawer,
     teleopDrawer,
     modalBackdrop,
   );
@@ -1177,13 +1377,17 @@ function bootGlobeApp(): void {
     datePopover.hidden = !datePopoverOpen;
     axiomsDrawer.hidden = !axiomsOpen || (isNarrow && (teleopOpen || datePopoverOpen));
     detailDrawer.hidden = !detailOpen || (isNarrow && (teleopOpen || datePopoverOpen));
-    solarInspector.hidden = !solarInspectorOpen || teleopOpen || (isNarrow && datePopoverOpen);
+    qldDrawer.hidden =
+      !qldDrawerOpen || detailOpen || axiomsOpen || datePopoverOpen || (isNarrow && (teleopOpen || solarInspectorOpen));
+    solarInspector.hidden = !solarInspectorOpen || teleopOpen || (isNarrow && (datePopoverOpen || qldDrawerOpen));
     modalBackdrop.hidden = !searchOpen;
 
     btnTeleop.setAttribute("aria-pressed", String(teleopOpen));
     btnAxioms.setAttribute("aria-pressed", String(axiomsOpen));
     btnDateDesktop.setAttribute("aria-pressed", String(datePopoverOpen));
     btnMobileTeleop.setAttribute("aria-pressed", String(teleopOpen));
+    btnQldPill.setAttribute("aria-pressed", String(qldDrawerOpen));
+    btnQldPill.classList.toggle("pg-btn-active", qldDrawerOpen);
   }
 
   function closeAllFloating(): void {
@@ -1192,6 +1396,7 @@ function bootGlobeApp(): void {
     detailMode = "none";
     datePopoverOpen = false;
     solarInspectorOpen = false;
+    qldDrawerOpen = false;
   }
 
   // --- POV & Teleop Timers ---
@@ -1486,10 +1691,150 @@ function bootGlobeApp(): void {
     detailBody.replaceChildren();
     detailTitle.textContent = feature.title;
     const card = createTextElement("div", "pg-card");
+    const kindLabel =
+      feature.kind === "qld-transit"
+        ? "SEQ TRANSIT"
+        : feature.kind === "qld-air"
+          ? "QLD AIR QUALITY"
+          : feature.kind === "qld-incident"
+            ? "QLD INCIDENT"
+            : feature.kind === "qld-energy"
+              ? "QLD1 ENERGY"
+              : feature.kind.toUpperCase();
     card.append(
-      createTextElement("span", "pg-badge pg-badge-live", feature.kind.toUpperCase()),
+      createTextElement("span", "pg-badge pg-badge-live", kindLabel),
       createTextElement("div", "pg-meta-row", feature.subtitle ?? "Live PACT Digital Twin telemetry item."),
     );
+    const props = feature.properties;
+    if (props) {
+      if (feature.kind === "qld-air") {
+        const grid = createTextElement("div", "pg-telemetry-grid");
+        const airRows: readonly [string, string][] = [
+          ["AQI", typeof props["aqi"] === "number" ? String(Math.round(props["aqi"])) : "—"],
+          ["Category", String(props["category"] ?? "Observed")],
+          ["PM2.5", typeof props["pm25"] === "number" ? `${props["pm25"].toFixed(1)} µg/m³` : "—"],
+          ["Ozone (O₃)", typeof props["ozone"] === "number" ? `${props["ozone"].toFixed(3)} ppm` : "—"],
+          ["PM10", typeof props["pm10"] === "number" ? `${props["pm10"].toFixed(1)} µg/m³` : "—"],
+          ["NO₂", typeof props["no2"] === "number" ? `${props["no2"].toFixed(3)} ppm` : "—"],
+        ];
+        for (const [lbl, val] of airRows) {
+          const c = createTextElement("div", "pg-telemetry-cell");
+          c.append(createTextElement("span", "pg-telemetry-label", lbl), createTextElement("span", "pg-telemetry-value", val));
+          grid.append(c);
+        }
+        card.append(grid);
+      } else if (feature.kind === "qld-transit") {
+        const grid = createTextElement("div", "pg-telemetry-grid");
+        const transitRows: readonly [string, string][] = [
+          ["Mode", String(props["mode"] ?? "bus").toUpperCase()],
+          ["Route", String(props["routeId"] || "—")],
+          ["Vehicle", String(props["label"] ?? feature.id)],
+          [
+            "Speed",
+            typeof props["speedKmh"] === "number" ? `${Math.round(props["speedKmh"])} km/h` : "—",
+          ],
+          [
+            "Bearing",
+            typeof props["bearingDeg"] === "number" ? `${Math.round(props["bearingDeg"])}°` : "—",
+          ],
+          [
+            "Position",
+            typeof feature.lat === "number" && typeof feature.lon === "number"
+              ? `${feature.lat.toFixed(4)}, ${feature.lon.toFixed(4)}`
+              : "—",
+          ],
+        ];
+        for (const [lbl, val] of transitRows) {
+          const c = createTextElement("div", "pg-telemetry-cell");
+          c.append(createTextElement("span", "pg-telemetry-label", lbl), createTextElement("span", "pg-telemetry-value", val));
+          grid.append(c);
+        }
+        card.append(grid);
+      } else if (feature.kind === "qld-incident") {
+        if (typeof props["updatedAt"] === "string" && props["updatedAt"]) {
+          card.append(createTextElement("div", "pg-meta-row", `Updated: ${props["updatedAt"]}`));
+        }
+        if (typeof props["sourceUrl"] === "string" && validateExternalEntityUrl(props["sourceUrl"])) {
+          const link = document.createElement("a");
+          link.className = "pg-link";
+          link.href = props["sourceUrl"];
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "Open Official Queensland Alert ->";
+          card.append(link);
+        }
+      }
+    }
+    if (qldDrawerOpen) {
+      const btnBackQld = createTextElement("button", "pg-btn pg-btn-compact", "<- Back to QLD Live");
+      btnBackQld.type = "button";
+      btnBackQld.addEventListener("click", () => {
+        detailOpen = false;
+        detailMode = "none";
+        syncPanels();
+      });
+      card.append(btnBackQld);
+    }
+    detailBody.append(card);
+    axiomsOpen = false;
+    datePopoverOpen = false;
+    detailOpen = true;
+    detailMode = "entity";
+    syncPanels();
+  }
+
+  function showGeoJsonFeatureDetail(event: FeatureSelectEvent): void {
+    const props = event.properties;
+    detailBody.replaceChildren();
+    const title = typeof props["name"] === "string" && props["name"] ? props["name"] : (event.featureId ?? event.layerId);
+    detailTitle.textContent = title;
+    const card = createTextElement("div", "pg-card");
+    const zoneLabel =
+      typeof props["zoneLabel"] === "string"
+        ? props["zoneLabel"]
+        : typeof props["zoneType"] === "string"
+          ? props["zoneType"]
+          : "QLD Planning Zone";
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    badgeRow.append(
+      createTextElement("span", "pg-badge pg-badge-live", zoneLabel),
+      createTextElement("span", "pg-badge", String(props["status"] ?? "Gazetted")),
+    );
+    card.append(badgeRow);
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const planningRows: readonly [string, string][] = [
+      ["Zone Type", String(props["zoneType"] ?? "SDA/PDA")],
+      ["LGA", typeof props["lgaName"] === "string" && props["lgaName"] ? props["lgaName"] : "Queensland"],
+      [
+        "Area",
+        typeof props["areaHa"] === "number" && Number.isFinite(props["areaHa"])
+          ? `${Math.round(props["areaHa"]).toLocaleString("en-US")} ha`
+          : "—",
+      ],
+      [
+        "Gazetted",
+        typeof props["gazettedDate"] === "string" && props["gazettedDate"] ? props["gazettedDate"].slice(0, 10) : "Gazetted",
+      ],
+    ];
+    for (const [lbl, val] of planningRows) {
+      const c = createTextElement("div", "pg-telemetry-cell");
+      c.append(createTextElement("span", "pg-telemetry-label", lbl), createTextElement("span", "pg-telemetry-value", val));
+      grid.append(c);
+    }
+    card.append(grid);
+    if (typeof props["attribution"] === "string" && props["attribution"]) {
+      card.append(createTextElement("div", "pg-qld-attrib", `Source: ${props["attribution"]}`));
+    }
+    if (qldDrawerOpen) {
+      const btnBackQld = createTextElement("button", "pg-btn pg-btn-compact", "<- Back to QLD Live");
+      btnBackQld.type = "button";
+      btnBackQld.addEventListener("click", () => {
+        detailOpen = false;
+        detailMode = "none";
+        syncPanels();
+      });
+      card.append(btnBackQld);
+    }
     detailBody.append(card);
     axiomsOpen = false;
     datePopoverOpen = false;
@@ -1722,12 +2067,344 @@ function bootGlobeApp(): void {
   }
 
   // --- Live Telemetry Fetch & Auto-Refresh ---
+  function clearQldTimers(): void {
+    if (qldSummaryTimer !== null) {
+      window.clearInterval(qldSummaryTimer);
+      qldSummaryTimer = null;
+    }
+    if (qldTransitTimer !== null) {
+      window.clearInterval(qldTransitTimer);
+      qldTransitTimer = null;
+    }
+    if (qldEmergenciesTimer !== null) {
+      window.clearInterval(qldEmergenciesTimer);
+      qldEmergenciesTimer = null;
+    }
+    if (qldAirTimer !== null) {
+      window.clearInterval(qldAirTimer);
+      qldAirTimer = null;
+    }
+  }
+
+  function abortAllQldFetches(clearLayers = false): void {
+    qldSummaryAbort?.abort();
+    qldSummaryAbort = null;
+    qldSummarySeq += 1;
+    for (const key of ["transit", "airQuality", "emergencies", "planning"] as const) {
+      qldLayerAbort[key]?.abort();
+      qldLayerAbort[key] = null;
+      qldLayerSeq[key] += 1;
+    }
+    clearQldTimers();
+    if (clearLayers) {
+      activeQldLayers.clear();
+      twinController?.setQldTransit([], false);
+      twinController?.setQldAirQuality([], false);
+      twinController?.setQldIncidents([], false);
+      twinController?.setQldEnergyMarkers([], false);
+      twinController?.removeOverlay(QLD_PLANNING_SDA_OVERLAY_ID);
+      twinController?.removeOverlay(QLD_PLANNING_PDA_OVERLAY_ID);
+      syncQldUi();
+    }
+  }
+
+  function syncQldPresetButtons(): void {
+    for (const [id, btn] of qldPresetButtons.entries()) {
+      const active = id === activeQldRegionId;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("pg-btn-active", active);
+    }
+  }
+
+  function renderQldWarningsList(): void {
+    qldWarningsList.replaceChildren();
+    const warnings = lastQldEmergencies?.warnings ?? [];
+    const incidents = lastQldEmergencies?.incidents ?? [];
+    const showCard = activeQldLayers.has("emergencies") && (warnings.length > 0 || incidents.length > 0);
+    qldWarningsCard.hidden = !showCard;
+    if (!showCard) return;
+
+    for (const w of warnings.slice(0, 6)) {
+      const btn = createTextElement("button", "pg-qld-warning-item");
+      btn.type = "button";
+      btn.append(
+        createTextElement("strong", undefined, `[BOM] ${w.title}`),
+        createTextElement("span", "pg-meta-row", `${w.level}${w.updatedAt ? ` · ${w.updatedAt.slice(0, 16)}` : ""}`),
+      );
+      btn.addEventListener("click", () => {
+        if (w.lat !== null && w.lon !== null) {
+          twinController?.flyToLatLon("earth", w.lon, w.lat, 180, 850);
+        } else {
+          flyToQldPreset("all-qld");
+        }
+        showSimpleFeatureDetail({
+          kind: "qld-incident",
+          id: w.id,
+          title: w.title,
+          bodyId: "earth",
+          subtitle: `${w.sourceAgency} Weather Warning · ${w.level}${w.summary ? ` — ${w.summary}` : ""}`,
+          ...(w.lat !== null ? { lat: w.lat } : {}),
+          ...(w.lon !== null ? { lon: w.lon } : {}),
+          properties: {
+            qldCategory: "warning",
+            sourceAgency: w.sourceAgency,
+            level: w.level,
+            updatedAt: w.updatedAt,
+            sourceUrl: w.infoUrl,
+          },
+        });
+      });
+      qldWarningsList.append(btn);
+    }
+
+    for (const inc of incidents.slice(0, 6)) {
+      const btn = createTextElement("button", "pg-qld-warning-item");
+      btn.type = "button";
+      btn.append(
+        createTextElement("strong", undefined, `[QFD] ${inc.title}`),
+        createTextElement("span", "pg-meta-row", `${inc.alertLevel} · ${inc.lat.toFixed(2)}°, ${inc.lon.toFixed(2)}°`),
+      );
+      btn.addEventListener("click", () => {
+        twinController?.flyToLatLon("earth", inc.lon, inc.lat, 38, 850);
+        showSimpleFeatureDetail({
+          kind: "qld-incident",
+          id: inc.id,
+          title: inc.title,
+          bodyId: "earth",
+          subtitle: `${inc.alertLevel} · ${inc.category}`,
+          lat: inc.lat,
+          lon: inc.lon,
+          properties: {
+            qldCategory: "emergency",
+            alertLevel: inc.alertLevel,
+            updatedAt: inc.updatedAt,
+            sourceUrl: inc.sourceUrl,
+          },
+        });
+      });
+      qldWarningsList.append(btn);
+    }
+  }
+
+  function syncQldUi(): void {
+    syncQldPresetButtons();
+    const sum = lastQldSummary?.summary;
+    const badge = formatQldFreshnessBadge(lastQldSummary?.mode, lastQldSummary?.staleReason);
+    qldFreshnessBadge.textContent = badge.text;
+    qldFreshnessBadge.className = badge.className;
+    qldGridBadge.textContent = badge.text;
+    qldGridBadge.className = badge.className;
+
+    qldDemandVal.textContent =
+      sum && sum.qld1DemandMw !== null ? `${Math.round(sum.qld1DemandMw).toLocaleString("en-US")} MW` : "—";
+    qldSpotVal.textContent =
+      sum && sum.qld1PriceAudMwh !== null ? `$${sum.qld1PriceAudMwh.toFixed(2)}/MWh` : "—";
+    qldQniVal.textContent = formatSignedMw(sum?.qniFlowMw ?? null);
+    qldTerranoraVal.textContent = formatSignedMw(sum?.terranoraFlowMw ?? null);
+
+    const transitOn = activeQldLayers.has("transit");
+    qldTransitCtrl.btn.setAttribute("aria-pressed", String(transitOn));
+    qldTransitCtrl.btn.classList.toggle("pg-btn-active", transitOn);
+    qldTransitLegend.hidden = !transitOn;
+    const liveVehCount = lastQldTransit?.totalLiveVehicles ?? sum?.transitVehiclesLive ?? 0;
+    qldTransitCtrl.badge.textContent = transitOn ? `${liveVehCount.toLocaleString("en-US")}` : "OFF";
+    qldTransitCtrl.badge.className = transitOn ? "pg-badge pg-badge-live" : "pg-badge";
+    if (transitOn && lastQldTransit) {
+      const m = lastQldTransit.byMode;
+      qldTransitCtrl.sub.textContent = `Rail ${m.rail} · Ferry ${m.ferry} · Tram ${m.tram} · Bus ${m.bus}`;
+    } else {
+      qldTransitCtrl.sub.textContent = "TransLink GTFS-RT (20 s)";
+    }
+
+    const airOn = activeQldLayers.has("airQuality");
+    qldAirCtrl.btn.setAttribute("aria-pressed", String(airOn));
+    qldAirCtrl.btn.classList.toggle("pg-btn-active", airOn);
+    const airCount = lastQldAir?.items.length ?? sum?.airStationsLive ?? 0;
+    qldAirCtrl.badge.textContent = airOn ? `${airCount}` : "OFF";
+    qldAirCtrl.badge.className = airOn ? "pg-badge pg-badge-live" : "pg-badge";
+
+    const emgOn = activeQldLayers.has("emergencies");
+    qldEmergenciesCtrl.btn.setAttribute("aria-pressed", String(emgOn));
+    qldEmergenciesCtrl.btn.classList.toggle("pg-btn-active", emgOn);
+    const incCount = lastQldEmergencies?.incidentCount ?? sum?.activeIncidents ?? 0;
+    const warnCount = lastQldEmergencies?.warningCount ?? sum?.activeWarnings ?? 0;
+    qldEmergenciesCtrl.badge.textContent = emgOn ? `${incCount} / ${warnCount}W` : "OFF";
+    qldEmergenciesCtrl.badge.className = emgOn ? "pg-badge pg-badge-degraded" : "pg-badge";
+
+    const planOn = activeQldLayers.has("planning");
+    qldPlanningCtrl.btn.setAttribute("aria-pressed", String(planOn));
+    qldPlanningCtrl.btn.classList.toggle("pg-btn-active", planOn);
+    const planCount = lastQldPlanning
+      ? lastQldPlanning.sdaCount + lastQldPlanning.pdaCount
+      : (sum?.planningZonesCount ?? 0);
+    qldPlanningCtrl.badge.textContent = planOn ? `${planCount}` : "OFF";
+    qldPlanningCtrl.badge.className = planOn ? "pg-badge pg-badge-reference" : "pg-badge";
+    if (planOn && lastQldPlanning) {
+      qldPlanningCtrl.sub.textContent = `${lastQldPlanning.sdaCount} SDAs · ${lastQldPlanning.pdaCount} PDAs`;
+    } else {
+      qldPlanningCtrl.sub.textContent = "Gazetted SDAs & PDAs";
+    }
+
+    renderQldWarningsList();
+  }
+
+  async function fetchQldSummary(): Promise<void> {
+    if (document.hidden) return;
+    qldSummaryAbort?.abort();
+    const ac = new AbortController();
+    qldSummaryAbort = ac;
+    const mySeq = ++qldSummarySeq;
+    try {
+      const res = await fetch("/api/globe/qld", { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || mySeq !== qldSummarySeq) return;
+      const parsed = parseQldSummaryEnvelope(await res.json());
+      if (!parsed || ac.signal.aborted || mySeq !== qldSummarySeq) return;
+      lastQldSummary = parsed;
+      if (qldDrawerOpen || activeQldLayers.size > 0) {
+        twinController?.setQldEnergyMarkers(parsed.energyMarkers, true);
+      }
+      syncQldUi();
+    } catch {
+      // Offline or aborted.
+    }
+  }
+
+  async function fetchQldLayer(layerKey: QldLayerKey): Promise<void> {
+    if (!activeQldLayers.has(layerKey) || document.hidden) return;
+    qldLayerAbort[layerKey]?.abort();
+    const ac = new AbortController();
+    qldLayerAbort[layerKey] = ac;
+    const mySeq = ++qldLayerSeq[layerKey];
+
+    try {
+      if (layerKey === "transit") {
+        const res = await fetch("/api/globe/qld/transit", { signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || mySeq !== qldLayerSeq.transit || !activeQldLayers.has("transit")) return;
+        const parsed = parseQldTransitEnvelope(await res.json());
+        if (!parsed || ac.signal.aborted || mySeq !== qldLayerSeq.transit) return;
+        lastQldTransit = parsed;
+        twinController?.setQldTransit(parsed.items, true);
+        syncQldUi();
+        return;
+      }
+
+      if (layerKey === "airQuality") {
+        const res = await fetch("/api/globe/qld/air-quality", { signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || mySeq !== qldLayerSeq.airQuality || !activeQldLayers.has("airQuality")) return;
+        const parsed = parseQldAirQualityEnvelope(await res.json());
+        if (!parsed || ac.signal.aborted || mySeq !== qldLayerSeq.airQuality) return;
+        lastQldAir = parsed;
+        twinController?.setQldAirQuality(parsed.items, true);
+        syncQldUi();
+        return;
+      }
+
+      if (layerKey === "emergencies") {
+        const res = await fetch("/api/globe/qld/emergencies", { signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || mySeq !== qldLayerSeq.emergencies || !activeQldLayers.has("emergencies")) return;
+        const parsed = parseQldEmergenciesEnvelope(await res.json());
+        if (!parsed || ac.signal.aborted || mySeq !== qldLayerSeq.emergencies) return;
+        lastQldEmergencies = parsed;
+        twinController?.setQldIncidents(parsed.incidents, true);
+        syncQldUi();
+        return;
+      }
+
+      // planning (SDAs & PDAs via native WebGL2 GeoJSON overlay renderer)
+      const res = await fetch("/api/globe/qld/planning", { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || mySeq !== qldLayerSeq.planning || !activeQldLayers.has("planning")) return;
+      const parsed = parseQldPlanningEnvelope(await res.json());
+      if (!parsed || ac.signal.aborted || mySeq !== qldLayerSeq.planning) return;
+      lastQldPlanning = parsed;
+      twinController?.updateOverlays([parsed.sdaOverlay, parsed.pdaOverlay]);
+      syncQldUi();
+    } catch {
+      // Offline or aborted.
+    }
+  }
+
+  function ensureQldRefreshTimers(): void {
+    if (qldDrawerOpen && qldSummaryTimer === null) {
+      qldSummaryTimer = window.setInterval(() => {
+        if (!document.hidden && qldDrawerOpen) {
+          void fetchQldSummary();
+        }
+      }, QLD_SUMMARY_REFRESH_MS);
+    } else if (!qldDrawerOpen && qldSummaryTimer !== null) {
+      window.clearInterval(qldSummaryTimer);
+      qldSummaryTimer = null;
+    }
+
+    if (activeQldLayers.has("transit") && qldTransitTimer === null) {
+      qldTransitTimer = window.setInterval(() => {
+        if (!document.hidden && activeQldLayers.has("transit")) {
+          void fetchQldLayer("transit");
+        }
+      }, QLD_TRANSIT_REFRESH_MS);
+    } else if (!activeQldLayers.has("transit") && qldTransitTimer !== null) {
+      window.clearInterval(qldTransitTimer);
+      qldTransitTimer = null;
+    }
+
+    if (activeQldLayers.has("emergencies") && qldEmergenciesTimer === null) {
+      qldEmergenciesTimer = window.setInterval(() => {
+        if (!document.hidden && activeQldLayers.has("emergencies")) {
+          void fetchQldLayer("emergencies");
+        }
+      }, QLD_EMERGENCIES_REFRESH_MS);
+    } else if (!activeQldLayers.has("emergencies") && qldEmergenciesTimer !== null) {
+      window.clearInterval(qldEmergenciesTimer);
+      qldEmergenciesTimer = null;
+    }
+
+    if (activeQldLayers.has("airQuality") && qldAirTimer === null) {
+      qldAirTimer = window.setInterval(() => {
+        if (!document.hidden && activeQldLayers.has("airQuality")) {
+          void fetchQldLayer("airQuality");
+        }
+      }, QLD_AIR_QUALITY_REFRESH_MS);
+    } else if (!activeQldLayers.has("airQuality") && qldAirTimer !== null) {
+      window.clearInterval(qldAirTimer);
+      qldAirTimer = null;
+    }
+  }
+
+  function toggleQldLayer(layerKey: QldLayerKey): void {
+    const turningOn = !activeQldLayers.has(layerKey);
+    if (turningOn) {
+      activeQldLayers.add(layerKey);
+      void fetchQldLayer(layerKey);
+    } else {
+      activeQldLayers.delete(layerKey);
+      qldLayerAbort[layerKey]?.abort();
+      qldLayerAbort[layerKey] = null;
+      qldLayerSeq[layerKey] += 1;
+      if (layerKey === "transit") twinController?.setQldTransit([], false);
+      if (layerKey === "airQuality") twinController?.setQldAirQuality([], false);
+      if (layerKey === "emergencies") twinController?.setQldIncidents([], false);
+      if (layerKey === "planning") {
+        twinController?.removeOverlay(QLD_PLANNING_SDA_OVERLAY_ID);
+        twinController?.removeOverlay(QLD_PLANNING_PDA_OVERLAY_ID);
+      }
+    }
+    ensureQldRefreshTimers();
+    syncQldUi();
+  }
+
+  function flyToQldPreset(presetId: QldRegionPreset["id"]): void {
+    const preset = QLD_REGION_PRESETS.find((p) => p.id === presetId) ?? QLD_REGION_PRESETS[0]!;
+    activeQldRegionId = preset.id;
+    syncQldPresetButtons();
+    twinController?.flyToLatLon("earth", preset.lon, preset.lat, preset.altitudeKm, 950);
+  }
+
   function abortEarthTelemetryFetches(): void {
     for (const key of ["flights", "energy", "earth", "orbits"] as const) {
       layerAbort[key]?.abort();
       layerAbort[key] = null;
       layerSeq[key] += 1;
     }
+    abortAllQldFetches(true);
   }
 
   async function fetchAndRenderGraph(): Promise<void> {
@@ -1948,7 +2625,7 @@ function bootGlobeApp(): void {
   twinController = createDigitalTwinRenderer(container, initialSetup.camera, {
     onSelectBody: (body, meta, userInitiated) => {
       activeFocusBodyId = body.id;
-      if (userInitiated && body.id !== "sun") {
+      if (userInitiated && body.id !== "sun" && !qldDrawerOpen) {
         renderSolarBodyInspector(body, meta, true);
       } else if (body.id === "sun") {
         solarInspectorOpen = false;
@@ -1959,6 +2636,11 @@ function bootGlobeApp(): void {
     },
     onPickFeature: (feature) => {
       showSimpleFeatureDetail(feature);
+    },
+    onFeatureSelect: (event) => {
+      if (event.kind === "geojson") {
+        showGeoJsonFeatureDetail(event);
+      }
     },
     onTelemetryTick: (telemetry: DigitalTwinTelemetryState) => {
       if (appTimeline.mode === "live") {
@@ -1978,6 +2660,10 @@ function bootGlobeApp(): void {
       if (prevNear !== nearSurfaceBody || prevFocus !== activeFocusBodyId) {
         if (prevNear === "earth" && nearSurfaceBody !== "earth") {
           abortEarthTelemetryFetches();
+          if (qldDrawerOpen) {
+            qldDrawerOpen = false;
+            syncPanels();
+          }
         }
         if (nearSurfaceBody === "earth" && !earthTelemetryLoadedOnce) {
           earthTelemetryLoadedOnce = true;
@@ -2218,6 +2904,48 @@ function bootGlobeApp(): void {
   btnEnergy.addEventListener("click", () => toggleTelemetryLayer("energy"));
   btnEarth.addEventListener("click", () => toggleTelemetryLayer("earth"));
   btnOrbits.addEventListener("click", () => toggleTelemetryLayer("orbits"));
+
+  btnQldPill.addEventListener("click", () => {
+    const opening = !qldDrawerOpen;
+    if (opening) {
+      axiomsOpen = false;
+      detailOpen = false;
+      detailMode = "none";
+      datePopoverOpen = false;
+      if (window.innerWidth < 1120) {
+        solarInspectorOpen = false;
+        if (teleopOpen) setTeleopOpenState(false);
+      }
+      qldDrawerOpen = true;
+      flyToQldPreset(activeQldRegionId);
+      void fetchQldSummary();
+    } else {
+      qldDrawerOpen = false;
+      if (activeQldLayers.size === 0) {
+        twinController?.setQldEnergyMarkers([], false);
+      }
+    }
+    ensureQldRefreshTimers();
+    syncQldUi();
+    syncPanels();
+  });
+
+  btnCloseQld.addEventListener("click", () => {
+    qldDrawerOpen = false;
+    if (activeQldLayers.size === 0) {
+      twinController?.setQldEnergyMarkers([], false);
+    }
+    ensureQldRefreshTimers();
+    syncPanels();
+  });
+
+  for (const [presetId, pb] of qldPresetButtons.entries()) {
+    pb.addEventListener("click", () => flyToQldPreset(presetId));
+  }
+
+  for (const key of ["transit", "airQuality", "emergencies", "planning"] as const) {
+    qldLayerControls[key].btn.addEventListener("click", () => toggleQldLayer(key));
+  }
 
   btnSearch.addEventListener("click", openSearchModal);
   btnCloseSearch.addEventListener("click", closeSearchModal);
@@ -2600,9 +3328,10 @@ function bootGlobeApp(): void {
       if (searchOpen) {
         ev.preventDefault();
         closeSearchModal();
-      } else if (datePopoverOpen || axiomsOpen || detailOpen || teleopOpen || solarInspectorOpen) {
+      } else if (datePopoverOpen || axiomsOpen || detailOpen || teleopOpen || solarInspectorOpen || qldDrawerOpen) {
         ev.preventDefault();
         closeAllFloating();
+        ensureQldRefreshTimers();
         if (teleopOpen) setTeleopOpenState(false);
         else syncPanels();
       }
@@ -2648,6 +3377,7 @@ function bootGlobeApp(): void {
     twinController.setSimulationDate(new Date(`${initialHash.utcImageryDate}T12:00:00Z`));
   }
   syncContextualHud();
+  syncQldUi();
   syncPanels();
   syncTeleopUi();
   renderPovState();

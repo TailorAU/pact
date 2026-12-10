@@ -80,6 +80,20 @@ import {
   type GlobeGraphApiResponse,
   type GraphMetaEntry,
 } from "./map-helpers.js";
+import type {
+  TwinQldAirQualityItem,
+  TwinQldEnergyItem,
+  TwinQldIncidentItem,
+  TwinQldTransitItem,
+  TwinQldTransitMode,
+} from "./qld-state.js";
+export type {
+  TwinQldAirQualityItem,
+  TwinQldEnergyItem,
+  TwinQldIncidentItem,
+  TwinQldTransitItem,
+  TwinQldTransitMode,
+};
 import {
   formatLightTimeSeconds,
   resolveVisualParentId,
@@ -621,13 +635,24 @@ export interface TwinSatelliteItem {
 }
 
 export interface TwinPickedFeature {
-  readonly kind: "epistemic" | "flight" | "event" | "energy";
+  readonly kind:
+    | "epistemic"
+    | "flight"
+    | "event"
+    | "energy"
+    | "qld-transit"
+    | "qld-air"
+    | "qld-incident"
+    | "qld-energy";
   readonly id: string;
   readonly title: string;
   readonly bodyId: TiledBodyId;
   readonly node?: ProjectedNode4D;
   readonly meta?: GraphMetaEntry;
   readonly subtitle?: string;
+  readonly lon?: number;
+  readonly lat?: number;
+  readonly properties?: Readonly<Record<string, unknown>>;
 }
 
 export interface DigitalTwinTelemetryState {
@@ -688,6 +713,10 @@ export interface DigitalTwinController {
   setEarthEvents(items: readonly TwinEventItem[], visible: boolean): void;
   setEnergyMarkers(items: readonly TwinEnergyMarker[], visible: boolean): void;
   setSatellites(items: readonly TwinSatelliteItem[], visible: boolean): void;
+  setQldTransit(items: readonly TwinQldTransitItem[], visible: boolean): void;
+  setQldAirQuality(items: readonly TwinQldAirQualityItem[], visible: boolean): void;
+  setQldIncidents(items: readonly TwinQldIncidentItem[], visible: boolean): void;
+  setQldEnergyMarkers(items: readonly TwinQldEnergyItem[], visible: boolean): void;
   setTeleopMarker(marker: { readonly lon: number; readonly lat: number; readonly visible: boolean }): void;
   // Fabric Overlay Host & SDK APIs
   setTerrainDem(config: TerrainDemConfig | null): void;
@@ -696,6 +725,7 @@ export interface DigitalTwinController {
   setRasterLayer(layer: CustomRasterLayerSpec): void;
   removeRasterLayer(id: string): void;
   updateOverlays(overlays: readonly GeoJsonOverlaySpec[]): void;
+  upsertOverlay(overlay: GeoJsonOverlaySpec): void;
   setOverlayVisibility(id: string, visible: boolean): void;
   removeOverlay(id: string): void;
   mountModel(model: Model3dSpec): Promise<void>;
@@ -1021,6 +1051,7 @@ layout(location = 0) in vec2 aGridUv;
 uniform mat4 uViewProj;
 uniform vec3 uCenterRtc;
 uniform float uRadiusKm;
+uniform float uPatchLiftKm;
 uniform vec3 uEast0;
 uniform vec3 uEast90;
 uniform vec3 uPole;
@@ -1036,8 +1067,8 @@ void main() {
   float cosLat = cos(latRad);
   vec3 localDir = vec3(cosLat * cos(lonRad), cosLat * sin(lonRad), sin(latRad));
   vec3 worldDir = normalize(uEast0 * localDir.x + uEast90 * localDir.y + uPole * localDir.z);
-  // Slight 0.06% lift above fallback sphere eliminates any z-fighting with polar base sphere
-  vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm * 1.0006);
+  // Adaptive lift above fallback sphere eliminates z-fighting while keeping ground-clamped overlays visible at all altitudes
+  vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uPatchLiftKm);
   gl_Position = uViewProj * vec4(posRtc, 1.0);
   vTexUv = vec2(mix(uUvRect.x, uUvRect.z, aGridUv.x), mix(uUvRect.y, uUvRect.w, aGridUv.y));
   vWorldNormal = worldDir;
@@ -1574,6 +1605,14 @@ export function createDigitalTwinRenderer(
   let energyVisible = false;
   let satellites: readonly TwinSatelliteItem[] = [];
   let satellitesVisible = false;
+  let qldTransit: readonly TwinQldTransitItem[] = [];
+  let qldTransitVisible = false;
+  let qldAirQuality: readonly TwinQldAirQualityItem[] = [];
+  let qldAirQualityVisible = false;
+  let qldIncidents: readonly TwinQldIncidentItem[] = [];
+  let qldIncidentsVisible = false;
+  let qldEnergyMarkers: readonly TwinQldEnergyItem[] = [];
+  let qldEnergyVisible = false;
   let teleopMarker: { readonly lon: number; readonly lat: number; readonly visible: boolean } = {
     lon: 153.0251,
     lat: -27.4698,
@@ -2348,6 +2387,7 @@ export function createDigitalTwinRenderer(
       g.uniformMatrix4fv(g.getUniformLocation(res.tileProg, "uViewProj"), false, vp);
       g.uniform3f(g.getUniformLocation(res.tileProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
       g.uniform1f(g.getUniformLocation(res.tileProg, "uRadiusKm"), radiusKm);
+      g.uniform1f(g.getUniformLocation(res.tileProg, "uPatchLiftKm"), adaptiveLiftKm);
       g.uniform3f(g.getUniformLocation(res.tileProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
       g.uniform3f(g.getUniformLocation(res.tileProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
       g.uniform3f(g.getUniformLocation(res.tileProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
@@ -2481,6 +2521,11 @@ export function createDigitalTwinRenderer(
     fabricPicksOut: FabricPickCandidate[],
   ): void {
     const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+    const surfaceBaseLiftKm =
+      demSampler.getConfig() === null
+        ? Math.min(radiusKm * 0.0006, Math.max(0.001, frame.altitudeKm * 0.0008))
+        : 0;
+    const overlayClearanceKm = Math.max(0.004, frame.altitudeKm * 0.0006);
     const meshVerts: number[] = [];
     const pointVerts: number[] = [];
     const lineBatches: Array<{ readonly pts: Float32Array; readonly color: readonly [number, number, number, number] }> = [];
@@ -2543,7 +2588,7 @@ export function createDigitalTwinRenderer(
           if (typeof lon !== "number" || typeof lat !== "number" || !Number.isFinite(lon) || !Number.isFinite(lat)) {
             continue;
           }
-          const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + 0.004;
+          const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + surfaceBaseLiftKm + overlayClearanceKm;
           const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, altKm);
           const rtc = vec3Sub(worldPt, frame.eyeKm);
           pointVerts.push(rtc.x, rtc.y, rtc.z, pointRgba[0], pointRgba[1], pointRgba[2], pointRgba[3] * opacity, pointPx);
@@ -2590,7 +2635,7 @@ export function createDigitalTwinRenderer(
             if (typeof lon !== "number" || typeof lat !== "number" || !Number.isFinite(lon) || !Number.isFinite(lat)) {
               continue;
             }
-            const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + 0.003;
+            const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + surfaceBaseLiftKm + overlayClearanceKm;
             const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, altKm);
             const rtc = vec3Sub(worldPt, frame.eyeKm);
             rtcPts.push(rtc.x, rtc.y, rtc.z);
@@ -2660,7 +2705,8 @@ export function createDigitalTwinRenderer(
           const topUpDir = vec3Normalize(localToWorldDirection(latLonToLocalUnit(cLon, cLat), basis));
 
           for (const [lon, lat] of tri.points) {
-            const vBaseAltKm = resolveEffectiveAltitudeKm(lat, lon, undefined, altMode) + 0.002;
+            const vBaseAltKm =
+              resolveEffectiveAltitudeKm(lat, lon, undefined, altMode) + surfaceBaseLiftKm + overlayClearanceKm;
             const vTopAltKm = extrudeKm > 0 ? vBaseAltKm + extrudeKm : vBaseAltKm;
             const bWorld = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, vBaseAltKm);
             const tWorld = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, vTopAltKm);
@@ -3241,6 +3287,211 @@ export function createDigitalTwinRenderer(
         const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, teleopMarker.lon, teleopMarker.lat, radiusKm * 0.006);
         const rtc = vec3Sub(worldPt, frame.eyeKm);
         pointVerts.push(rtc.x, rtc.y, rtc.z, 0.96, 0.25, 0.25, 1.0, 14.0);
+      }
+
+      const qldSurfaceLiftKm = Math.min(radiusKm * 0.0014, Math.max(0.03, altKm * 0.0022));
+
+      if (qldTransitVisible && qldTransit.length > 0) {
+        const headingSegs: number[] = [];
+        for (const veh of qldTransit) {
+          const lift = veh.mode === "rail" ? qldSurfaceLiftKm * 1.18 : qldSurfaceLiftKm;
+          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, veh.lon, veh.lat, lift);
+          const rtc = vec3Sub(worldPt, frame.eyeKm);
+          const colorRgb: readonly [number, number, number] =
+            veh.mode === "rail"
+              ? [0.22, 0.74, 0.97]
+              : veh.mode === "ferry"
+                ? [0.18, 0.83, 0.75]
+                : veh.mode === "tram"
+                  ? [0.98, 0.8, 0.08]
+                  : [0.75, 0.52, 0.99];
+          const pxSize =
+            veh.mode === "rail" ? 10.5 : veh.mode === "ferry" ? 10.0 : veh.mode === "tram" ? 9.8 : 8.0;
+          pointVerts.push(rtc.x, rtc.y, rtc.z, colorRgb[0], colorRgb[1], colorRgb[2], 0.96, pxSize);
+
+          if (altKm < 420 && veh.bearingDeg !== null && Number.isFinite(veh.bearingDeg)) {
+            const bRad = veh.bearingDeg * DEG2RAD;
+            const stepDeg = Math.max(0.002, Math.min(0.015, altKm * 0.00005));
+            const cosLat = Math.max(0.25, Math.cos(veh.lat * DEG2RAD));
+            const nextLat = veh.lat + Math.cos(bRad) * stepDeg;
+            const nextLon = veh.lon + (Math.sin(bRad) * stepDeg) / cosLat;
+            const tipWorld = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, nextLon, nextLat, lift);
+            const tipRtc = vec3Sub(tipWorld, frame.eyeKm);
+            headingSegs.push(rtc.x, rtc.y, rtc.z, tipRtc.x, tipRtc.y, tipRtc.z);
+          }
+
+          const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+          const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+          if (vec3Dot(dirFromBody, camFromBody) > 0.08) {
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              const speedStr = veh.speedKmh !== null ? `${Math.round(veh.speedKmh)} km/h` : "speed n/a";
+              const brgStr = veh.bearingDeg !== null ? `${Math.round(veh.bearingDeg)}°` : "—";
+              pickedOut.push({
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: Math.max(10, pxSize + 2),
+                feature: {
+                  kind: "qld-transit",
+                  id: veh.id,
+                  title: `${veh.mode.toUpperCase()} ${veh.routeId || veh.label}`,
+                  bodyId: "earth",
+                  subtitle: `Vehicle ${veh.label} · ${speedStr} · Heading ${brgStr}`,
+                  lon: veh.lon,
+                  lat: veh.lat,
+                  properties: {
+                    qldCategory: "transit",
+                    vehicleId: veh.id,
+                    label: veh.label,
+                    routeId: veh.routeId,
+                    mode: veh.mode,
+                    speedKmh: veh.speedKmh,
+                    bearingDeg: veh.bearingDeg,
+                    timestamp: veh.timestamp,
+                  },
+                },
+              });
+            }
+          }
+        }
+        if (headingSegs.length >= 6) {
+          drawLineStripRtc(g, res, vp, new Float32Array(headingSegs), [0.88, 0.96, 1.0, 0.72], g.LINES);
+        }
+      }
+
+      if (qldAirQualityVisible && qldAirQuality.length > 0) {
+        for (const st of qldAirQuality) {
+          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, st.lon, st.lat, qldSurfaceLiftKm * 1.45);
+          const rtc = vec3Sub(worldPt, frame.eyeKm);
+          const rgb = hexToRgbFloat(st.colorHex || "#10b981");
+          pointVerts.push(rtc.x, rtc.y, rtc.z, rgb[0], rgb[1], rgb[2], 0.98, 13.0);
+          const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+          const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+          if (vec3Dot(dirFromBody, camFromBody) > 0.08) {
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              const aqiText = st.aqi !== null ? `AQI ${Math.round(st.aqi)} (${st.category})` : st.category;
+              const pmText = st.pm25 !== null ? ` · PM2.5 ${st.pm25.toFixed(1)} µg/m³` : "";
+              const o3Text = st.ozone !== null ? ` · O₃ ${st.ozone.toFixed(3)} ppm` : "";
+              pickedOut.push({
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: 14,
+                feature: {
+                  kind: "qld-air",
+                  id: st.id,
+                  title: `Air Quality: ${st.name}`,
+                  bodyId: "earth",
+                  subtitle: `${st.region} · ${aqiText}${pmText}${o3Text}`,
+                  lon: st.lon,
+                  lat: st.lat,
+                  properties: {
+                    qldCategory: "air-quality",
+                    stationId: st.id,
+                    name: st.name,
+                    region: st.region,
+                    aqi: st.aqi,
+                    category: st.category,
+                    pm25: st.pm25,
+                    pm10: st.pm10,
+                    ozone: st.ozone,
+                    no2: st.no2,
+                    so2: st.so2,
+                    updatedAt: st.updatedAt,
+                  },
+                },
+              });
+            }
+          }
+        }
+      }
+
+      if (qldIncidentsVisible && qldIncidents.length > 0) {
+        const pulseBoost = 1.5 * Math.sin(pulsePhase * 4.0);
+        for (const inc of qldIncidents) {
+          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, inc.lon, inc.lat, qldSurfaceLiftKm * 1.75);
+          const rtc = vec3Sub(worldPt, frame.eyeKm);
+          const levelLower = inc.alertLevel.toLowerCase();
+          const isEmergency = levelLower.includes("emergency") || levelLower.includes("severe");
+          const isWatch = levelLower.includes("watch") || levelLower.includes("act") || levelLower.includes("warning");
+          const rgb: readonly [number, number, number] = isEmergency
+            ? [0.96, 0.22, 0.22]
+            : isWatch
+              ? [0.98, 0.48, 0.12]
+              : [0.98, 0.75, 0.14];
+          const pxSize = (isEmergency ? 15.0 : isWatch ? 13.0 : 11.5) + (isEmergency ? pulseBoost : 0);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, rgb[0], rgb[1], rgb[2], 0.98, pxSize);
+          const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+          const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+          if (vec3Dot(dirFromBody, camFromBody) > 0.08) {
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              pickedOut.push({
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: 14,
+                feature: {
+                  kind: "qld-incident",
+                  id: inc.id,
+                  title: inc.title,
+                  bodyId: "earth",
+                  subtitle: `${inc.alertLevel} · ${inc.category}${inc.location ? ` · ${inc.location}` : ""}${inc.status ? ` (${inc.status})` : ""}`,
+                  lon: inc.lon,
+                  lat: inc.lat,
+                  properties: {
+                    qldCategory: "emergency",
+                    incidentId: inc.id,
+                    title: inc.title,
+                    category: inc.category,
+                    alertLevel: inc.alertLevel,
+                    status: inc.status,
+                    location: inc.location,
+                    updatedAt: inc.updatedAt,
+                    sourceUrl: inc.sourceUrl,
+                  },
+                },
+              });
+            }
+          }
+        }
+      }
+
+      if (qldEnergyVisible && qldEnergyMarkers.length > 0) {
+        for (const gen of qldEnergyMarkers) {
+          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, gen.lon, gen.lat, qldSurfaceLiftKm * 1.6);
+          const rtc = vec3Sub(worldPt, frame.eyeKm);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.2, 0.83, 0.6, 0.98, 12.0);
+          const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+          const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+          if (vec3Dot(dirFromBody, camFromBody) > 0.08) {
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              pickedOut.push({
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: 13,
+                feature: {
+                  kind: "qld-energy",
+                  id: gen.id,
+                  title: gen.label,
+                  bodyId: "earth",
+                  subtitle: gen.summaryText,
+                  lon: gen.lon,
+                  lat: gen.lat,
+                  properties: {
+                    qldCategory: "energy",
+                    generatorId: gen.id,
+                    label: gen.label,
+                    fuelType: gen.fuelType,
+                    outputMw: gen.outputMw,
+                    capacityMw: gen.capacityMw,
+                    summaryText: gen.summaryText,
+                  },
+                },
+              });
+            }
+          }
+        }
       }
     }
 
@@ -3936,13 +4187,24 @@ export function createDigitalTwinRenderer(
   }
 
   function convertPublicMarkerToFeatureEvent(feat: TwinPickedFeature): FeatureSelectEvent {
-    const lon = typeof feat.node?.x === "number" && Number.isFinite(feat.node.x) ? feat.node.x : camera.lonDeg;
-    const lat = typeof feat.node?.y === "number" && Number.isFinite(feat.node.y) ? feat.node.y : camera.latDeg;
+    const lon =
+      typeof feat.lon === "number" && Number.isFinite(feat.lon)
+        ? feat.lon
+        : typeof feat.node?.x === "number" && Number.isFinite(feat.node.x)
+          ? feat.node.x
+          : camera.lonDeg;
+    const lat =
+      typeof feat.lat === "number" && Number.isFinite(feat.lat)
+        ? feat.lat
+        : typeof feat.node?.y === "number" && Number.isFinite(feat.node.y)
+          ? feat.node.y
+          : camera.latDeg;
     return {
       layerId: `public-${feat.kind}`,
       featureId: feat.id,
       kind: "public-4d",
       properties: {
+        ...(feat.properties ?? {}),
         title: feat.title,
         kind: feat.kind,
         bodyId: feat.bodyId,
@@ -4304,6 +4566,12 @@ export function createDigitalTwinRenderer(
     }
   }
 
+  function upsertOverlay(overlay: GeoJsonOverlaySpec): void {
+    if (overlay && overlay.id) {
+      geoJsonOverlays.set(overlay.id, { ...overlay });
+    }
+  }
+
   function setOverlayVisibility(id: string, visible: boolean): void {
     const existing = geoJsonOverlays.get(id);
     if (existing) {
@@ -4516,6 +4784,22 @@ export function createDigitalTwinRenderer(
       satellites = items;
       satellitesVisible = visible;
     },
+    setQldTransit: (items, visible) => {
+      qldTransit = items;
+      qldTransitVisible = visible;
+    },
+    setQldAirQuality: (items, visible) => {
+      qldAirQuality = items;
+      qldAirQualityVisible = visible;
+    },
+    setQldIncidents: (items, visible) => {
+      qldIncidents = items;
+      qldIncidentsVisible = visible;
+    },
+    setQldEnergyMarkers: (items, visible) => {
+      qldEnergyMarkers = items;
+      qldEnergyVisible = visible;
+    },
     setTeleopMarker: (marker) => {
       teleopMarker = marker;
     },
@@ -4525,6 +4809,7 @@ export function createDigitalTwinRenderer(
     setRasterLayer,
     removeRasterLayer,
     updateOverlays,
+    upsertOverlay,
     setOverlayVisibility,
     removeOverlay,
     mountModel,

@@ -58,12 +58,15 @@ import {
   type GraphMetaEntry,
 } from "./map-helpers.js";
 import {
+  applyUtcDatePreservingTimeOfDay,
   describePactAutonomyTier,
   extractSpaceWeatherFromSolarEnvelope,
   formatEarthDistance,
   formatHeliocentricAu,
   formatLightTimeSeconds,
+  formatLocalTimeHm,
   formatSpaceWeatherPill,
+  formatUtcAndLocalClockTimestamp,
   formatUtcClockTimestamp,
   resolveVisualParentId,
   SOLAR_TIME_WARP_PRESETS,
@@ -271,7 +274,7 @@ function bootGlobeApp(): void {
   const initialSetup = resolveInitialTwinCamera(document.body.dataset["defaultBody"], initialHash.body);
 
   let basemapMode: BasemapMode = "satellite";
-  let utcImageryDate = initialHash.utcImageryDate ?? defaultUtcImageryDate();
+  let utcImageryDate = initialHash.utcImageryDate ?? "";
   const selectedJurisdiction = initialHash.jurisdiction ?? "";
   let activeFocusBodyId = initialSetup.focusBodyId;
   let nearSurfaceBody: TiledBodyId | null = isTiledSurfaceBody(activeFocusBodyId) ? activeFocusBodyId : null;
@@ -383,7 +386,7 @@ function bootGlobeApp(): void {
         : "system";
     return serializeGlobeHash({
       validFlightIcao: initialHash.validFlightIcao,
-      utcImageryDate,
+      utcImageryDate: utcImageryDate || null,
       mode: initialHash.mode ?? "epistemic",
       jurisdiction: selectedJurisdiction || null,
       layers: [...activeLayers],
@@ -406,15 +409,6 @@ function bootGlobeApp(): void {
       window.history.replaceState(null, "", cleanedBootHash || window.location.pathname + window.location.search);
     }
   }
-
-  window.addEventListener("hashchange", () => {
-    if (window.location.hash.length > 0) {
-      const cleaned = serializeGlobeHash(parseGlobeHash(window.location.hash));
-      if (cleaned !== window.location.hash) {
-        window.history.replaceState(null, "", cleaned || window.location.pathname + window.location.search);
-      }
-    }
-  });
 
   // --- Unified Responsive HUD (ZERO Mode Switcher, ZERO Overlap across 1440/1040/844/390) ---
 
@@ -642,8 +636,19 @@ function bootGlobeApp(): void {
   btnSolarNow.type = "button";
   btnSolarNow.title = "Snap simulation clock to real-time UTC";
 
-  const solarClockText = createTextElement("span", "pg-solar-clock", formatUtcClockTimestamp(new Date()));
+  const initialClockDate = new Date();
+  const solarClockText = createTextElement(
+    "span",
+    "pg-solar-clock",
+    formatUtcAndLocalClockTimestamp(initialClockDate),
+  );
   solarClockText.id = "pg-solar-clock";
+  solarClockText.title = `${formatUtcClockTimestamp(initialClockDate)} · ${formatLocalTimeHm(initialClockDate)} Local`;
+
+  function renderLiveClockText(date: Date): void {
+    solarClockText.textContent = formatUtcAndLocalClockTimestamp(date);
+    solarClockText.title = `${formatUtcClockTimestamp(date)} · ${formatLocalTimeHm(date)} Local`;
+  }
 
   // Optional Project-Schedule T-Bar controls (hidden in default Live UTC mode so /globe layout is unchanged)
   let appTimeline = resolveTimelineState({ mode: "live" });
@@ -733,10 +738,17 @@ function bootGlobeApp(): void {
   }
 
   btnAppLiveMode.addEventListener("click", () => {
-    const nowMs = Date.now();
-    appTimeline = { ...appTimeline, mode: "live", currentMs: nowMs, currentIso: new Date(nowMs).toISOString() };
+    const nowDate = new Date();
+    const nowMs = nowDate.getTime();
+    appTimeline = { ...appTimeline, mode: "live", currentMs: nowMs, currentIso: nowDate.toISOString() };
+    utcImageryDate = "";
+    dateInput.value = defaultUtcImageryDate();
+    dateStatus.textContent = "Live UTC (default)";
+    twinController?.setUtcImageryDate("");
     twinController?.resetToLiveNow();
+    syncUrlHash();
     syncAppScheduleDock();
+    renderLiveClockText(nowDate);
     appTimelineOnChange?.(appTimeline.currentIso, "live");
   });
 
@@ -850,9 +862,13 @@ function bootGlobeApp(): void {
   dateInput.name = "utcImageryDate";
   dateInput.type = "date";
   dateInput.className = "pg-input";
-  dateInput.value = utcImageryDate;
+  dateInput.value = utcImageryDate || defaultUtcImageryDate();
   dateInput.setAttribute("aria-label", "UTC date YYYY-MM-DD");
-  const dateStatus = createTextElement("div", "pg-meta-row", `UTC ${utcImageryDate}`);
+  const dateStatus = createTextElement(
+    "div",
+    "pg-meta-row",
+    utcImageryDate ? `UTC ${utcImageryDate}` : "Live UTC (default)",
+  );
   const btnApplyDate = createTextElement("button", "pg-btn", "Apply UTC Date");
   btnApplyDate.type = "button";
   datePopover.append(datePopHead, dateInput, dateStatus, btnApplyDate);
@@ -2644,7 +2660,7 @@ function bootGlobeApp(): void {
     },
     onTelemetryTick: (telemetry: DigitalTwinTelemetryState) => {
       if (appTimeline.mode === "live") {
-        solarClockText.textContent = formatUtcClockTimestamp(telemetry.simDate);
+        renderLiveClockText(telemetry.simDate);
       }
       scaleReadoutPill.textContent = telemetry.scaleShort;
       scaleReadoutPill.title = telemetry.scaleFull;
@@ -2852,9 +2868,17 @@ function bootGlobeApp(): void {
   btnMobileSolarWarp.addEventListener("click", () => applySolarWarpPreset(activeWarpIndex + 1));
 
   btnSolarNow.addEventListener("click", () => {
+    utcImageryDate = "";
+    dateInput.value = defaultUtcImageryDate();
+    dateStatus.textContent = "Live UTC (default)";
+    twinController?.setUtcImageryDate("");
     twinController?.resetToLiveNow();
     applySolarWarpPreset(0);
     syncSolarPlayButtons();
+    if (appTimeline.mode === "live") {
+      renderLiveClockText(twinController?.getSimulationDate() ?? new Date());
+    }
+    syncUrlHash();
   });
 
   btnSolarOrbits.addEventListener("click", () => {
@@ -3014,8 +3038,12 @@ function bootGlobeApp(): void {
     }
     utcImageryDate = valid;
     dateStatus.textContent = `UTC ${utcImageryDate}`;
+    const nextSimDate = applyUtcDatePreservingTimeOfDay(valid, twinController?.getSimulationDate() ?? new Date());
     twinController?.setUtcImageryDate(valid);
-    twinController?.setSimulationDate(new Date(`${valid}T12:00:00Z`));
+    twinController?.setSimulationDate(nextSimDate);
+    if (appTimeline.mode === "live") {
+      renderLiveClockText(nextSimDate);
+    }
     syncUrlHash();
     datePopoverOpen = false;
     syncPanels();
@@ -3350,6 +3378,38 @@ function bootGlobeApp(): void {
     }
   });
 
+  window.addEventListener("hashchange", () => {
+    const parsed = parseGlobeHash(window.location.hash);
+    if (window.location.hash.length > 0) {
+      const cleaned = serializeGlobeHash(parsed);
+      if (cleaned !== window.location.hash) {
+        window.history.replaceState(null, "", cleaned || window.location.pathname + window.location.search);
+      }
+    }
+    const nextGd = parsed.utcImageryDate ?? "";
+    if (nextGd !== utcImageryDate) {
+      utcImageryDate = nextGd;
+      if (nextGd) {
+        dateInput.value = nextGd;
+        dateStatus.textContent = `UTC ${nextGd}`;
+        const nextSimDate = applyUtcDatePreservingTimeOfDay(nextGd, twinController?.getSimulationDate() ?? new Date());
+        twinController?.setUtcImageryDate(nextGd);
+        twinController?.setSimulationDate(nextSimDate);
+        if (appTimeline.mode === "live") {
+          renderLiveClockText(nextSimDate);
+        }
+      } else {
+        dateInput.value = defaultUtcImageryDate();
+        dateStatus.textContent = "Live UTC (default)";
+        twinController?.setUtcImageryDate("");
+        twinController?.resetToLiveNow();
+        if (appTimeline.mode === "live") {
+          renderLiveClockText(twinController?.getSimulationDate() ?? new Date());
+        }
+      }
+    }
+  });
+
   window.addEventListener("resize", () => {
     syncPanels();
     twinController?.resize();
@@ -3373,8 +3433,10 @@ function bootGlobeApp(): void {
 
   // --- Boot Always-Live Digital Twin ---
   if (initialHash.utcImageryDate) {
+    const bootSimDate = applyUtcDatePreservingTimeOfDay(initialHash.utcImageryDate, new Date());
     twinController.setUtcImageryDate(initialHash.utcImageryDate);
-    twinController.setSimulationDate(new Date(`${initialHash.utcImageryDate}T12:00:00Z`));
+    twinController.setSimulationDate(bootSimDate);
+    renderLiveClockText(bootSimDate);
   }
   syncContextualHud();
   syncQldUi();

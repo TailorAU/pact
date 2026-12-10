@@ -974,4 +974,29 @@ test("QLD live telemetry handlers: TransLink GTFS-RT, DESI Air Quality, QFD/BOM 
   assert.equal(hungTransit.mode, "reference");
   assert.equal(hungTransit.staleReason, "translink_seq_unavailable");
   assert.ok(elapsed < 3_200, `Expected <= 2500ms QLD transit timeout (with jitter margin), took ${elapsed}ms`);
+
+  // 9. Regression: ArcGIS HTTP 200 {"error": ...} or empty features must NOT poison the 1-hour planning cache as live
+  const arcgisErrHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async (input) => {
+      const u = new URL(input);
+      if (u.pathname.includes("StateDevelopmentAreas")) {
+        return makeStreamingMockResponse(200, JSON.stringify({ error: { code: 499, message: "Token Required" } }));
+      }
+      return makeStreamingMockResponse(200, pdaGeoJson);
+    },
+  });
+  const partialPlan = await arcgisErrHandlers["qld/planning"](new URL("http://127.0.0.1/api/globe/qld/planning"));
+  assert.equal(partialPlan.mode, "degraded");
+  assert.equal(partialPlan.staleReason, "spatial_qld_sda_unavailable");
+  assert.equal(partialPlan.sdaCount, 0);
+  assert.equal(partialPlan.pdaCount, 1);
+
+  const bothArcgisErrHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async () =>
+      makeStreamingMockResponse(200, JSON.stringify({ error: { code: 500, message: "Upstream ArcGIS error" } })),
+  });
+  const refPlan = await bothArcgisErrHandlers["qld/planning"](new URL("http://127.0.0.1/api/globe/qld/planning"));
+  assert.equal(refPlan.mode, "reference");
+  assert.equal(refPlan.staleReason, "spatial_qld_unavailable");
+  assert.equal(refPlan.items.length, 0);
 });

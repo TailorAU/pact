@@ -203,6 +203,7 @@ export const QLD_FEED_LIMITS = {
 } as const;
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+const HAS_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const UNSAFE_XML_DECL_RE = /<!(?:DOCTYPE|ENTITY)\b/i;
 const STRICT_BBOX_NUM_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -350,7 +351,7 @@ export function sanitizePublicHttpUrl(raw: string | null | undefined): string | 
     return null;
   }
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 512 || CONTROL_CHARS_RE.test(trimmed)) {
+  if (trimmed.length === 0 || trimmed.length > 512 || HAS_CONTROL_CHARS_RE.test(trimmed)) {
     return null;
   }
   const upgraded = trimmed.startsWith("http://reg.bom.gov.au/")
@@ -390,7 +391,7 @@ export function parseStrictBbox(raw: string | null): QldBbox | null {
   if (raw === null) {
     return null;
   }
-  if (raw.length === 0 || raw.length > 96 || CONTROL_CHARS_RE.test(raw)) {
+  if (raw.length === 0 || raw.length > 96 || HAS_CONTROL_CHARS_RE.test(raw)) {
     throw new RangeError("Invalid bbox parameter format");
   }
   const parts = raw.split(",");
@@ -497,11 +498,11 @@ function skipWireField(buf: Uint8Array, cursor: ProtoCursor, end: number, wireTy
   throw new Error(`Unsupported protobuf wire type ${wireType}`);
 }
 
-function readFloat32LE(buf: Uint8Array, view: DataView, cursor: ProtoCursor, end: number): number {
+function readFloat32LE(view: DataView, cursor: ProtoCursor, end: number): number {
   if (cursor.pos + 4 > end) {
     throw new Error("Truncated protobuf float32");
   }
-  const value = view.getFloat32(buf.byteOffset + cursor.pos, true);
+  const value = view.getFloat32(cursor.pos, true);
   cursor.pos += 4;
   return value;
 }
@@ -618,13 +619,13 @@ function decodePosition(
     const field = tag >>> 3;
     const wire = tag & 7;
     if (field === 1 && wire === 5) {
-      lat = readFloat32LE(buf, view, cursor, end);
+      lat = readFloat32LE(view, cursor, end);
     } else if (field === 2 && wire === 5) {
-      lon = readFloat32LE(buf, view, cursor, end);
+      lon = readFloat32LE(view, cursor, end);
     } else if (field === 3 && wire === 5) {
-      bearing = readFloat32LE(buf, view, cursor, end);
+      bearing = readFloat32LE(view, cursor, end);
     } else if (field === 5 && wire === 5) {
-      speedMps = readFloat32LE(buf, view, cursor, end);
+      speedMps = readFloat32LE(view, cursor, end);
     } else {
       skipWireField(buf, cursor, end, wire);
     }

@@ -225,6 +225,21 @@ test("GTFS-RT Protobuf wire decoder parses rail, ferry (CityCat & SMBI), G:link 
   assert.equal(inferQldTransitMode("F23-18", null, null), "ferry");
   assert.equal(inferQldTransitMode("CLSH-5", null, null), "rail");
   assert.equal(inferQldTransitMode("333-4", "333", null), "bus");
+
+  // Regression: non-zero Uint8Array byteOffset (pooled Node Buffer / subarray slice) must decode exact float32 coords
+  const padded = new Uint8Array(pb.byteLength + 32);
+  padded.fill(0xaa);
+  padded.set(pb, 16);
+  const subSlice = padded.subarray(16, 16 + pb.byteLength);
+  assert.equal(subSlice.byteOffset, 16);
+  const subVehicles = decodeGtfsRtVehiclePositions(subSlice);
+  assert.equal(subVehicles.length, 6);
+  const subRail = subVehicles.find((v) => v.id === "qld-transit:rail-1");
+  assert.ok(subRail);
+  assert.ok(Math.abs(subRail.lat - -27.465) < 0.001);
+  assert.ok(Math.abs(subRail.lon - 153.026) < 0.001);
+  assert.equal(subRail.bearing, 42.5);
+  assert.equal(subRail.speedMps, 18.25);
 });
 
 test("GTFS-RT Protobuf decoder rejects empty, oversized, truncated, overlong-varint, and invalid wire payloads", () => {
@@ -389,6 +404,12 @@ test("QFD Bushfire Atom/GeoRSS and BOM QLD Warnings RSS parsers decode coordinat
   assert.throws(() => parseBomQldWarningsRssXml("<!ENTITY x 'y'><rss/>"), /Unsafe XML/);
   assert.equal(sanitizePublicHttpUrl("https://127.0.0.1/internal"), null);
   assert.equal(sanitizePublicHttpUrl("http://example.com/plain"), null);
+
+  // Regression: control-char regex must be stateless (no /g lastIndex bleed across calls)
+  assert.throws(() => parseStrictBbox("153.0,-27.5,153.1,-27.4\x00"), RangeError);
+  assert.equal(sanitizePublicHttpUrl("https://apps.des.qld.gov.au/\nfoo"), null);
+  assert.equal(sanitizePublicHttpUrl("https://apps.des.qld.gov.au/\r\nbar"), null);
+  assert.throws(() => parseStrictBbox("153.0,-27.5,153.1,-27.4\t"), RangeError);
 });
 
 test("Spatial Information Queensland SDA & PDA GeoJSON parser normalizes polygons, computes bbox/centroids, and filters", () => {

@@ -1057,6 +1057,17 @@ export function createLiveTelemetryHandlers(
     qldPlanningCache.getOrLoad("spatial-qld-sda-pda", async () => {
       const sharedController = new AbortController();
       const jsonHeaders = { Accept: "application/geo+json, application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT };
+      const parseArcGisPlanningPayload = (bytes: Uint8Array, zoneType: "SDA" | "PDA"): readonly QldPlanningZone[] => {
+        const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "error" in parsed) {
+          throw new Error(`Spatial Information Queensland ${zoneType} ArcGIS returned an error payload`);
+        }
+        const zones = parseQldPlanningGeoJson(parsed, zoneType);
+        if (zones.length === 0) {
+          throw new Error(`Spatial Information Queensland ${zoneType} returned 0 valid planning zones`);
+        }
+        return zones;
+      };
       const [sdaRes, pdaRes] = await Promise.allSettled([
         fetchBoundedBuffer(
           fetchImpl,
@@ -1065,7 +1076,7 @@ export function createLiveTelemetryHandlers(
           qldFeedTimeoutMs,
           sharedController.signal,
           jsonHeaders,
-        ).then((b) => parseQldPlanningGeoJson(JSON.parse(Buffer.from(b).toString("utf8")) as unknown, "SDA")),
+        ).then((b) => parseArcGisPlanningPayload(b, "SDA")),
         fetchBoundedBuffer(
           fetchImpl,
           SPATIAL_QLD_PDA_URL,
@@ -1073,7 +1084,7 @@ export function createLiveTelemetryHandlers(
           qldFeedTimeoutMs,
           sharedController.signal,
           jsonHeaders,
-        ).then((b) => parseQldPlanningGeoJson(JSON.parse(Buffer.from(b).toString("utf8")) as unknown, "PDA")),
+        ).then((b) => parseArcGisPlanningPayload(b, "PDA")),
       ]);
 
       const sdaOk = sdaRes.status === "fulfilled";

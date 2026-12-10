@@ -22,6 +22,7 @@ import {
   resolveHandshakeReadyOrigin,
 } from "../../src/client/map-helpers.js";
 import {
+  applyUtcDatePreservingTimeOfDay,
   clampCameraPitch,
   clampCameraZoom,
   computeCameraBasis,
@@ -30,7 +31,9 @@ import {
   formatEarthDistance,
   formatHeliocentricAu,
   formatLightTimeSeconds,
+  formatLocalTimeHm,
   formatSpaceWeatherPill,
+  formatUtcAndLocalClockTimestamp,
   formatUtcClockTimestamp,
   mapOrreryRadius,
   mapSolarBodiesToScenePositions,
@@ -394,4 +397,40 @@ test("Solar System 4D client: route/hash view resolution, System <-> Earth trans
   assert.equal(pill.compactText, "Kp 5.3 · 612 km/s");
   assert.match(pill.fullText, /M2\.1/);
   assert.equal(formatSpaceWeatherPill(null).severity, "nominal");
+});
+
+test("applyUtcDatePreservingTimeOfDay preserves UTC time-of-day (never forces 12:00Z) and dual clock formats UTC + Local", () => {
+  // Brisbane 08:45 AEST is 22:45 UTC: applying a gd: YYYY-MM-DD date must stay 22:45 UTC, NOT 12:00 UTC!
+  const brisbaneMorningUtc = new Date("2026-12-10T22:45:19.345Z");
+  const applied = applyUtcDatePreservingTimeOfDay("2026-12-08", brisbaneMorningUtc);
+  assert.equal(applied.toISOString(), "2026-12-08T22:45:19.345Z");
+  assert.equal(applied.getUTCHours(), 22);
+  assert.equal(applied.getUTCMinutes(), 45);
+  assert.notEqual(applied.getUTCHours(), 12);
+  assert.equal(formatLocalTimeHm(applied, "Australia/Brisbane"), "08:45");
+  assert.equal(
+    formatUtcAndLocalClockTimestamp(applied, "Australia/Brisbane"),
+    "2026-12-08 22:45 UTC · 08:45 Local",
+  );
+  assert.equal(
+    formatUtcAndLocalClockTimestamp(brisbaneMorningUtc, "Australia/Brisbane"),
+    "2026-12-10 22:45 UTC · 08:45 Local",
+  );
+
+  // Midnight local rollover (14:00 UTC = 00:00 Brisbane AEST) formats cleanly as 00:00, never 24:00
+  const brisbaneMidnightUtc = new Date("2026-12-10T14:00:00.000Z");
+  assert.equal(formatLocalTimeHm(brisbaneMidnightUtc, "Australia/Brisbane"), "00:00");
+  assert.equal(
+    formatUtcAndLocalClockTimestamp(brisbaneMidnightUtc, "Australia/Brisbane"),
+    "2026-12-10 14:00 UTC · 00:00 Local",
+  );
+
+  // Leap day preserved & invalid UTC dates fail safe to a fresh copy of referenceUtc
+  assert.equal(
+    applyUtcDatePreservingTimeOfDay("2024-02-29", new Date("2026-12-10T00:05:00.000Z")).toISOString(),
+    "2024-02-29T00:05:00.000Z",
+  );
+  const invalidFallback = applyUtcDatePreservingTimeOfDay("2026-02-30", brisbaneMorningUtc);
+  assert.equal(invalidFallback.toISOString(), brisbaneMorningUtc.toISOString());
+  assert.notEqual(invalidFallback, brisbaneMorningUtc);
 });

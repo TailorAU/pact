@@ -3,7 +3,10 @@
  * and PACT §25 latency telemetry helpers for the unified 4D Solar System view.
  * Zero DOM globals so both browser bundles and Node client tests import cleanly.
  */
-import type { CelestialBodyId } from "../slices/ux/url-hash-state.js";
+import {
+  parseStrictUtcImageryDate,
+  type CelestialBodyId,
+} from "../slices/ux/url-hash-state.js";
 
 export type GlobeViewMode = "system" | "earth";
 export type SolarScaleMode = "orrery" | "true-au";
@@ -538,6 +541,97 @@ export function formatUtcClockTimestamp(date: Date): string {
   const mi = String(date.getUTCMinutes()).padStart(2, "0");
   const s = String(date.getUTCSeconds()).padStart(2, "0");
   return `${y}-${mo}-${d} ${h}:${mi}:${s} UTC`;
+}
+
+let cachedLocalHmFormatter: Intl.DateTimeFormat | null | undefined;
+
+function getDefaultLocalHmFormatter(): Intl.DateTimeFormat | null {
+  if (cachedLocalHmFormatter !== undefined) {
+    return cachedLocalHmFormatter;
+  }
+  try {
+    cachedLocalHmFormatter = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+  } catch {
+    cachedLocalHmFormatter = null;
+  }
+  return cachedLocalHmFormatter;
+}
+
+export function formatLocalTimeHm(date: Date, timeZone?: string): string {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+    return "--:--";
+  }
+  try {
+    const formatter = timeZone
+      ? new Intl.DateTimeFormat("en-GB", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hourCycle: "h23",
+          timeZone,
+        })
+      : getDefaultLocalHmFormatter();
+    if (formatter) {
+      const parts = formatter.formatToParts(date);
+      const hh = parts.find((p) => p.type === "hour")?.value;
+      const mm = parts.find((p) => p.type === "minute")?.value;
+      if (hh && mm) {
+        const normalizedH = hh === "24" ? "00" : hh.padStart(2, "0");
+        return `${normalizedH}:${mm.padStart(2, "0")}`;
+      }
+    }
+  } catch {
+    // Fallback to local Date getters when Intl timeZone lookup is unavailable.
+  }
+  const h = String(date.getHours()).padStart(2, "0");
+  const mi = String(date.getMinutes()).padStart(2, "0");
+  return `${h}:${mi}`;
+}
+
+export function formatUtcAndLocalClockTimestamp(date: Date, timeZone?: string): string {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+    return "---- -- -- --:-- UTC · --:-- Local";
+  }
+  const y = String(date.getUTCFullYear()).padStart(4, "0");
+  const mo = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  const h = String(date.getUTCHours()).padStart(2, "0");
+  const mi = String(date.getUTCMinutes()).padStart(2, "0");
+  const localHm = formatLocalTimeHm(date, timeZone);
+  return `${y}-${mo}-${d} ${h}:${mi} UTC · ${localHm} Local`;
+}
+
+/**
+ * Applies a strict UTC calendar date (`YYYY-MM-DD`) while preserving the UTC time-of-day
+ * (`HH:MM:SS.sss`) from `referenceUtc` rather than forcing `12:00:00Z`.
+ */
+export function applyUtcDatePreservingTimeOfDay(
+  dateYmd: string,
+  referenceUtc: Date = new Date(),
+): Date {
+  const safeRef =
+    referenceUtc instanceof Date && Number.isFinite(referenceUtc.getTime())
+      ? referenceUtc
+      : new Date();
+  const validYmd = parseStrictUtcImageryDate(dateYmd);
+  if (!validYmd) {
+    return new Date(safeRef.getTime());
+  }
+  const year = Number(validYmd.slice(0, 4));
+  const month = Number(validYmd.slice(5, 7));
+  const day = Number(validYmd.slice(8, 10));
+  const result = new Date(0);
+  result.setUTCFullYear(year, month - 1, day);
+  result.setUTCHours(
+    safeRef.getUTCHours(),
+    safeRef.getUTCMinutes(),
+    safeRef.getUTCSeconds(),
+    safeRef.getUTCMilliseconds(),
+  );
+  return result;
 }
 
 export function extractSpaceWeatherFromSolarEnvelope(

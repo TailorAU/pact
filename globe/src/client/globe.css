@@ -422,7 +422,7 @@ body {
   left: 50%;
   transform: translateX(-50%);
   height: 48px;
-  width: min(560px, calc(100vw - 540px));
+  width: min(640px, calc(100vw - 568px));
   padding: 4px 10px;
   display: flex;
   align-items: center;
@@ -437,7 +437,10 @@ body {
   font-weight: 700;
   color: #e0f2fe;
   white-space: nowrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pg-warp-group {
@@ -1259,9 +1262,14 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
   .pg-zoom-badge {
     width: 124px;
   }
-  .pg-4d-dock,
-  .pg-solar-dock {
+  .pg-4d-dock {
     width: min(460px, calc(100vw - 492px));
+  }
+  .pg-solar-dock {
+    width: min(524px, calc(100vw - 488px));
+  }
+  .pg-solar-clock {
+    font-size: 10px;
   }
   .maplibregl-ctrl-bottom-right {
     bottom: 64px !important;

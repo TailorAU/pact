@@ -39,6 +39,7 @@ import {
   localToWorldDirection,
   projectWorldKmToScreen,
   raycastFocusSphereLatLon,
+  screenPixelToWorldRay,
   surfaceLatLonToWorldKm,
   vec3Add,
   vec3Dot,
@@ -54,6 +55,24 @@ import {
   type TwinFlightState,
   type Vec3d,
 } from "./digital-twin-math.js";
+import type {
+  CustomRasterLayerSpec,
+  FeatureSelectEvent,
+  GeoJsonFeature,
+  GeoJsonGeometry,
+  GeoJsonOverlaySpec,
+  GeoJsonPosition,
+  Model3dSpec,
+  Model3dStatePatch,
+  TerrainDemConfig,
+} from "./fabric-overlay-types.js";
+import {
+  buildRightHandedEnuMatrix,
+  enuMatrixToWorldRtcMatrix,
+  parseGlb,
+  type ParsedGlbMaterial,
+  type ParsedGlbScene,
+} from "./glb-loader.js";
 import {
   buildCelestialGraphData,
   computeLaidOutNodePositions,
@@ -66,15 +85,26 @@ import {
   resolveVisualParentId,
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
+import { TerrainDemSampler } from "./terrain-dem.js";
 import {
+  buildCustomRasterTileUrl,
+  buildDisplacedTilePatchGeometry,
   buildPlanetaryTileFallbackUrl,
   buildPlanetaryTileUrl,
+  customRasterTileKey,
+  doesTileIntersectBounds,
   getMaxTileZoom,
+  intersectRayAabb,
   isTiledSurfaceBody,
+  isWithinTemporalWindow,
+  parseRgbaColor,
+  pointInPolygonRings2D,
   resolveTileFallbackChain,
   selectVisibleQuadtreeTiles,
   tileCoordKey,
+  triangulateRing2D,
   type ResolvedTileTexture,
+  type SelectedQuadtreeTile,
   type TileCoord,
   type TiledBodyId,
 } from "./tile-quadtree.js";
@@ -334,6 +364,230 @@ function createPlanetaryTileManager(
   };
 }
 
+interface CustomRasterTileManager {
+  beginFrame(frameSeq: number): void;
+  ensureTilesQueued(layer: CustomRasterLayerSpec, tiles: readonly SelectedQuadtreeTile[]): void;
+  resolveTexture(
+    layer: CustomRasterLayerSpec,
+    z: number,
+    x: number,
+    y: number,
+  ): ResolvedTileTexture<WebGLTexture> | null;
+  purgeLayer(layerId: string): void;
+  dispose(): void;
+}
+
+function createCustomRasterTileManager(
+  gl: WebGL2RenderingContext,
+  maxCachedTextures = 96,
+  maxConcurrentFetches = 6,
+): CustomRasterTileManager {
+  const cache = new Map<string, CachedTileEntry>();
+  const inflight = new Map<string, InFlightTile>();
+  const failedAt = new Map<string, number>();
+  let currentFrame = 0;
+  let disposed = false;
+
+  function evictIfNeeded(): void {
+    if (cache.size <= maxCachedTextures) {
+      return;
+    }
+    const candidates = [...cache.values()].sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+    while (cache.size > maxCachedTextures && candidates.length > 0) {
+      const oldest = candidates.shift()!;
+      cache.delete(oldest.key);
+      try {
+        gl.deleteTexture(oldest.texture);
+      } catch {
+        // Ignore if context lost.
+      }
+    }
+  }
+
+  function uploadBitmap(bitmap: ImageBitmap): WebGLTexture | null {
+    if (disposed || gl.isContextLost()) {
+      return null;
+    }
+    const tex = gl.createTexture();
+    if (!tex) {
+      return null;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  async function fetchTile(key: string, url: string, z: number): Promise<void> {
+    if (disposed || cache.has(key) || inflight.has(key)) {
+      return;
+    }
+    const ac = new AbortController();
+    inflight.set(key, { key, abort: ac });
+    try {
+      const res = await fetch(url, { mode: "cors", signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || disposed) {
+        if (!ac.signal.aborted) failedAt.set(key, Date.now());
+        return;
+      }
+      const blob = await res.blob();
+      if (ac.signal.aborted || disposed || typeof createImageBitmap !== "function") {
+        return;
+      }
+      const bitmap = await createImageBitmap(blob);
+      if (ac.signal.aborted || disposed) {
+        bitmap.close();
+        return;
+      }
+      const tex = uploadBitmap(bitmap);
+      bitmap.close();
+      if (tex) {
+        cache.set(key, { key, texture: tex, z, lastUsedFrame: currentFrame });
+        failedAt.delete(key);
+        evictIfNeeded();
+      }
+    } catch {
+      if (!ac.signal.aborted) {
+        failedAt.set(key, Date.now());
+      }
+    } finally {
+      if (inflight.get(key)?.abort === ac) {
+        inflight.delete(key);
+      }
+    }
+  }
+
+  function queueTile(layer: CustomRasterLayerSpec, z: number, x: number, y: number): void {
+    if (disposed || inflight.size >= maxConcurrentFetches) {
+      return;
+    }
+    const key = customRasterTileKey(layer.id, layer.urlTemplate, z, x, y);
+    if (cache.has(key) || inflight.has(key)) {
+      return;
+    }
+    const lastFail = failedAt.get(key);
+    if (lastFail !== undefined && Date.now() - lastFail < 15_000) {
+      return;
+    }
+    const url = buildCustomRasterTileUrl(layer.urlTemplate, z, x, y);
+    void fetchTile(key, url, z);
+  }
+
+  function ensureTilesQueued(layer: CustomRasterLayerSpec, tiles: readonly SelectedQuadtreeTile[]): void {
+    if (disposed || layer.visible === false || !layer.urlTemplate) {
+      return;
+    }
+    const minZ = Math.max(0, Math.floor(layer.minZoom ?? 0));
+    const maxZ = Math.max(minZ, Math.floor(layer.maxZoom ?? 18));
+    const seen = new Set<string>();
+    for (const tile of tiles) {
+      if (inflight.size >= maxConcurrentFetches) {
+        break;
+      }
+      if (!doesTileIntersectBounds(tile, layer.bounds)) {
+        continue;
+      }
+      let tz = tile.z;
+      let tx = tile.x;
+      let ty = tile.y;
+      if (tz > maxZ) {
+        const shift = tz - maxZ;
+        tz = maxZ;
+        tx >>= shift;
+        ty >>= shift;
+      }
+      if (tz < minZ) {
+        continue;
+      }
+      const coordTag = `${tz}/${tx}/${ty}`;
+      if (seen.has(coordTag)) {
+        continue;
+      }
+      seen.add(coordTag);
+      queueTile(layer, tz, tx, ty);
+    }
+  }
+
+  function resolveTexture(
+    layer: CustomRasterLayerSpec,
+    z: number,
+    x: number,
+    y: number,
+  ): ResolvedTileTexture<WebGLTexture> | null {
+    const minZ = Math.max(0, Math.floor(layer.minZoom ?? 0));
+    return resolveTileFallbackChain(z, x, y, (tz, tx, ty) => {
+      if (tz < minZ) {
+        return null;
+      }
+      const key = customRasterTileKey(layer.id, layer.urlTemplate, tz, tx, ty);
+      const hit = cache.get(key);
+      if (hit) {
+        hit.lastUsedFrame = currentFrame;
+        return hit.texture;
+      }
+      return null;
+    });
+  }
+
+  function purgeLayer(layerId: string): void {
+    const prefix = `custom:${layerId}:`;
+    for (const [k, entry] of inflight.entries()) {
+      if (k.startsWith(prefix)) {
+        entry.abort.abort();
+        inflight.delete(k);
+      }
+    }
+    for (const [k, entry] of cache.entries()) {
+      if (k.startsWith(prefix)) {
+        cache.delete(k);
+        try {
+          gl.deleteTexture(entry.texture);
+        } catch {
+          // Ignore if context lost.
+        }
+      }
+    }
+    for (const k of [...failedAt.keys()]) {
+      if (k.startsWith(prefix)) {
+        failedAt.delete(k);
+      }
+    }
+  }
+
+  function dispose(): void {
+    disposed = true;
+    for (const entry of inflight.values()) {
+      entry.abort.abort();
+    }
+    inflight.clear();
+    for (const entry of cache.values()) {
+      try {
+        gl.deleteTexture(entry.texture);
+      } catch {
+        // Ignore if context lost.
+      }
+    }
+    cache.clear();
+    failedAt.clear();
+  }
+
+  return {
+    beginFrame: (frameSeq: number) => {
+      currentFrame = frameSeq;
+    },
+    ensureTilesQueued,
+    resolveTexture,
+    purgeLayer,
+    dispose,
+  };
+}
+
 export interface TwinFlightItem {
   readonly icao: string;
   readonly callsign: string;
@@ -394,8 +648,18 @@ export interface DigitalTwinCallbacks {
   readonly onSelectBody: (body: SolarBodyState, meta: SolarBodyMetadata | null, userInitiated: boolean) => void;
   readonly onPickFeature: (feature: TwinPickedFeature) => void;
   readonly onTelemetryTick: (telemetry: DigitalTwinTelemetryState, snapshot: readonly SolarBodyState[]) => void;
+  readonly onFeatureSelect?: (event: FeatureSelectEvent) => void;
+  readonly onFeatureHover?: (event: FeatureSelectEvent | null) => void;
   readonly onContextLost?: () => void;
   readonly onContextRestored?: () => void;
+}
+
+export interface DigitalTwinFabricStats {
+  readonly hasTerrainDem: boolean;
+  readonly rasterLayerCount: number;
+  readonly overlayCount: number;
+  readonly modelCount: number;
+  readonly loadedModelCount: number;
 }
 
 export interface DigitalTwinController {
@@ -403,8 +667,8 @@ export interface DigitalTwinController {
   pause(): void;
   dispose(): void;
   resize(): void;
-  flyToBody(bodyId: string, options?: { readonly distanceKm?: number; readonly lonDeg?: number; readonly latDeg?: number; readonly tiltRad?: number; readonly durationMs?: number; readonly instant?: boolean }): void;
-  flyToLatLon(bodyId: TiledBodyId, lonDeg: number, latDeg: number, altitudeKm?: number): void;
+  flyToBody(bodyId: string, options?: { readonly distanceKm?: number; readonly lonDeg?: number; readonly latDeg?: number; readonly tiltRad?: number; readonly bearingRad?: number; readonly durationMs?: number; readonly instant?: boolean }): void;
+  flyToLatLon(bodyId: TiledBodyId, lonDeg: number, latDeg: number, altitudeKm?: number, durationMs?: number): void;
   flyToOverview(instant?: boolean): void;
   setBasemapMode(mode: BasemapMode): void;
   getBasemapMode(): BasemapMode;
@@ -425,10 +689,23 @@ export interface DigitalTwinController {
   setEnergyMarkers(items: readonly TwinEnergyMarker[], visible: boolean): void;
   setSatellites(items: readonly TwinSatelliteItem[], visible: boolean): void;
   setTeleopMarker(marker: { readonly lon: number; readonly lat: number; readonly visible: boolean }): void;
+  // Fabric Overlay Host & SDK APIs
+  setTerrainDem(config: TerrainDemConfig | null): void;
+  sampleElevationM(lat: number, lon: number): number | null;
+  sampleElevationAsync(lat: number, lon: number): Promise<number | null>;
+  setRasterLayer(layer: CustomRasterLayerSpec): void;
+  removeRasterLayer(id: string): void;
+  updateOverlays(overlays: readonly GeoJsonOverlaySpec[]): void;
+  setOverlayVisibility(id: string, visible: boolean): void;
+  removeOverlay(id: string): void;
+  mountModel(model: Model3dSpec): Promise<void>;
+  setModelState(modelId: string, patch: Model3dStatePatch): Promise<void>;
+  removeModel(modelId: string): void;
   getFocusBodyId(): string;
   getCameraState(): TwinCameraState;
   getLatestSnapshot(): readonly SolarBodyState[];
   getTileStats(): { readonly cachedCount: number; readonly inflightCount: number; readonly loadedTotal: number };
+  getFabricStats(): DigitalTwinFabricStats;
 }
 
 interface ProjectedMarkerPick {
@@ -467,6 +744,68 @@ function hexToRgbFloat(hex: string): readonly [number, number, number] {
     }
   }
   return [0.58, 0.64, 0.72];
+}
+
+function computeNormalMat3FromMat4(m: Float32Array): Float32Array {
+  const a00 = m[0] ?? 1;
+  const a10 = m[1] ?? 0;
+  const a20 = m[2] ?? 0;
+  const a01 = m[4] ?? 0;
+  const a11 = m[5] ?? 1;
+  const a21 = m[6] ?? 0;
+  const a02 = m[8] ?? 0;
+  const a12 = m[9] ?? 0;
+  const a22 = m[10] ?? 1;
+
+  const c00 = a11 * a22 - a12 * a21;
+  const c10 = -(a01 * a22 - a02 * a21);
+  const c20 = a01 * a12 - a02 * a11;
+
+  const c01 = -(a10 * a22 - a12 * a20);
+  const c11 = a00 * a22 - a02 * a20;
+  const c21 = -(a00 * a12 - a02 * a10);
+
+  const c02 = a10 * a21 - a11 * a20;
+  const c12 = -(a00 * a21 - a01 * a20);
+  const c22 = a00 * a11 - a01 * a10;
+
+  const det = a00 * c00 + a01 * c01 + a02 * c02;
+  const out = new Float32Array(9);
+  if (Math.abs(det) < 1e-24) {
+    out[0] = 1;
+    out[4] = 1;
+    out[8] = 1;
+    return out;
+  }
+  const invDet = 1 / det;
+  out[0] = c00 * invDet;
+  out[1] = c10 * invDet;
+  out[2] = c20 * invDet;
+  out[3] = c01 * invDet;
+  out[4] = c11 * invDet;
+  out[5] = c21 * invDet;
+  out[6] = c02 * invDet;
+  out[7] = c12 * invDet;
+  out[8] = c22 * invDet;
+  return out;
+}
+
+function distancePointToSegment2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
 function mercatorY(latDeg: number): number {
@@ -893,6 +1232,161 @@ void main() {
   fragColor = vec4(col, clamp(core + glow * 0.72, 0.0, 1.0));
 }`;
 
+const TERRAIN_PATCH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aLocalDir;
+layout(location = 1) in float aElevKm;
+layout(location = 2) in vec3 aLocalNormal;
+layout(location = 3) in vec2 aGridUv;
+uniform mat4 uViewProj;
+uniform vec3 uCenterRtc;
+uniform float uRadiusKm;
+uniform float uPatchLiftKm;
+uniform vec3 uEast0;
+uniform vec3 uEast90;
+uniform vec3 uPole;
+uniform vec4 uUvRect;
+out vec2 vTexUv;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec2 vLonLatRad;
+void main() {
+  vec3 worldDir = normalize(uEast0 * aLocalDir.x + uEast90 * aLocalDir.y + uPole * aLocalDir.z);
+  vec3 worldNorm = normalize(uEast0 * aLocalNormal.x + uEast90 * aLocalNormal.y + uPole * aLocalNormal.z);
+  vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uPatchLiftKm + aElevKm);
+  gl_Position = uViewProj * vec4(posRtc, 1.0);
+  vTexUv = vec2(mix(uUvRect.x, uUvRect.z, aGridUv.x), mix(uUvRect.y, uUvRect.w, aGridUv.y));
+  vWorldNormal = worldNorm;
+  vWorldPosRtc = posRtc;
+  vLonLatRad = vec2(atan(aLocalDir.y, aLocalDir.x), asin(clamp(aLocalDir.z, -1.0, 1.0)));
+}`;
+
+const TERRAIN_PATCH_FS = `#version 300 es
+precision highp float;
+in vec2 vTexUv;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec2 vLonLatRad;
+uniform sampler2D uTileTex;
+uniform vec3 uSunDir;
+uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 5=custom-raster-overlay
+uniform float uOpacity;
+uniform int uUseClip;
+uniform vec4 uClipBounds; // (westRad, southRad, eastRad, northRad)
+out vec4 fragColor;
+void main() {
+  if (uUseClip == 1) {
+    if (
+      vLonLatRad.x < uClipBounds.x ||
+      vLonLatRad.x > uClipBounds.z ||
+      vLonLatRad.y < uClipBounds.y ||
+      vLonLatRad.y > uClipBounds.w
+    ) {
+      discard;
+    }
+  }
+  vec4 texel = texture(uTileTex, vTexUv);
+  vec3 n = normalize(vWorldNormal);
+  vec3 v = normalize(-vWorldPosRtc);
+  // Blend real Sun direction with subtle overhead key light so DEM terrain relief reads crisply at any UTC hour
+  vec3 reliefLight = normalize(uSunDir * 0.72 + normalize(v + vec3(0.18, 0.24, 0.32)) * 0.28);
+  float ndotl = dot(n, reliefLight);
+
+  if (uBodyMode == 5) {
+    float alpha = texel.a * uOpacity;
+    if (alpha <= 0.004) discard;
+    float shade = 0.56 + 0.44 * max(0.0, ndotl);
+    fragColor = vec4(texel.rgb * shade, alpha);
+    return;
+  }
+
+  if (uBodyMode == 0) {
+    float dayMix = smoothstep(-0.22, 0.35, ndotl);
+    vec3 col = texel.rgb * (0.58 + 0.52 * dayMix);
+    float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.5);
+    col += vec3(0.22, 0.62, 0.96) * fresnel * (0.24 + 0.40 * dayMix);
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
+  if (uBodyMode == 1) {
+    float dayMix = smoothstep(-0.22, 0.35, ndotl);
+    vec3 col = texel.rgb * (0.50 + 0.52 * dayMix);
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
+  float diffuse = max(0.0, ndotl);
+  float shade = 0.26 + 0.74 * pow(diffuse, 0.85);
+  fragColor = vec4(texel.rgb * shade, 1.0);
+}`;
+
+const FABRIC_MESH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aTexCoord;
+layout(location = 3) in vec4 aColor;
+uniform mat4 uViewProj;
+uniform mat4 uModelRtc;
+uniform mat3 uNormalMat;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec2 vTexCoord;
+out vec4 vColor;
+void main() {
+  vec4 posRtc = uModelRtc * vec4(aPos, 1.0);
+  gl_Position = uViewProj * posRtc;
+  vWorldPosRtc = posRtc.xyz;
+  vWorldNormal = normalize(uNormalMat * aNormal);
+  vTexCoord = aTexCoord;
+  vColor = aColor;
+}`;
+
+const FABRIC_MESH_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec2 vTexCoord;
+in vec4 vColor;
+uniform vec3 uSunDir;
+uniform vec4 uBaseColorFactor;
+uniform vec4 uTintColor;
+uniform vec2 uMetallicRoughness;
+uniform float uOpacity;
+uniform int uHasTexture;
+uniform sampler2D uBaseColorTex;
+uniform int uAlphaMode; // 0=OPAQUE, 1=MASK, 2=BLEND
+uniform float uAlphaCutoff;
+out vec4 fragColor;
+void main() {
+  vec4 texColor = uHasTexture == 1 ? texture(uBaseColorTex, vTexCoord) : vec4(1.0);
+  vec4 albedo = uBaseColorFactor * uTintColor * vColor * texColor;
+  float alpha = albedo.a * uOpacity;
+  if (uAlphaMode == 1 && alpha < uAlphaCutoff) {
+    discard;
+  }
+  if (uAlphaMode == 0) {
+    alpha = uOpacity;
+  }
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) {
+    n = -n;
+  }
+  vec3 v = normalize(-vWorldPosRtc);
+  // Key sun + fill light so right-handed 3D GLB structures & extrusions are crisply lit from all angles
+  vec3 keyDir = normalize(uSunDir * 0.65 + v * 0.35);
+  vec3 fillDir = normalize(vec3(-keyDir.y, keyDir.x, 0.5));
+  float ndotlKey = max(0.0, dot(n, keyDir));
+  float ndotlFill = max(0.0, dot(n, fillDir));
+  vec3 hVec = normalize(keyDir + v);
+  float rough = clamp(uMetallicRoughness.y, 0.12, 1.0);
+  float shininess = mix(48.0, 6.0, rough);
+  float spec = pow(max(0.0, dot(n, hVec)), shininess) * (0.18 + 0.35 * uMetallicRoughness.x);
+  vec3 lit = albedo.rgb * (0.36 + 0.56 * ndotlKey + 0.18 * ndotlFill) + vec3(spec);
+  fragColor = vec4(lit, clamp(alpha, 0.0, 1.0));
+}`;
+
 // --- Geometry Builders ---
 
 function buildUvSphereGeometry(latSegs: number, lonSegs: number): { readonly verts: Float32Array; readonly indices: Uint16Array } {
@@ -1094,6 +1588,213 @@ export function createDigitalTwinRenderer(
   let latestPickedBodies: readonly ProjectedBodyPick[] = [];
   let latestPickedFeatures: readonly ProjectedMarkerPick[] = [];
 
+  // --- Fabric Overlay Host State (DEM, Custom Rasters, GeoJSON Overlays, 3D Right-Handed GLB Models) ---
+  let demVersion = 0;
+  const demPatchCache = new Map<string, { readonly vertices: Float32Array; readonly hasElevation: boolean }>();
+  const demSampler = new TerrainDemSampler(null, {
+    onTileLoaded: () => {
+      demVersion += 1;
+      demPatchCache.clear();
+    },
+  });
+  const customRasterLayers = new Map<string, CustomRasterLayerSpec>();
+  const geoJsonOverlays = new Map<string, GeoJsonOverlaySpec>();
+
+  interface GpuGlbPrimitive {
+    readonly vao: WebGLVertexArrayObject;
+    readonly posVbo: WebGLBuffer;
+    readonly normVbo: WebGLBuffer;
+    readonly uvVbo: WebGLBuffer | null;
+    readonly colVbo: WebGLBuffer | null;
+    readonly ibo: WebGLBuffer;
+    readonly indexCount: number;
+    readonly material: ParsedGlbMaterial;
+    texture: WebGLTexture | null;
+  }
+
+  interface MountedModelEntry {
+    spec: Model3dSpec;
+    parsed: ParsedGlbScene | null;
+    gpuPrims: GpuGlbPrimitive[];
+    abort: AbortController | null;
+    loadSeq: number;
+  }
+
+  const mountedModels = new Map<string, MountedModelEntry>();
+
+  interface FabricPickCandidate {
+    readonly event: FeatureSelectEvent;
+    readonly screenX: number;
+    readonly screenY: number;
+    readonly radiusPx: number;
+    readonly depthKm: number;
+    readonly kind: "point" | "line" | "polygon" | "extrusion" | "model3d";
+    readonly polygonRings?: readonly (readonly GeoJsonPosition[])[];
+    readonly polylineScreenPts?: readonly (readonly [number, number])[];
+    readonly modelBounds?: { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] };
+    readonly modelWorldRtc?: Float32Array;
+    readonly modelCenterWorldKm?: Vec3d;
+    readonly extrusionTopKm?: number;
+  }
+
+  let latestFabricPicks: readonly FabricPickCandidate[] = [];
+  let lastHoveredKey = "";
+
+  function sampleScaledElevationKm(latDeg: number, lonDeg: number): number {
+    const hM = demSampler.sampleElevationM(latDeg, lonDeg);
+    if (hM === null || !Number.isFinite(hM)) {
+      return 0;
+    }
+    return (hM * demSampler.getVerticalExaggeration()) / 1000;
+  }
+
+  function resolveEffectiveAltitudeKm(
+    latDeg: number,
+    lonDeg: number,
+    altM: number | undefined,
+    mode: "clampToGround" | "relativeToGround" | "absolute" | undefined,
+  ): number {
+    const m = mode ?? "clampToGround";
+    const safeAltKm = typeof altM === "number" && Number.isFinite(altM) ? altM / 1000 : 0;
+    if (m === "absolute") {
+      return safeAltKm;
+    }
+    const groundKm = sampleScaledElevationKm(latDeg, lonDeg);
+    if (m === "relativeToGround") {
+      return groundKm + safeAltKm;
+    }
+    return groundKm;
+  }
+
+  function disposeModelGpuPrims(prims: GpuGlbPrimitive[]): void {
+    if (!gl) return;
+    for (const p of prims) {
+      try {
+        gl.deleteVertexArray(p.vao);
+        gl.deleteBuffer(p.posVbo);
+        gl.deleteBuffer(p.normVbo);
+        if (p.uvVbo) gl.deleteBuffer(p.uvVbo);
+        if (p.colVbo) gl.deleteBuffer(p.colVbo);
+        gl.deleteBuffer(p.ibo);
+        if (p.texture) gl.deleteTexture(p.texture);
+      } catch {
+        // Ignore if context lost.
+      }
+    }
+    prims.length = 0;
+  }
+
+  function uploadParsedGlbToGpu(parsed: ParsedGlbScene): GpuGlbPrimitive[] {
+    if (!gl || gl.isContextLost()) {
+      return [];
+    }
+    const out: GpuGlbPrimitive[] = [];
+    for (const prim of parsed.primitives) {
+      if (prim.indices.length === 0 || prim.vertexCount === 0) {
+        continue;
+      }
+      const vao = gl.createVertexArray();
+      const posVbo = gl.createBuffer();
+      const normVbo = gl.createBuffer();
+      const ibo = gl.createBuffer();
+      if (!vao || !posVbo || !normVbo || !ibo) {
+        if (vao) gl.deleteVertexArray(vao);
+        if (posVbo) gl.deleteBuffer(posVbo);
+        if (normVbo) gl.deleteBuffer(normVbo);
+        if (ibo) gl.deleteBuffer(ibo);
+        continue;
+      }
+      gl.bindVertexArray(vao);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, posVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, prim.positions, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, normVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, prim.normals, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 12, 0);
+
+      let uvVbo: WebGLBuffer | null = null;
+      if (prim.texCoords) {
+        uvVbo = gl.createBuffer();
+        if (uvVbo) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, uvVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, prim.texCoords, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(2);
+          gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 8, 0);
+        }
+      } else {
+        gl.disableVertexAttribArray(2);
+        gl.vertexAttrib2f(2, 0, 0);
+      }
+
+      let colVbo: WebGLBuffer | null = null;
+      if (prim.colors) {
+        colVbo = gl.createBuffer();
+        if (colVbo) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, colVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, prim.colors, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(3);
+          gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 16, 0);
+        }
+      } else {
+        gl.disableVertexAttribArray(3);
+        gl.vertexAttrib4f(3, 1, 1, 1, 1);
+      }
+
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, prim.indices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+
+      const gpuPrim: GpuGlbPrimitive = {
+        vao,
+        posVbo,
+        normVbo,
+        uvVbo,
+        colVbo,
+        ibo,
+        indexCount: prim.indices.length,
+        material: prim.material,
+        texture: null,
+      };
+      out.push(gpuPrim);
+
+      if (prim.material.baseColorTexture && typeof createImageBitmap === "function") {
+        const texData = prim.material.baseColorTexture;
+        const copyBytes = new Uint8Array(texData.bytes.byteLength);
+        copyBytes.set(texData.bytes);
+        const blob = new Blob([copyBytes], { type: texData.mimeType || "image/png" });
+        void createImageBitmap(blob)
+          .then((bitmap) => {
+            if (disposed || !gl || gl.isContextLost()) {
+              bitmap.close();
+              return;
+            }
+            const tex = gl.createTexture();
+            if (tex) {
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+              gl.generateMipmap(gl.TEXTURE_2D);
+              gl.bindTexture(gl.TEXTURE_2D, null);
+              gpuPrim.texture = tex;
+            }
+            bitmap.close();
+          })
+          .catch(() => {
+            // Gracefully fall back to baseColorFactor if embedded texture cannot decode.
+          });
+      }
+    }
+    return out;
+  }
+
   // Cached heliocentric & moon orbit paths
   let orbitCacheEpochMs = Number.NaN;
   const heliocentricOrbitCache = new Map<string, readonly OrbitPathPoint[]>();
@@ -1119,6 +1820,8 @@ export function createDigitalTwinRenderer(
     pointProg: WebGLProgram;
     planetProg: WebGLProgram;
     tileProg: WebGLProgram;
+    terrainPatchProg: WebGLProgram;
+    fabricMeshProg: WebGLProgram;
     atmoProg: WebGLProgram;
     ringProg: WebGLProgram;
     coronaProg: WebGLProgram;
@@ -1132,6 +1835,10 @@ export function createDigitalTwinRenderer(
     patchVbo: WebGLBuffer;
     patchIbo: WebGLBuffer;
     patchIndexCount: number;
+    dynTerrainVao: WebGLVertexArrayObject;
+    dynTerrainVbo: WebGLBuffer;
+    dynMeshVao: WebGLVertexArrayObject;
+    dynMeshVbo: WebGLBuffer;
     ringVao: WebGLVertexArrayObject;
     ringVbo: WebGLBuffer;
     ringVertexCount: number;
@@ -1141,23 +1848,32 @@ export function createDigitalTwinRenderer(
     dynLineVbo: WebGLBuffer;
     dynPointVao: WebGLVertexArrayObject;
     dynPointVbo: WebGLBuffer;
+    neutralTerrainTex: WebGLTexture;
     tileManager: PlanetaryTileManager;
+    customRasterManager: CustomRasterTileManager;
   }
 
   let gpu: GpuResources | null = null;
 
   function disposeGpuResources(): void {
+    for (const entry of mountedModels.values()) {
+      disposeModelGpuPrims(entry.gpuPrims);
+    }
     if (!gpu || !gl) {
       gpu = null;
       return;
     }
     gpu.tileManager.dispose();
+    gpu.customRasterManager.dispose();
+    gl.deleteTexture(gpu.neutralTerrainTex);
     const progs = [
       gpu.starProg,
       gpu.lineProg,
       gpu.pointProg,
       gpu.planetProg,
       gpu.tileProg,
+      gpu.terrainPatchProg,
+      gpu.fabricMeshProg,
       gpu.atmoProg,
       gpu.ringProg,
       gpu.coronaProg,
@@ -1169,6 +1885,8 @@ export function createDigitalTwinRenderer(
       gpu.starVao,
       gpu.sphereVao,
       gpu.patchVao,
+      gpu.dynTerrainVao,
+      gpu.dynMeshVao,
       gpu.ringVao,
       gpu.coronaVao,
       gpu.dynLineVao,
@@ -1183,6 +1901,8 @@ export function createDigitalTwinRenderer(
       gpu.sphereIbo,
       gpu.patchVbo,
       gpu.patchIbo,
+      gpu.dynTerrainVbo,
+      gpu.dynMeshVbo,
       gpu.ringVbo,
       gpu.coronaVbo,
       gpu.dynLineVbo,
@@ -1203,10 +1923,23 @@ export function createDigitalTwinRenderer(
     const pointProg = linkProgram(gl, POINT_VS, POINT_FS);
     const planetProg = linkProgram(gl, PLANET_VS, PLANET_FS);
     const tileProg = linkProgram(gl, TILE_PATCH_VS, TILE_PATCH_FS);
+    const terrainPatchProg = linkProgram(gl, TERRAIN_PATCH_VS, TERRAIN_PATCH_FS);
+    const fabricMeshProg = linkProgram(gl, FABRIC_MESH_VS, FABRIC_MESH_FS);
     const atmoProg = linkProgram(gl, ATMO_VS, ATMO_FS);
     const ringProg = linkProgram(gl, RING_VS, RING_FS);
     const coronaProg = linkProgram(gl, CORONA_VS, CORONA_FS);
-    if (!starProg || !lineProg || !pointProg || !planetProg || !tileProg || !atmoProg || !ringProg || !coronaProg) {
+    if (
+      !starProg ||
+      !lineProg ||
+      !pointProg ||
+      !planetProg ||
+      !tileProg ||
+      !terrainPatchProg ||
+      !fabricMeshProg ||
+      !atmoProg ||
+      !ringProg ||
+      !coronaProg
+    ) {
       return null;
     }
 
@@ -1288,11 +2021,59 @@ export function createDigitalTwinRenderer(
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 32, 28);
 
+    // 8. Dynamic Displaced Terrain Patch VAO (localDir3, elevKm1, localNorm3, gridUv2 = 9 floats = 36 bytes)
+    const dynTerrainVao = gl.createVertexArray()!;
+    const dynTerrainVbo = gl.createBuffer()!;
+    gl.bindVertexArray(dynTerrainVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dynTerrainVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 36, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 36, 16);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 36, 28);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, patchIbo);
+
+    // 9. Dynamic Fabric GeoJSON Mesh VAO (pos3, norm3, uv2, color4 = 12 floats = 48 bytes)
+    const dynMeshVao = gl.createVertexArray()!;
+    const dynMeshVbo = gl.createBuffer()!;
+    gl.bindVertexArray(dynMeshVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dynMeshVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 48, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 48, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 48, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 32);
+
     gl.bindVertexArray(null);
 
     const tileManager = createPlanetaryTileManager(gl, () => {
       // Tile upload triggers crisp next frame seamlessly
     });
+    const customRasterManager = createCustomRasterTileManager(gl);
+    const neutralTerrainTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, neutralTerrainTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([92, 114, 102, 255]),
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
     // Pre-warm root z=1 tiles for Earth so diving straight down is instantaneous
     tileManager.warmBaseTiles("earth", basemapMode, utcImageryDate);
 
@@ -1302,6 +2083,8 @@ export function createDigitalTwinRenderer(
       pointProg,
       planetProg,
       tileProg,
+      terrainPatchProg,
+      fabricMeshProg,
       atmoProg,
       ringProg,
       coronaProg,
@@ -1315,6 +2098,10 @@ export function createDigitalTwinRenderer(
       patchVbo,
       patchIbo,
       patchIndexCount: patchGeom.indices.length,
+      dynTerrainVao,
+      dynTerrainVbo,
+      dynMeshVao,
+      dynMeshVbo,
       ringVao,
       ringVbo,
       ringVertexCount: ringGeom.vertexCount,
@@ -1324,7 +2111,9 @@ export function createDigitalTwinRenderer(
       dynLineVbo,
       dynPointVao,
       dynPointVbo,
+      neutralTerrainTex,
       tileManager,
+      customRasterManager,
     };
   }
 
@@ -1334,11 +2123,20 @@ export function createDigitalTwinRenderer(
     ev.preventDefault();
     void recoverWebGlContextLoss(1, 0);
     gpu?.tileManager.dispose();
+    gpu?.customRasterManager.dispose();
+    for (const entry of mountedModels.values()) {
+      entry.gpuPrims = [];
+    }
     gpu = null;
     callbacks.onContextLost?.();
   };
   const onWebGlContextRestored = (): void => {
     gpu = initGpuResources();
+    for (const entry of mountedModels.values()) {
+      if (entry.parsed) {
+        entry.gpuPrims = uploadParsedGlbToGpu(entry.parsed);
+      }
+    }
     callbacks.onContextRestored?.();
   };
   canvas.addEventListener("webglcontextlost", onWebGlContextLost);
@@ -1440,6 +2238,34 @@ export function createDigitalTwinRenderer(
     g.drawElements(g.TRIANGLES, res.sphereIndexCount, g.UNSIGNED_SHORT, 0);
   }
 
+  function getOrBuildTerrainPatch(
+    tile: SelectedQuadtreeTile,
+    radiusKm: number,
+    demMaxZ: number,
+  ): { readonly vertices: Float32Array; readonly hasElevation: boolean } {
+    const key = `${tile.z}/${tile.x}/${tile.y}:${demVersion}`;
+    const cached = demPatchCache.get(key);
+    if (cached) {
+      return cached;
+    }
+    const built = buildDisplacedTilePatchGeometry(
+      tile,
+      16,
+      radiusKm,
+      (lat, lon) => demSampler.sampleElevationM(lat, lon, Math.min(demMaxZ, tile.z)),
+      demSampler.getVerticalExaggeration(),
+    );
+    const entry = { vertices: built.vertices, hasElevation: built.hasElevation };
+    demPatchCache.set(key, entry);
+    if (demPatchCache.size > 96) {
+      const oldest = demPatchCache.keys().next().value;
+      if (oldest !== undefined) {
+        demPatchCache.delete(oldest);
+      }
+    }
+    return entry;
+  }
+
   function drawTiledPlanetarySurface(
     g: WebGL2RenderingContext,
     res: GpuResources,
@@ -1482,37 +2308,646 @@ export function createDigitalTwinRenderer(
               ? 2
               : 0;
 
-    g.useProgram(res.tileProg);
-    g.uniformMatrix4fv(g.getUniformLocation(res.tileProg, "uViewProj"), false, vp);
-    g.uniform3f(g.getUniformLocation(res.tileProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
-    g.uniform1f(g.getUniformLocation(res.tileProg, "uRadiusKm"), radiusKm);
-    g.uniform3f(g.getUniformLocation(res.tileProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
-    g.uniform3f(g.getUniformLocation(res.tileProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
-    g.uniform3f(g.getUniformLocation(res.tileProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
-    g.uniform3f(g.getUniformLocation(res.tileProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
-    g.uniform1i(g.getUniformLocation(res.tileProg, "uBodyMode"), bodyMode);
-    g.uniform1i(g.getUniformLocation(res.tileProg, "uTileTex"), 0);
+    const demConfig = bodyId === "earth" ? demSampler.getConfig() : null;
+    const demMinZ = demConfig ? Math.max(0, Math.floor(demConfig.minZoom ?? 0)) : 0;
+    const demMaxZ = demConfig ? Math.max(demMinZ, Math.floor(demConfig.maxZoom ?? 14)) : 14;
+    const visibleRasters =
+      bodyId === "earth"
+        ? [...customRasterLayers.values()]
+            .filter((layer) => layer.visible !== false && (layer.opacity ?? 1) > 0.001)
+            .sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0) || a.id.localeCompare(b.id))
+        : [];
 
-    const uBoundsLoc = g.getUniformLocation(res.tileProg, "uBounds");
-    const uUvRectLoc = g.getUniformLocation(res.tileProg, "uUvRect");
-    g.bindVertexArray(res.patchVao);
+    if (demConfig) {
+      for (const tile of tiles) {
+        if (!doesTileIntersectBounds(tile, demConfig.bounds)) continue;
+        let dz = tile.z;
+        let dx = tile.x;
+        let dy = tile.y;
+        if (dz > demMaxZ) {
+          const shift = dz - demMaxZ;
+          dz = demMaxZ;
+          dx >>= shift;
+          dy >>= shift;
+        }
+        if (dz >= demMinZ) {
+          void demSampler.prefetchTile(dz, dx, dy);
+        }
+      }
+    }
+
+    for (const layer of visibleRasters) {
+      res.customRasterManager.ensureTilesQueued(layer, tiles);
+    }
+
+    const useTerrainShader = bodyId === "earth" && (demConfig !== null || visibleRasters.length > 0);
+    const adaptiveLiftKm = Math.min(radiusKm * 0.0006, Math.max(0.001, frame.altitudeKm * 0.0008));
+
+    if (!useTerrainShader) {
+      g.useProgram(res.tileProg);
+      g.uniformMatrix4fv(g.getUniformLocation(res.tileProg, "uViewProj"), false, vp);
+      g.uniform3f(g.getUniformLocation(res.tileProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
+      g.uniform1f(g.getUniformLocation(res.tileProg, "uRadiusKm"), radiusKm);
+      g.uniform3f(g.getUniformLocation(res.tileProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
+      g.uniform3f(g.getUniformLocation(res.tileProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
+      g.uniform3f(g.getUniformLocation(res.tileProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
+      g.uniform3f(g.getUniformLocation(res.tileProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+      g.uniform1i(g.getUniformLocation(res.tileProg, "uBodyMode"), bodyMode);
+      g.uniform1i(g.getUniformLocation(res.tileProg, "uTileTex"), 0);
+
+      const uBoundsLoc = g.getUniformLocation(res.tileProg, "uBounds");
+      const uUvRectLoc = g.getUniformLocation(res.tileProg, "uUvRect");
+      g.bindVertexArray(res.patchVao);
+      g.activeTexture(g.TEXTURE0);
+
+      for (const tile of tiles) {
+        const resolved = res.tileManager.resolveTexture(bodyId, basemapMode, utcImageryDate, tile.z, tile.x, tile.y);
+        if (!resolved) {
+          continue;
+        }
+        g.bindTexture(g.TEXTURE_2D, resolved.texture);
+        g.uniform4f(
+          uBoundsLoc,
+          tile.lonMin * DEG2RAD,
+          tile.lonMax * DEG2RAD,
+          mercatorY(tile.latMax),
+          mercatorY(tile.latMin),
+        );
+        g.uniform4f(uUvRectLoc, resolved.uv.u0, resolved.uv.v0, resolved.uv.u1, resolved.uv.v1);
+        g.drawElements(g.TRIANGLES, res.patchIndexCount, g.UNSIGNED_SHORT, 0);
+      }
+      return;
+    }
+
+    // Displaced DEM terrain + custom raster compositing pass on Earth
+    g.useProgram(res.terrainPatchProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.terrainPatchProg, "uViewProj"), false, vp);
+    g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
+    g.uniform1f(g.getUniformLocation(res.terrainPatchProg, "uRadiusKm"), radiusKm);
+    g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
+    g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
+    g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
+    g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+    g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uTileTex"), 0);
+
+    const uPatchLiftLoc = g.getUniformLocation(res.terrainPatchProg, "uPatchLiftKm");
+    const uUvRectLoc = g.getUniformLocation(res.terrainPatchProg, "uUvRect");
+    const uBodyModeLoc = g.getUniformLocation(res.terrainPatchProg, "uBodyMode");
+    const uOpacityLoc = g.getUniformLocation(res.terrainPatchProg, "uOpacity");
+    const uUseClipLoc = g.getUniformLocation(res.terrainPatchProg, "uUseClip");
+    const uClipBoundsLoc = g.getUniformLocation(res.terrainPatchProg, "uClipBounds");
+
+    g.bindVertexArray(res.dynTerrainVao);
+    g.bindBuffer(g.ARRAY_BUFFER, res.dynTerrainVbo);
     g.activeTexture(g.TEXTURE0);
 
+    // 1. Base Earth tiles with DEM radial displacement & sunlit hillshading
+    g.uniform1i(uBodyModeLoc, bodyMode);
+    g.uniform1f(uOpacityLoc, 1.0);
+    g.uniform1i(uUseClipLoc, 0);
+
     for (const tile of tiles) {
+      const patch = getOrBuildTerrainPatch(tile, radiusKm, demMaxZ);
       const resolved = res.tileManager.resolveTexture(bodyId, basemapMode, utcImageryDate, tile.z, tile.x, tile.y);
-      if (!resolved) {
+      if (!resolved && !patch.hasElevation) {
         continue;
       }
-      g.bindTexture(g.TEXTURE_2D, resolved.texture);
-      g.uniform4f(
-        uBoundsLoc,
-        tile.lonMin * DEG2RAD,
-        tile.lonMax * DEG2RAD,
-        mercatorY(tile.latMax),
-        mercatorY(tile.latMin),
-      );
-      g.uniform4f(uUvRectLoc, resolved.uv.u0, resolved.uv.v0, resolved.uv.u1, resolved.uv.v1);
+      g.bufferData(g.ARRAY_BUFFER, patch.vertices, g.DYNAMIC_DRAW);
+      g.uniform1f(uPatchLiftLoc, patch.hasElevation ? 0 : adaptiveLiftKm);
+      if (resolved) {
+        g.bindTexture(g.TEXTURE_2D, resolved.texture);
+        g.uniform4f(uUvRectLoc, resolved.uv.u0, resolved.uv.v0, resolved.uv.u1, resolved.uv.v1);
+      } else {
+        g.bindTexture(g.TEXTURE_2D, res.neutralTerrainTex);
+        g.uniform4f(uUvRectLoc, 0, 0, 1, 1);
+      }
       g.drawElements(g.TRIANGLES, res.patchIndexCount, g.UNSIGNED_SHORT, 0);
+    }
+
+    // 2. Custom Raster Overlay Layers (zIndex-ordered, bounds-clipped, draped over displaced terrain)
+    if (visibleRasters.length > 0) {
+      g.enable(g.BLEND);
+      g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+      g.depthMask(false);
+      g.uniform1i(uBodyModeLoc, 5);
+
+      for (let layerIdx = 0; layerIdx < visibleRasters.length; layerIdx += 1) {
+        const layer = visibleRasters[layerIdx]!;
+        const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
+        g.uniform1f(uOpacityLoc, opacity);
+        if (layer.bounds) {
+          g.uniform1i(uUseClipLoc, 1);
+          g.uniform4f(
+            uClipBoundsLoc,
+            layer.bounds[0] * DEG2RAD,
+            layer.bounds[1] * DEG2RAD,
+            layer.bounds[2] * DEG2RAD,
+            layer.bounds[3] * DEG2RAD,
+          );
+        } else {
+          g.uniform1i(uUseClipLoc, 0);
+        }
+
+        const layerLiftKm = adaptiveLiftKm + 0.0012 * (layerIdx + 1);
+        for (const tile of tiles) {
+          if (!doesTileIntersectBounds(tile, layer.bounds)) {
+            continue;
+          }
+          const resolved = res.customRasterManager.resolveTexture(layer, tile.z, tile.x, tile.y);
+          if (!resolved) {
+            continue;
+          }
+          const patch = getOrBuildTerrainPatch(tile, radiusKm, demMaxZ);
+          g.bufferData(g.ARRAY_BUFFER, patch.vertices, g.DYNAMIC_DRAW);
+          g.uniform1f(uPatchLiftLoc, patch.hasElevation ? 0.0012 * (layerIdx + 1) : layerLiftKm);
+          g.bindTexture(g.TEXTURE_2D, resolved.texture);
+          g.uniform4f(uUvRectLoc, resolved.uv.u0, resolved.uv.v0, resolved.uv.u1, resolved.uv.v1);
+          g.drawElements(g.TRIANGLES, res.patchIndexCount, g.UNSIGNED_SHORT, 0);
+        }
+      }
+      g.depthMask(true);
+    }
+  }
+
+  function renderFabricOverlaysAndModels(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    bodyPosKm: Vec3d,
+    basis: Basis3d,
+    radiusKm: number,
+    sunDir: Vec3d,
+    frame: TwinCameraFrame,
+    fabricPicksOut: FabricPickCandidate[],
+  ): void {
+    const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+    const meshVerts: number[] = [];
+    const pointVerts: number[] = [];
+    const lineBatches: Array<{ readonly pts: Float32Array; readonly color: readonly [number, number, number, number] }> = [];
+
+    const pushMeshTri = (
+      a: Vec3d,
+      b: Vec3d,
+      c: Vec3d,
+      n: Vec3d,
+      col: readonly [number, number, number, number],
+    ): void => {
+      meshVerts.push(
+        a.x, a.y, a.z, n.x, n.y, n.z, 0, 0, col[0], col[1], col[2], col[3],
+        b.x, b.y, b.z, n.x, n.y, n.z, 0, 0, col[0], col[1], col[2], col[3],
+        c.x, c.y, c.z, n.x, n.y, n.z, 0, 0, col[0], col[1], col[2], col[3],
+      );
+    };
+
+    const resolveFeatureExtrudeM = (overlay: GeoJsonOverlaySpec, feat: GeoJsonFeature): number => {
+      const propName = overlay.style?.extrudeHeightProperty;
+      if (propName && feat.properties && Object.hasOwn(feat.properties, propName)) {
+        const raw = feat.properties[propName];
+        if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+          return raw;
+        }
+      }
+      const fixed = overlay.style?.extrudeHeightM;
+      return typeof fixed === "number" && Number.isFinite(fixed) && fixed > 0 ? fixed : 0;
+    };
+
+    const processGeometry = (
+      overlay: GeoJsonOverlaySpec,
+      feat: GeoJsonFeature,
+      geom: GeoJsonGeometry,
+      featureId: string | null,
+      props: Record<string, unknown>,
+    ): void => {
+      const style = overlay.style;
+      const opacity = Math.max(0, Math.min(1, style?.opacity ?? 0.78));
+      const fillRgba = parseRgbaColor(style?.fillColor, [0.22, 0.74, 0.97, 1.0]);
+      const strokeRgba = parseRgbaColor(style?.strokeColor, [0.49, 0.83, 0.99, 1.0]);
+      const pointRgba = parseRgbaColor(style?.pointColor, [0.96, 0.62, 0.04, 1.0]);
+      const pointPx = Math.max(4, Math.min(28, style?.pointRadiusPx ?? 10));
+      const altMode = style?.altitudeMode ?? "clampToGround";
+      const pickable = overlay.pickable !== false;
+      const exag = demSampler.getVerticalExaggeration();
+
+      if (geom.type === "GeometryCollection") {
+        for (const sub of geom.geometries) {
+          processGeometry(overlay, feat, sub, featureId, props);
+        }
+        return;
+      }
+
+      if (geom.type === "Point" || geom.type === "MultiPoint") {
+        const coordsList = geom.type === "Point" ? [geom.coordinates] : geom.coordinates;
+        for (const pos of coordsList) {
+          const lon = pos[0];
+          const lat = pos[1];
+          if (typeof lon !== "number" || typeof lat !== "number" || !Number.isFinite(lon) || !Number.isFinite(lat)) {
+            continue;
+          }
+          const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + 0.004;
+          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, altKm);
+          const rtc = vec3Sub(worldPt, frame.eyeKm);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, pointRgba[0], pointRgba[1], pointRgba[2], pointRgba[3] * opacity, pointPx);
+          if (pickable) {
+            const dir = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+            if (vec3Dot(dir, camFromBody) > 0.02) {
+              const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+              if (proj.visible) {
+                fabricPicksOut.push({
+                  kind: "point",
+                  screenX: proj.x,
+                  screenY: proj.y,
+                  radiusPx: Math.max(12, pointPx + 4),
+                  depthKm: proj.depthKm,
+                  event: {
+                    layerId: overlay.id,
+                    featureId,
+                    kind: "geojson",
+                    properties: props,
+                    lngLat: [lon, lat],
+                    elevationM: demSampler.sampleElevationM(lat, lon),
+                  },
+                });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (geom.type === "LineString" || geom.type === "MultiLineString") {
+        const lines = geom.type === "LineString" ? [geom.coordinates] : geom.coordinates;
+        for (const line of lines) {
+          if (line.length < 2) continue;
+          const rtcPts: number[] = [];
+          const screenPts: [number, number][] = [];
+          let sumLon = 0;
+          let sumLat = 0;
+          let validCount = 0;
+          let minDepth = Number.POSITIVE_INFINITY;
+          for (const pos of line) {
+            const lon = pos[0];
+            const lat = pos[1];
+            if (typeof lon !== "number" || typeof lat !== "number" || !Number.isFinite(lon) || !Number.isFinite(lat)) {
+              continue;
+            }
+            const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + 0.003;
+            const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, altKm);
+            const rtc = vec3Sub(worldPt, frame.eyeKm);
+            rtcPts.push(rtc.x, rtc.y, rtc.z);
+            sumLon += lon;
+            sumLat += lat;
+            validCount += 1;
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              screenPts.push([proj.x, proj.y]);
+              if (proj.depthKm < minDepth) minDepth = proj.depthKm;
+            }
+          }
+          if (rtcPts.length >= 6) {
+            lineBatches.push({
+              pts: new Float32Array(rtcPts),
+              color: [strokeRgba[0], strokeRgba[1], strokeRgba[2], Math.min(1, strokeRgba[3] * opacity + 0.15)],
+            });
+          }
+          if (pickable && validCount > 0 && screenPts.length >= 2) {
+            const avgLon = sumLon / validCount;
+            const avgLat = sumLat / validCount;
+            fabricPicksOut.push({
+              kind: "line",
+              screenX: screenPts[0]![0],
+              screenY: screenPts[0]![1],
+              radiusPx: 10,
+              depthKm: minDepth,
+              polylineScreenPts: screenPts,
+              event: {
+                layerId: overlay.id,
+                featureId,
+                kind: "geojson",
+                properties: props,
+                lngLat: [avgLon, avgLat],
+                elevationM: demSampler.sampleElevationM(avgLat, avgLon),
+              },
+            });
+          }
+        }
+        return;
+      }
+
+      if (geom.type === "Polygon" || geom.type === "MultiPolygon") {
+        const polygons = geom.type === "Polygon" ? [geom.coordinates] : geom.coordinates;
+        const extrudeM = resolveFeatureExtrudeM(overlay, feat);
+        const extrudeKm = (extrudeM * exag) / 1000;
+
+        for (const rings of polygons) {
+          const outer = rings[0];
+          if (!outer || outer.length < 3) continue;
+          const tri = triangulateRing2D(outer);
+          if (tri.points.length < 3 || tri.indices.length < 3) continue;
+
+          // Compute centroid for lighting normal & picking metadata
+          let sumLon = 0;
+          let sumLat = 0;
+          for (const pt of tri.points) {
+            sumLon += pt[0];
+            sumLat += pt[1];
+          }
+          const cLon = sumLon / tri.points.length;
+          const cLat = sumLat / tri.points.length;
+          const baseCenterAltKm = resolveEffectiveAltitudeKm(cLat, cLon, undefined, altMode);
+          const basePtsRtc: Vec3d[] = [];
+          const topPtsRtc: Vec3d[] = [];
+          const outlinePts: number[] = [];
+          const topUpDir = vec3Normalize(localToWorldDirection(latLonToLocalUnit(cLon, cLat), basis));
+
+          for (const [lon, lat] of tri.points) {
+            const vBaseAltKm = resolveEffectiveAltitudeKm(lat, lon, undefined, altMode) + 0.002;
+            const vTopAltKm = extrudeKm > 0 ? vBaseAltKm + extrudeKm : vBaseAltKm;
+            const bWorld = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, vBaseAltKm);
+            const tWorld = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, vTopAltKm);
+            const bRtc = vec3Sub(bWorld, frame.eyeKm);
+            const tRtc = vec3Sub(tWorld, frame.eyeKm);
+            basePtsRtc.push(bRtc);
+            topPtsRtc.push(tRtc);
+            outlinePts.push(tRtc.x, tRtc.y, tRtc.z);
+          }
+          if (topPtsRtc.length > 0) {
+            const first = topPtsRtc[0]!;
+            outlinePts.push(first.x, first.y, first.z);
+            lineBatches.push({
+              pts: new Float32Array(outlinePts),
+              color: [strokeRgba[0], strokeRgba[1], strokeRgba[2], Math.min(1, strokeRgba[3] * opacity + 0.2)],
+            });
+          }
+
+          const topCol: readonly [number, number, number, number] = [
+            fillRgba[0],
+            fillRgba[1],
+            fillRgba[2],
+            fillRgba[3] * opacity,
+          ];
+          const wallCol: readonly [number, number, number, number] = [
+            fillRgba[0] * 0.88,
+            fillRgba[1] * 0.88,
+            fillRgba[2] * 0.88,
+            Math.min(1, fillRgba[3] * opacity + 0.12),
+          ];
+
+          // Top cap triangles (CCW outward)
+          for (let i = 0; i + 2 < tri.indices.length; i += 3) {
+            const a = topPtsRtc[tri.indices[i]!]!;
+            const b = topPtsRtc[tri.indices[i + 1]!]!;
+            const c = topPtsRtc[tri.indices[i + 2]!]!;
+            pushMeshTri(a, b, c, topUpDir, topCol);
+          }
+
+          // Extruded 3D side walls (CCW outward)
+          if (extrudeKm > 0) {
+            const nPts = tri.points.length;
+            for (let i = 0; i < nPts; i += 1) {
+              const j = (i + 1) % nPts;
+              const b0 = basePtsRtc[i]!;
+              const b1 = basePtsRtc[j]!;
+              const t0 = topPtsRtc[i]!;
+              const t1 = topPtsRtc[j]!;
+              const edge = vec3Sub(b1, b0);
+              const upVec = vec3Sub(t0, b0);
+              const wallNormal = vec3Normalize({
+                x: edge.y * upVec.z - edge.z * upVec.y,
+                y: edge.z * upVec.x - edge.x * upVec.z,
+                z: edge.x * upVec.y - edge.y * upVec.x,
+              });
+              pushMeshTri(b0, b1, t1, wallNormal, wallCol);
+              pushMeshTri(b0, t1, t0, wallNormal, wallCol);
+            }
+          }
+
+          if (pickable) {
+            const cTopWorld = surfaceLatLonToWorldKm(
+              bodyPosKm,
+              basis,
+              radiusKm,
+              cLon,
+              cLat,
+              baseCenterAltKm + extrudeKm,
+            );
+            const proj = projectWorldKmToScreen(cTopWorld, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              fabricPicksOut.push({
+                kind: extrudeKm > 0 ? "extrusion" : "polygon",
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: 14,
+                depthKm: proj.depthKm,
+                polygonRings: rings,
+                extrusionTopKm: baseCenterAltKm + extrudeKm,
+                event: {
+                  layerId: overlay.id,
+                  featureId,
+                  kind: "geojson",
+                  properties: props,
+                  lngLat: [cLon, cLat],
+                  elevationM: demSampler.sampleElevationM(cLat, cLon),
+                },
+              });
+            }
+          }
+        }
+      }
+    };
+
+    // 1. Collect & render GeoJSON overlays
+    for (const overlay of geoJsonOverlays.values()) {
+      if (overlay.visible === false) continue;
+      if (!isWithinTemporalWindow(simTimeMs, overlay.visibleFrom, overlay.visibleUntil)) continue;
+      for (let i = 0; i < overlay.data.features.length; i += 1) {
+        const feat = overlay.data.features[i];
+        if (!feat || !feat.geometry) continue;
+        const fid =
+          feat.id !== undefined && feat.id !== null
+            ? String(feat.id)
+            : typeof feat.properties?.["id"] === "string"
+              ? feat.properties["id"]
+              : `${overlay.id}-${i}`;
+        const props: Record<string, unknown> = feat.properties ? { ...feat.properties } : {};
+        processGeometry(overlay, feat, feat.geometry, fid, props);
+      }
+    }
+
+    const identityMat4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+    if (meshVerts.length > 0) {
+      g.enable(g.BLEND);
+      g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+      g.disable(g.CULL_FACE);
+      g.useProgram(res.fabricMeshProg);
+      g.uniformMatrix4fv(g.getUniformLocation(res.fabricMeshProg, "uViewProj"), false, vp);
+      g.uniformMatrix4fv(g.getUniformLocation(res.fabricMeshProg, "uModelRtc"), false, identityMat4);
+      g.uniformMatrix3fv(g.getUniformLocation(res.fabricMeshProg, "uNormalMat"), false, identityMat3);
+      g.uniform3f(g.getUniformLocation(res.fabricMeshProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+      g.uniform4f(g.getUniformLocation(res.fabricMeshProg, "uBaseColorFactor"), 1, 1, 1, 1);
+      g.uniform4f(g.getUniformLocation(res.fabricMeshProg, "uTintColor"), 1, 1, 1, 1);
+      g.uniform2f(g.getUniformLocation(res.fabricMeshProg, "uMetallicRoughness"), 0.15, 0.72);
+      g.uniform1f(g.getUniformLocation(res.fabricMeshProg, "uOpacity"), 1.0);
+      g.uniform1i(g.getUniformLocation(res.fabricMeshProg, "uHasTexture"), 0);
+      g.uniform1i(g.getUniformLocation(res.fabricMeshProg, "uAlphaMode"), 2);
+      g.uniform1f(g.getUniformLocation(res.fabricMeshProg, "uAlphaCutoff"), 0.5);
+
+      g.bindVertexArray(res.dynMeshVao);
+      g.bindBuffer(g.ARRAY_BUFFER, res.dynMeshVbo);
+      g.bufferData(g.ARRAY_BUFFER, new Float32Array(meshVerts), g.DYNAMIC_DRAW);
+      g.drawArrays(g.TRIANGLES, 0, meshVerts.length / 12);
+    }
+
+    for (const batch of lineBatches) {
+      drawLineStripRtc(g, res, vp, batch.pts, batch.color);
+    }
+
+    if (pointVerts.length > 0) {
+      g.enable(g.BLEND);
+      g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+      drawPointsRtc(g, res, vp, new Float32Array(pointVerts));
+    }
+
+    // 2. Render mounted right-handed 3D glTF/GLB models seated on terrain!
+    if (mountedModels.size > 0) {
+      g.useProgram(res.fabricMeshProg);
+      g.uniformMatrix4fv(g.getUniformLocation(res.fabricMeshProg, "uViewProj"), false, vp);
+      g.uniform3f(g.getUniformLocation(res.fabricMeshProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+      g.uniform1i(g.getUniformLocation(res.fabricMeshProg, "uBaseColorTex"), 0);
+
+      const uModelRtcLoc = g.getUniformLocation(res.fabricMeshProg, "uModelRtc");
+      const uNormalMatLoc = g.getUniformLocation(res.fabricMeshProg, "uNormalMat");
+      const uBaseColorLoc = g.getUniformLocation(res.fabricMeshProg, "uBaseColorFactor");
+      const uTintColorLoc = g.getUniformLocation(res.fabricMeshProg, "uTintColor");
+      const uMrLoc = g.getUniformLocation(res.fabricMeshProg, "uMetallicRoughness");
+      const uOpacityLoc = g.getUniformLocation(res.fabricMeshProg, "uOpacity");
+      const uHasTexLoc = g.getUniformLocation(res.fabricMeshProg, "uHasTexture");
+      const uAlphaModeLoc = g.getUniformLocation(res.fabricMeshProg, "uAlphaMode");
+      const uAlphaCutoffLoc = g.getUniformLocation(res.fabricMeshProg, "uAlphaCutoff");
+
+      // Strictly enforce right-handed glTF 2.0 CCW front-face winding!
+      g.frontFace(g.CCW);
+
+      for (const entry of mountedModels.values()) {
+        const spec = entry.spec;
+        if (spec.visible === false || !entry.parsed || entry.gpuPrims.length === 0) {
+          continue;
+        }
+        if (!isWithinTemporalWindow(simTimeMs, spec.visibleFrom, spec.visibleUntil)) {
+          continue;
+        }
+        const effectiveAltKm = resolveEffectiveAltitudeKm(spec.lat, spec.lon, spec.altM, spec.altitudeMode);
+        const enuMat = buildRightHandedEnuMatrix(
+          spec.lat,
+          spec.lon,
+          radiusKm,
+          effectiveAltKm * 1000,
+          spec.headingDeg ?? 0,
+          spec.pitchDeg ?? 0,
+          spec.rollDeg ?? 0,
+          spec.scale ?? 1,
+        );
+        const modelRtc = enuMatrixToWorldRtcMatrix(enuMat, bodyPosKm, basis, frame.eyeKm);
+        const normalMat = computeNormalMat3FromMat4(modelRtc);
+        const tintRgba = parseRgbaColor(spec.tintColor, [1, 1, 1, 1]);
+        const modelOpacity = Math.max(0, Math.min(1, spec.opacity ?? 1));
+
+        g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+        g.uniformMatrix3fv(uNormalMatLoc, false, normalMat);
+        g.uniform4f(uTintColorLoc, tintRgba[0], tintRgba[1], tintRgba[2], tintRgba[3]);
+        g.uniform1f(uOpacityLoc, modelOpacity);
+
+        for (const prim of entry.gpuPrims) {
+          const mat = prim.material;
+          if (mat.doubleSided) {
+            g.disable(g.CULL_FACE);
+          } else {
+            g.enable(g.CULL_FACE);
+            g.cullFace(g.BACK);
+          }
+          const alphaModeInt =
+            modelOpacity < 0.99 || mat.alphaMode === "BLEND" ? 2 : mat.alphaMode === "MASK" ? 1 : 0;
+          if (alphaModeInt === 2) {
+            g.enable(g.BLEND);
+            g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+          }
+          g.uniform4f(
+            uBaseColorLoc,
+            mat.baseColorFactor[0],
+            mat.baseColorFactor[1],
+            mat.baseColorFactor[2],
+            mat.baseColorFactor[3],
+          );
+          g.uniform2f(uMrLoc, mat.metallicFactor, mat.roughnessFactor);
+          g.uniform1i(uAlphaModeLoc, alphaModeInt);
+          g.uniform1f(uAlphaCutoffLoc, mat.alphaCutoff);
+
+          if (prim.texture) {
+            g.activeTexture(g.TEXTURE0);
+            g.bindTexture(g.TEXTURE_2D, prim.texture);
+            g.uniform1i(uHasTexLoc, 1);
+          } else {
+            g.uniform1i(uHasTexLoc, 0);
+          }
+
+          g.bindVertexArray(prim.vao);
+          g.drawElements(g.TRIANGLES, prim.indexCount, g.UNSIGNED_INT, 0);
+        }
+
+        // Register 3D ray + projected screen pick candidate for this model
+        const b = entry.parsed.bounds;
+        const cx = (b.min[0] + b.max[0]) * 0.5;
+        const cy = (b.min[1] + b.max[1]) * 0.5;
+        const cz = (b.min[2] + b.max[2]) * 0.5;
+        const centerRtc: Vec3d = {
+          x: (modelRtc[0] ?? 0) * cx + (modelRtc[4] ?? 0) * cy + (modelRtc[8] ?? 0) * cz + (modelRtc[12] ?? 0),
+          y: (modelRtc[1] ?? 0) * cx + (modelRtc[5] ?? 0) * cy + (modelRtc[9] ?? 0) * cz + (modelRtc[13] ?? 0),
+          z: (modelRtc[2] ?? 0) * cx + (modelRtc[6] ?? 0) * cy + (modelRtc[10] ?? 0) * cz + (modelRtc[14] ?? 0),
+        };
+        const centerWorld = vec3Add(frame.eyeKm, centerRtc);
+        const proj = projectWorldKmToScreen(centerWorld, frame, cssWidth, cssHeight);
+        if (proj.visible) {
+          const sxLen = Math.hypot(modelRtc[0] ?? 0, modelRtc[1] ?? 0, modelRtc[2] ?? 0);
+          const syLen = Math.hypot(modelRtc[4] ?? 0, modelRtc[5] ?? 0, modelRtc[6] ?? 0);
+          const szLen = Math.hypot(modelRtc[8] ?? 0, modelRtc[9] ?? 0, modelRtc[10] ?? 0);
+          const halfDiagKm =
+            0.5 *
+            Math.hypot(
+              (b.max[0] - b.min[0]) * sxLen,
+              (b.max[1] - b.min[1]) * syLen,
+              (b.max[2] - b.min[2]) * szLen,
+            );
+          const fPx = cssHeight / (2 * Math.tan(frame.fovYRad * 0.5));
+          const screenRadPx = Math.max(14, (halfDiagKm / Math.max(0.05, proj.depthKm)) * fPx);
+          fabricPicksOut.push({
+            kind: "model3d",
+            screenX: proj.x,
+            screenY: proj.y,
+            radiusPx: screenRadPx,
+            depthKm: proj.depthKm,
+            modelBounds: b,
+            modelWorldRtc: modelRtc,
+            modelCenterWorldKm: centerWorld,
+            event: {
+              layerId: spec.id,
+              featureId: spec.id,
+              kind: "model3d",
+              properties: {
+                ...(spec.properties ?? {}),
+                modelId: spec.id,
+                visible: true,
+                altitudeMode: spec.altitudeMode ?? "clampToGround",
+              },
+              lngLat: [spec.lon, spec.lat],
+              elevationM: demSampler.sampleElevationM(spec.lat, spec.lon),
+            },
+          });
+        }
+      }
+
+      g.disable(g.CULL_FACE);
+      g.bindVertexArray(null);
     }
   }
 
@@ -1863,10 +3298,12 @@ export function createDigitalTwinRenderer(
 
     const pickedBodies: ProjectedBodyPick[] = [];
     const pickedFeatures: ProjectedMarkerPick[] = [];
+    const fabricPicks: FabricPickCandidate[] = [];
 
     if (gl && gpu && !gl.isContextLost()) {
       const res = gpu;
       res.tileManager.beginFrame(frameSeq);
+      res.customRasterManager.beginFrame(frameSeq);
 
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0.008, 0.016, 0.038, 1.0);
@@ -2088,11 +3525,19 @@ export function createDigitalTwinRenderer(
                         ? 6
                         : 0;
 
-          // 2a. Base sunlit 3D sphere (seamless polar cap & zero-flash base under streaming tiles)
+          // 2a. Base sunlit 3D sphere (with polygon offset when tiled surface renders so displaced DEM sits at exact radius + elev)
+          const willDrawTiles = isTiledSurfaceBody(state.id) && distToEyeKm < visR * 45;
+          if (willDrawTiles) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(2, 2);
+          }
           drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
+          if (willDrawTiles) {
+            gl.disable(gl.POLYGON_OFFSET_FILL);
+          }
 
-          // 2b. Streaming WebGL2 Spherical Quadtree Tiles for Earth, Moon, AND Mars!
-          if (isTiledSurfaceBody(state.id) && distToEyeKm < visR * 45) {
+          // 2b. Streaming WebGL2 Spherical Quadtree Tiles + DEM Terrain Displacement + Custom Raster Layers!
+          if (willDrawTiles) {
             drawTiledPlanetarySurface(gl, res, vpNear, state.id, worldPos, rel, visR, basis, sunDir, frame);
           }
 
@@ -2110,7 +3555,17 @@ export function createDigitalTwinRenderer(
             drawPlanetaryRings(gl, res, vpNear, rel, visR, basis, sunDir, meta);
           }
 
-          // 2e. Live 3D Data Layers on Earth / Moon / Mars when in planetary vicinity
+          // 2e. Fabric GeoJSON Overlays (Points/Lines/Polygons/3D Extrusions) & Right-Handed 3D GLB Models on Earth
+          if (
+            state.id === "earth" &&
+            state.id === frame.focusBodyId &&
+            distToEyeKm < visR * 25 &&
+            (geoJsonOverlays.size > 0 || mountedModels.size > 0)
+          ) {
+            renderFabricOverlaysAndModels(gl, res, vpNear, worldPos, basis, visR, sunDir, frame, fabricPicks);
+          }
+
+          // 2f. Live 3D Data Layers on Earth / Moon / Mars when in planetary vicinity
           if (isTiledSurfaceBody(state.id) && state.id === frame.focusBodyId && distToEyeKm < visR * 20) {
             renderPlanetaryDataLayers(gl, res, vpNear, state.id, worldPos, basis, visR, frame, pickedFeatures);
           }
@@ -2120,6 +3575,7 @@ export function createDigitalTwinRenderer(
 
     latestPickedBodies = pickedBodies;
     latestPickedFeatures = pickedFeatures;
+    latestFabricPicks = fabricPicks;
 
     // --- Crisp Non-Overlapping Projected 2D Labels (DOM overlay, zero extra <canvas>) ---
     updateProjectedLabels(pickedBodies, frame, earthPosKm, worldPosById);
@@ -2312,8 +3768,248 @@ export function createDigitalTwinRenderer(
     }
   };
 
+  function raycastSphereAtRadiusLatLon(
+    sx: number,
+    sy: number,
+    radiusKm: number,
+  ): { readonly lonDeg: number; readonly latDeg: number; readonly tKm: number } | null {
+    const rayDir = screenPixelToWorldRay(sx, sy, cssWidth, cssHeight, latestFrame);
+    const oc = vec3Sub(latestFrame.eyeKm, latestFrame.focusPosKm);
+    const b = vec3Dot(oc, rayDir);
+    const c = vec3Dot(oc, oc) - radiusKm * radiusKm;
+    const disc = b * b - c;
+    if (disc < 0) return null;
+    const t = -b - Math.sqrt(disc);
+    if (t <= 0) return null;
+    const hitWorld = vec3Add(latestFrame.eyeKm, vec3Scale(rayDir, t));
+    const radialWorld = vec3Normalize(vec3Sub(hitWorld, latestFrame.focusPosKm));
+    const local = worldToLocalDirection(radialWorld, latestFrame.focusBasis);
+    const latDeg = Math.asin(Math.max(-1, Math.min(1, local.z))) * (180 / Math.PI);
+    const lonDeg = Math.atan2(local.y, local.x) * (180 / Math.PI);
+    return { lonDeg, latDeg, tKm: t };
+  }
+
+  function testModel3dRayHit(sx: number, sy: number, cand: FabricPickCandidate): number | null {
+    const m = cand.modelWorldRtc;
+    const b = cand.modelBounds;
+    if (m && b) {
+      // Transform RTC ray (origin = 0, dir = worldRay) into model-local space by inverting upper 3x3 + translation
+      const rayDir = screenPixelToWorldRay(sx, sy, cssWidth, cssHeight, latestFrame);
+      const tx = m[12] ?? 0;
+      const ty = m[13] ?? 0;
+      const tz = m[14] ?? 0;
+      const a00 = m[0] ?? 1;
+      const a10 = m[1] ?? 0;
+      const a20 = m[2] ?? 0;
+      const a01 = m[4] ?? 0;
+      const a11 = m[5] ?? 1;
+      const a21 = m[6] ?? 0;
+      const a02 = m[8] ?? 0;
+      const a12 = m[9] ?? 0;
+      const a22 = m[10] ?? 1;
+
+      const c00 = a11 * a22 - a12 * a21;
+      const c01 = -(a10 * a22 - a12 * a20);
+      const c02 = a10 * a21 - a11 * a20;
+      const c10 = -(a01 * a22 - a02 * a21);
+      const c11 = a00 * a22 - a02 * a20;
+      const c12 = -(a00 * a21 - a01 * a20);
+      const c20 = a01 * a12 - a02 * a11;
+      const c21 = -(a00 * a12 - a02 * a10);
+      const c22 = a00 * a11 - a01 * a10;
+
+      const det = a00 * c00 + a01 * c01 + a02 * c02;
+      if (Math.abs(det) > 1e-24) {
+        const invDet = 1 / det;
+        const ox = -tx;
+        const oy = -ty;
+        const oz = -tz;
+        const localOrigin: Vec3d = {
+          x: (c00 * ox + c10 * oy + c20 * oz) * invDet,
+          y: (c01 * ox + c11 * oy + c21 * oz) * invDet,
+          z: (c02 * ox + c12 * oy + c22 * oz) * invDet,
+        };
+        const localDir: Vec3d = {
+          x: (c00 * rayDir.x + c10 * rayDir.y + c20 * rayDir.z) * invDet,
+          y: (c01 * rayDir.x + c11 * rayDir.y + c21 * rayDir.z) * invDet,
+          z: (c02 * rayDir.x + c12 * rayDir.y + c22 * rayDir.z) * invDet,
+        };
+        const pad = 0.05;
+        const tHit = intersectRayAabb(
+          localOrigin,
+          localDir,
+          [b.min[0] - pad, b.min[1] - pad, b.min[2] - pad],
+          [b.max[0] + pad, b.max[1] + pad, b.max[2] + pad],
+        );
+        if (tHit !== null) {
+          return tHit;
+        }
+      }
+    }
+    const dScreen = Math.hypot(sx - cand.screenX, sy - cand.screenY);
+    if (dScreen <= cand.radiusPx) {
+      return cand.depthKm;
+    }
+    return null;
+  }
+
+  function pickFabricFeatureAtScreen(sx: number, sy: number): FeatureSelectEvent | null {
+    // 1. 3D GLB models (closest 3D Ray-AABB or projected screen bounding sphere)
+    let bestModel: FeatureSelectEvent | null = null;
+    let bestModelDepth = Number.POSITIVE_INFINITY;
+    for (const cand of latestFabricPicks) {
+      if (cand.kind !== "model3d") continue;
+      const tHit = testModel3dRayHit(sx, sy, cand);
+      if (tHit !== null && tHit < bestModelDepth) {
+        bestModelDepth = tHit;
+        bestModel = cand.event;
+      }
+    }
+    if (bestModel) {
+      return bestModel;
+    }
+
+    // 2. GeoJSON Points (closest screen circle)
+    let bestPoint: FeatureSelectEvent | null = null;
+    let bestPointDist = Number.POSITIVE_INFINITY;
+    for (const cand of latestFabricPicks) {
+      if (cand.kind !== "point") continue;
+      const d = Math.hypot(sx - cand.screenX, sy - cand.screenY);
+      if (d <= cand.radiusPx && d < bestPointDist) {
+        bestPointDist = d;
+        bestPoint = cand.event;
+      }
+    }
+    if (bestPoint) {
+      return bestPoint;
+    }
+
+    // 3. GeoJSON Extruded Prisms & Polygons (3D raycast to top/base sphere + point-in-polygon)
+    const baseHit = raycastFocusSphereLatLon(sx, sy, cssWidth, cssHeight, latestFrame);
+    let bestPoly: FeatureSelectEvent | null = null;
+    let bestPolyDepth = Number.POSITIVE_INFINITY;
+    for (const cand of latestFabricPicks) {
+      if ((cand.kind !== "extrusion" && cand.kind !== "polygon") || !cand.polygonRings) continue;
+      let hitCoord: { readonly lonDeg: number; readonly latDeg: number } | null = null;
+      if (cand.extrusionTopKm !== undefined && cand.extrusionTopKm > 0) {
+        const topHit = raycastSphereAtRadiusLatLon(sx, sy, latestFrame.focusRadiusKm + cand.extrusionTopKm);
+        if (topHit && pointInPolygonRings2D(topHit.lonDeg, topHit.latDeg, cand.polygonRings)) {
+          hitCoord = topHit;
+        }
+      }
+      if (!hitCoord && baseHit && pointInPolygonRings2D(baseHit.lonDeg, baseHit.latDeg, cand.polygonRings)) {
+        hitCoord = baseHit;
+      }
+      if (hitCoord && cand.depthKm < bestPolyDepth) {
+        bestPolyDepth = cand.depthKm;
+        bestPoly = {
+          ...cand.event,
+          lngLat: [hitCoord.lonDeg, hitCoord.latDeg],
+          elevationM: demSampler.sampleElevationM(hitCoord.latDeg, hitCoord.lonDeg),
+        };
+      }
+    }
+    if (bestPoly) {
+      return bestPoly;
+    }
+
+    // 4. GeoJSON LineStrings (closest screen segment within 8 px)
+    let bestLine: FeatureSelectEvent | null = null;
+    let bestLineDist = 8.5;
+    for (const cand of latestFabricPicks) {
+      if (cand.kind !== "line" || !cand.polylineScreenPts) continue;
+      for (let i = 0; i + 1 < cand.polylineScreenPts.length; i += 1) {
+        const a = cand.polylineScreenPts[i]!;
+        const b = cand.polylineScreenPts[i + 1]!;
+        const d = distancePointToSegment2D(sx, sy, a[0], a[1], b[0], b[1]);
+        if (d < bestLineDist) {
+          bestLineDist = d;
+          bestLine = cand.event;
+        }
+      }
+    }
+    if (bestLine) {
+      return bestLine;
+    }
+
+    return null;
+  }
+
+  function convertPublicMarkerToFeatureEvent(feat: TwinPickedFeature): FeatureSelectEvent {
+    const lon = typeof feat.node?.x === "number" && Number.isFinite(feat.node.x) ? feat.node.x : camera.lonDeg;
+    const lat = typeof feat.node?.y === "number" && Number.isFinite(feat.node.y) ? feat.node.y : camera.latDeg;
+    return {
+      layerId: `public-${feat.kind}`,
+      featureId: feat.id,
+      kind: "public-4d",
+      properties: {
+        title: feat.title,
+        kind: feat.kind,
+        bodyId: feat.bodyId,
+        ...(feat.subtitle ? { subtitle: feat.subtitle } : {}),
+        ...(feat.node?.jurisdiction ? { jurisdiction: feat.node.jurisdiction } : {}),
+      },
+      lngLat: [lon, lat],
+      elevationM: feat.bodyId === "earth" ? demSampler.sampleElevationM(lat, lon) : null,
+    };
+  }
+
+  function pickHoverEventAtScreen(sx: number, sy: number): FeatureSelectEvent | null {
+    const fabricHit = pickFabricFeatureAtScreen(sx, sy);
+    if (fabricHit) return fabricHit;
+
+    let bestFeat: ProjectedMarkerPick | null = null;
+    let bestFeatDist = Number.POSITIVE_INFINITY;
+    for (const f of latestPickedFeatures) {
+      const d = Math.hypot(sx - f.screenX, sy - f.screenY);
+      if (d <= f.radiusPx && d < bestFeatDist) {
+        bestFeatDist = d;
+        bestFeat = f;
+      }
+    }
+    if (bestFeat) {
+      return convertPublicMarkerToFeatureEvent(bestFeat.feature);
+    }
+
+    for (const b of latestPickedBodies) {
+      if (b.body.id === camera.focusBodyId && latestFrame.distanceKm < latestFrame.focusRadiusKm * 6) {
+        continue;
+      }
+      const hitR = Math.max(18, b.radiusPx + 6);
+      if (Math.hypot(sx - b.screenX, sy - b.screenY) <= hitR) {
+        return {
+          layerId: "solar-system",
+          featureId: b.body.id,
+          kind: "celestial",
+          properties: {
+            name: b.body.name,
+            bodyKind: b.body.kind,
+            heliocentricAu: b.body.heliocentricAu,
+          },
+          lngLat: [0, 0],
+          elevationM: null,
+        };
+      }
+    }
+    return null;
+  }
+
   const onPointerMove = (ev: PointerEvent): void => {
-    if (!activePointers.has(ev.pointerId)) return;
+    if (!activePointers.has(ev.pointerId)) {
+      if (callbacks.onFeatureHover || latestFabricPicks.length > 0) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = ev.clientX - rect.left;
+        const sy = ev.clientY - rect.top;
+        const hovered = pickHoverEventAtScreen(sx, sy);
+        const hoverKey = hovered ? `${hovered.kind}:${hovered.layerId}:${hovered.featureId ?? ""}` : "";
+        canvas.style.cursor = hovered ? "pointer" : "";
+        if (hoverKey !== lastHoveredKey) {
+          lastHoveredKey = hoverKey;
+          callbacks.onFeatureHover?.(hovered);
+        }
+      }
+      return;
+    }
     activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     if (activePointers.size === 1) {
       const dx = ev.clientX - lastDragX;
@@ -2362,7 +4058,14 @@ export function createDigitalTwinRenderer(
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
 
-    // 1. Check 3D surface markers / flights / events / epistemic orbs first
+    // 0. Check Fabric 3D GLB models & GeoJSON overlays first!
+    const fabricHit = pickFabricFeatureAtScreen(sx, sy);
+    if (fabricHit) {
+      callbacks.onFeatureSelect?.(fabricHit);
+      return;
+    }
+
+    // 1. Check 3D surface markers / flights / events / epistemic orbs
     let bestFeat: ProjectedMarkerPick | null = null;
     let bestFeatDist = Number.POSITIVE_INFINITY;
     for (const f of latestPickedFeatures) {
@@ -2374,6 +4077,7 @@ export function createDigitalTwinRenderer(
     }
     if (bestFeat) {
       callbacks.onPickFeature(bestFeat.feature);
+      callbacks.onFeatureSelect?.(convertPublicMarkerToFeatureEvent(bestFeat.feature));
       return;
     }
 
@@ -2395,6 +4099,18 @@ export function createDigitalTwinRenderer(
 
     const nowMs = performance.now();
     if (bestBody) {
+      callbacks.onFeatureSelect?.({
+        layerId: "solar-system",
+        featureId: bestBody.body.id,
+        kind: "celestial",
+        properties: {
+          name: bestBody.body.name,
+          bodyKind: bestBody.body.kind,
+          heliocentricAu: bestBody.body.heliocentricAu,
+        },
+        lngLat: [0, 0],
+        elevationM: null,
+      });
       const isDouble = lastTapTarget === bestBody.body.id && nowMs - lastTapMs < 380;
       lastTapTarget = bestBody.body.id;
       lastTapMs = nowMs;
@@ -2489,6 +4205,15 @@ export function createDigitalTwinRenderer(
   function dispose(): void {
     pause();
     disposed = true;
+    demSampler.dispose();
+    demPatchCache.clear();
+    customRasterLayers.clear();
+    geoJsonOverlays.clear();
+    for (const entry of mountedModels.values()) {
+      entry.abort?.abort();
+      disposeModelGpuPrims(entry.gpuPrims);
+    }
+    mountedModels.clear();
     canvas.removeEventListener("contextmenu", onContextMenu);
     canvas.removeEventListener("pointerdown", onPointerDown);
     canvas.removeEventListener("pointermove", onPointerMove);
@@ -2499,6 +4224,135 @@ export function createDigitalTwinRenderer(
     canvas.removeEventListener("webglcontextrestored", onWebGlContextRestored);
     disposeGpuResources();
     hostContainer.replaceChildren();
+  }
+
+  async function loadModelGeometry(entry: MountedModelEntry): Promise<void> {
+    entry.abort?.abort();
+    const mySeq = ++entry.loadSeq;
+    const spec = entry.spec;
+
+    let rawBytes: ArrayBuffer | null = null;
+    if (spec.glbBytes instanceof ArrayBuffer && spec.glbBytes.byteLength >= 12) {
+      rawBytes = spec.glbBytes;
+    } else if (typeof spec.url === "string" && spec.url.trim().length > 0) {
+      const ac = new AbortController();
+      entry.abort = ac;
+      try {
+        const res = await fetch(spec.url, { mode: "cors", signal: ac.signal });
+        if (!res.ok || ac.signal.aborted || disposed || entry.loadSeq !== mySeq) {
+          return;
+        }
+        rawBytes = await res.arrayBuffer();
+      } catch {
+        return;
+      } finally {
+        if (entry.abort === ac) {
+          entry.abort = null;
+        }
+      }
+    }
+    if (!rawBytes || disposed || entry.loadSeq !== mySeq) {
+      return;
+    }
+    try {
+      const parsed = parseGlb(rawBytes);
+      if (disposed || entry.loadSeq !== mySeq) {
+        return;
+      }
+      disposeModelGpuPrims(entry.gpuPrims);
+      entry.parsed = parsed;
+      entry.gpuPrims = uploadParsedGlbToGpu(parsed);
+    } catch {
+      // Reject malformed GLB gracefully without crashing the WebGL2 render loop.
+    }
+  }
+
+  function setTerrainDem(config: TerrainDemConfig | null): void {
+    demSampler.setConfig(config);
+    demVersion += 1;
+    demPatchCache.clear();
+  }
+
+  function sampleElevationM(lat: number, lon: number): number | null {
+    return demSampler.sampleElevationM(lat, lon);
+  }
+
+  function sampleElevationAsync(lat: number, lon: number): Promise<number | null> {
+    return demSampler.sampleElevationAsync(lat, lon);
+  }
+
+  function setRasterLayer(layer: CustomRasterLayerSpec): void {
+    if (!layer || !layer.id) return;
+    const prev = customRasterLayers.get(layer.id);
+    if (prev && prev.urlTemplate !== layer.urlTemplate) {
+      gpu?.customRasterManager.purgeLayer(layer.id);
+    }
+    customRasterLayers.set(layer.id, { ...layer });
+  }
+
+  function removeRasterLayer(id: string): void {
+    customRasterLayers.delete(id);
+    gpu?.customRasterManager.purgeLayer(id);
+  }
+
+  function updateOverlays(overlays: readonly GeoJsonOverlaySpec[]): void {
+    geoJsonOverlays.clear();
+    for (const ov of overlays) {
+      if (ov && ov.id) {
+        geoJsonOverlays.set(ov.id, { ...ov });
+      }
+    }
+  }
+
+  function setOverlayVisibility(id: string, visible: boolean): void {
+    const existing = geoJsonOverlays.get(id);
+    if (existing) {
+      geoJsonOverlays.set(id, { ...existing, visible });
+    }
+  }
+
+  function removeOverlay(id: string): void {
+    geoJsonOverlays.delete(id);
+  }
+
+  async function mountModel(model: Model3dSpec): Promise<void> {
+    if (!model || !model.id) return;
+    const existing = mountedModels.get(model.id);
+    if (existing) {
+      existing.abort?.abort();
+      disposeModelGpuPrims(existing.gpuPrims);
+    }
+    const entry: MountedModelEntry = {
+      spec: { ...model },
+      parsed: null,
+      gpuPrims: [],
+      abort: null,
+      loadSeq: existing ? existing.loadSeq + 1 : 1,
+    };
+    mountedModels.set(model.id, entry);
+    await loadModelGeometry(entry);
+  }
+
+  async function setModelState(modelId: string, patch: Model3dStatePatch): Promise<void> {
+    const entry = mountedModels.get(modelId);
+    if (!entry) return;
+    const prevUrl = entry.spec.url;
+    const prevBytes = entry.spec.glbBytes;
+    entry.spec = { ...entry.spec, ...patch, id: modelId };
+    const geometryChanged =
+      (patch.url !== undefined && patch.url !== prevUrl) ||
+      (patch.glbBytes !== undefined && patch.glbBytes !== prevBytes);
+    if (geometryChanged) {
+      await loadModelGeometry(entry);
+    }
+  }
+
+  function removeModel(modelId: string): void {
+    const entry = mountedModels.get(modelId);
+    if (!entry) return;
+    entry.abort?.abort();
+    disposeModelGpuPrims(entry.gpuPrims);
+    mountedModels.delete(modelId);
   }
 
   function computeSunlitLonDegForBody(bodyId: string, fallbackLon: number, phaseOffsetDeg = 24): number {
@@ -2530,6 +4384,7 @@ export function createDigitalTwinRenderer(
       readonly lonDeg?: number;
       readonly latDeg?: number;
       readonly tiltRad?: number;
+      readonly bearingRad?: number;
       readonly durationMs?: number;
       readonly instant?: boolean;
     },
@@ -2543,7 +4398,7 @@ export function createDigitalTwinRenderer(
       latDeg: options?.latDeg ?? defaults.latDeg,
       distanceKm: clampCameraDistanceKm(bodyId, options?.distanceKm ?? getDefaultFocusDistanceKm(bodyId)),
       tiltRad: clampTiltRad(options?.tiltRad ?? defaults.tiltRad),
-      bearingRad: 0,
+      bearingRad: options?.bearingRad ?? 0,
     };
 
     if (isTiledSurfaceBody(bodyId)) {
@@ -2575,10 +4430,22 @@ export function createDigitalTwinRenderer(
     callbacks.onSelectBody(found, metaById.get(found.id) ?? getSolarBodyMetadata(found.id), true);
   }
 
-  function flyToLatLon(bodyId: TiledBodyId, lonDeg: number, latDeg: number, altitudeKm?: number): void {
+  function flyToLatLon(
+    bodyId: TiledBodyId,
+    lonDeg: number,
+    latDeg: number,
+    altitudeKm?: number,
+    durationMs?: number,
+  ): void {
     const r = getBodyPhysicalRadiusKm(bodyId);
     const alt = altitudeKm ?? Math.max(800, r * 0.75);
-    flyToBody(bodyId, { lonDeg, latDeg, distanceKm: r + alt, tiltRad: 0.25, durationMs: 900 });
+    flyToBody(bodyId, {
+      lonDeg,
+      latDeg,
+      distanceKm: r + alt,
+      tiltRad: 0.25,
+      durationMs: durationMs ?? 900,
+    });
   }
 
   function flyToOverview(instant = false): void {
@@ -2652,9 +4519,35 @@ export function createDigitalTwinRenderer(
     setTeleopMarker: (marker) => {
       teleopMarker = marker;
     },
+    setTerrainDem,
+    sampleElevationM,
+    sampleElevationAsync,
+    setRasterLayer,
+    removeRasterLayer,
+    updateOverlays,
+    setOverlayVisibility,
+    removeOverlay,
+    mountModel,
+    setModelState,
+    removeModel,
     getFocusBodyId: () => camera.focusBodyId,
     getCameraState: () => camera,
     getLatestSnapshot: () => latestSnapshot,
     getTileStats: () => gpu?.tileManager.getStats() ?? { cachedCount: 0, inflightCount: 0, loadedTotal: 0 },
+    getFabricStats: () => {
+      let loadedModelCount = 0;
+      for (const entry of mountedModels.values()) {
+        if (entry.parsed && entry.gpuPrims.length > 0) {
+          loadedModelCount += 1;
+        }
+      }
+      return {
+        hasTerrainDem: demSampler.getConfig() !== null,
+        rasterLayerCount: customRasterLayers.size,
+        overlayCount: geoJsonOverlays.size,
+        modelCount: mountedModels.size,
+        loadedModelCount,
+      };
+    },
   };
 }

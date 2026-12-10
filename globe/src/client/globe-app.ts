@@ -93,7 +93,14 @@ import {
   type TeleopDriveInput,
   type TeleopPosture,
 } from "./teleop-state.js";
-import { isTiledSurfaceBody, type TiledBodyId } from "./tile-quadtree.js";
+import {
+  computeMilestoneTrackPercent,
+  interpolateScheduleIso,
+  isTiledSurfaceBody,
+  resolveTimelineState,
+  type TiledBodyId,
+} from "./tile-quadtree.js";
+import type { Timeline4dConfig, Timeline4dMode, TimelineMilestone } from "./fabric-overlay-types.js";
 
 interface TelemetryResponse {
   readonly mode: "live" | "degraded" | "reference";
@@ -573,7 +580,141 @@ function bootGlobeApp(): void {
 
   const solarClockText = createTextElement("span", "pg-solar-clock", formatUtcClockTimestamp(new Date()));
   solarClockText.id = "pg-solar-clock";
-  solarDock.append(btnSolarPlay, warpGroup, btnSolarNow, solarClockText);
+
+  // Optional Project-Schedule T-Bar controls (hidden in default Live UTC mode so /globe layout is unchanged)
+  let appTimeline = resolveTimelineState({ mode: "live" });
+  let appTimelineOnChange: ((isoDate: string, mode: Timeline4dMode) => void) | null = null;
+  let appTimelineOnMilestone: ((milestone: TimelineMilestone) => void) | null = null;
+
+  const scheduleModeToggle = createTextElement("div", "pg-timeline-mode-toggle");
+  scheduleModeToggle.hidden = true;
+  const btnAppLiveMode = createTextElement("button", "pg-btn pg-timeline-mode-btn pg-btn-active", "Live UTC");
+  btnAppLiveMode.type = "button";
+  const btnAppScheduleMode = createTextElement("button", "pg-btn pg-timeline-mode-btn", "Schedule");
+  btnAppScheduleMode.type = "button";
+  scheduleModeToggle.append(btnAppLiveMode, btnAppScheduleMode);
+
+  const scheduleBar = createTextElement("div", "pg-schedule-bar");
+  scheduleBar.hidden = true;
+  const scheduleStartEl = createTextElement("span", "pg-schedule-bound", "2026");
+  const scheduleTrack = createTextElement("div", "pg-schedule-track-wrap");
+  const scheduleSlider = document.createElement("input");
+  scheduleSlider.type = "range";
+  scheduleSlider.min = "0";
+  scheduleSlider.max = "1000";
+  scheduleSlider.step = "1";
+  scheduleSlider.className = "pg-schedule-slider";
+  scheduleSlider.setAttribute("aria-label", "Project schedule scrubber");
+  const scheduleMilestonesEl = createTextElement("div", "pg-milestone-layer");
+  scheduleTrack.append(scheduleSlider, scheduleMilestonesEl);
+  const scheduleEndEl = createTextElement("span", "pg-schedule-bound", "2036");
+  scheduleBar.append(scheduleStartEl, scheduleTrack, scheduleEndEl);
+
+  solarDock.append(
+    scheduleModeToggle,
+    btnSolarPlay,
+    warpGroup,
+    btnSolarNow,
+    scheduleBar,
+    solarClockText,
+  );
+
+  function syncAppScheduleDock(): void {
+    const isSched = appTimeline.mode === "schedule";
+    solarDock.classList.toggle("pg-dock-schedule", isSched);
+    btnSolarPlay.hidden = isSched;
+    warpGroup.hidden = isSched;
+    btnSolarNow.hidden = isSched;
+    scheduleBar.hidden = !isSched;
+    btnAppLiveMode.classList.toggle("pg-btn-active", !isSched);
+    btnAppLiveMode.setAttribute("aria-pressed", String(!isSched));
+    btnAppScheduleMode.classList.toggle("pg-btn-active", isSched);
+    btnAppScheduleMode.setAttribute("aria-pressed", String(isSched));
+    scheduleStartEl.textContent = appTimeline.startIso.slice(0, 4);
+    scheduleEndEl.textContent = appTimeline.endIso.slice(0, 4);
+    if (isSched) {
+      const pct = computeMilestoneTrackPercent(appTimeline.currentIso, appTimeline.startIso, appTimeline.endIso);
+      scheduleSlider.value = String(Math.round(pct * 10));
+      solarClockText.textContent = appTimeline.currentIso.slice(0, 10);
+      scheduleMilestonesEl.replaceChildren();
+      for (const ms of appTimeline.milestones) {
+        const msPct = computeMilestoneTrackPercent(ms.isoDate, appTimeline.startIso, appTimeline.endIso);
+        const cls =
+          ms.kind === "compliance-clash" || ms.severity === "critical"
+            ? "pg-milestone-marker pg-milestone-clash"
+            : ms.kind === "phase"
+              ? "pg-milestone-marker pg-milestone-phase"
+              : "pg-milestone-marker";
+        const btn = createTextElement("button", cls);
+        btn.type = "button";
+        btn.style.left = `${msPct.toFixed(2)}%`;
+        btn.title = `${ms.label} (${ms.isoDate.slice(0, 10)})`;
+        btn.dataset["milestoneId"] = ms.id;
+        btn.dataset["milestoneKind"] = ms.kind ?? "milestone";
+        btn.addEventListener("click", () => {
+          const msEpoch = Date.parse(ms.isoDate);
+          if (Number.isFinite(msEpoch)) {
+            const iso = new Date(msEpoch).toISOString();
+            appTimeline = { ...appTimeline, currentMs: msEpoch, currentIso: iso };
+            twinController?.setPlaying(false);
+            twinController?.setSimulationDate(new Date(msEpoch));
+            syncAppScheduleDock();
+            appTimelineOnChange?.(iso, "schedule");
+          }
+          appTimelineOnMilestone?.(ms);
+        });
+        scheduleMilestonesEl.append(btn);
+      }
+    }
+  }
+
+  btnAppLiveMode.addEventListener("click", () => {
+    const nowMs = Date.now();
+    appTimeline = { ...appTimeline, mode: "live", currentMs: nowMs, currentIso: new Date(nowMs).toISOString() };
+    twinController?.resetToLiveNow();
+    syncAppScheduleDock();
+    appTimelineOnChange?.(appTimeline.currentIso, "live");
+  });
+
+  btnAppScheduleMode.addEventListener("click", () => {
+    const clampedMs = Math.max(appTimeline.startMs, Math.min(appTimeline.endMs, appTimeline.currentMs));
+    appTimeline = { ...appTimeline, mode: "schedule", currentMs: clampedMs, currentIso: new Date(clampedMs).toISOString() };
+    twinController?.setPlaying(false);
+    twinController?.setSimulationDate(new Date(clampedMs));
+    syncAppScheduleDock();
+    appTimelineOnChange?.(appTimeline.currentIso, "schedule");
+  });
+
+  scheduleSlider.addEventListener("input", () => {
+    const iso = interpolateScheduleIso(Number(scheduleSlider.value) / 1000, appTimeline.startIso, appTimeline.endIso);
+    const ms = Date.parse(iso);
+    appTimeline = { ...appTimeline, currentMs: ms, currentIso: iso };
+    twinController?.setPlaying(false);
+    twinController?.setSimulationDate(new Date(ms));
+    solarClockText.textContent = iso.slice(0, 10);
+    appTimelineOnChange?.(iso, "schedule");
+  });
+
+  // Expose optional programmatic schedule configuration hook for host pages without altering default /globe HUD
+  (window as unknown as Record<string, unknown>)["__pactGlobeConfigureTimeline"] = (
+    cfg: Timeline4dConfig,
+    callbacks?: {
+      readonly onTimelineChange?: (isoDate: string, mode: Timeline4dMode) => void;
+      readonly onMilestoneSelect?: (milestone: TimelineMilestone) => void;
+    },
+  ): void => {
+    appTimeline = resolveTimelineState(cfg);
+    appTimelineOnChange = callbacks?.onTimelineChange ?? null;
+    appTimelineOnMilestone = callbacks?.onMilestoneSelect ?? null;
+    scheduleModeToggle.hidden = false;
+    if (appTimeline.mode === "schedule") {
+      twinController?.setPlaying(false);
+      twinController?.setSimulationDate(new Date(appTimeline.currentMs));
+    } else {
+      twinController?.resetToLiveNow();
+    }
+    syncAppScheduleDock();
+  };
 
   // 6. Bottom Right Scale & Attribution Badge
   const zoomBadge = createTextElement("div", "pg-surface pg-zoom-badge");
@@ -1820,7 +1961,9 @@ function bootGlobeApp(): void {
       showSimpleFeatureDetail(feature);
     },
     onTelemetryTick: (telemetry: DigitalTwinTelemetryState) => {
-      solarClockText.textContent = formatUtcClockTimestamp(telemetry.simDate);
+      if (appTimeline.mode === "live") {
+        solarClockText.textContent = formatUtcClockTimestamp(telemetry.simDate);
+      }
       scaleReadoutPill.textContent = telemetry.scaleShort;
       scaleReadoutPill.title = telemetry.scaleFull;
       zoomText.textContent = telemetry.scaleShort;

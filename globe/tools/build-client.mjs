@@ -7,6 +7,8 @@
  *   - globe.css              (responsive zero-overlap PACT Globe HUD stylesheet)
  *   - globe-app.js           (interactive /globe application bundle)
  *   - globe-embed.js         (strictly read-only /globe/embed bundle — zero teleop/WS/storage)
+ *   - pact-globe-sdk.js      (reusable public-MIT ESM Fabric Overlay Host & mountPactGlobe SDK)
+ * Also emits globe/dist/sdk/index.js (+ .map) for package "./sdk" exports.
  */
 
 import fs from "node:fs";
@@ -17,10 +19,12 @@ import { build } from "esbuild";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GLOBE_ROOT = path.resolve(THIS_DIR, "..");
 const OUT_DIR = path.join(GLOBE_ROOT, "dist", "client");
+const SDK_OUT_DIR = path.join(GLOBE_ROOT, "dist", "sdk");
 const MAPLIBRE_DIST = path.join(GLOBE_ROOT, "node_modules", "maplibre-gl", "dist");
 
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
+  fs.mkdirSync(SDK_OUT_DIR, { recursive: true });
 
   const copies = [
     [path.join(MAPLIBRE_DIST, "maplibre-gl-csp-worker.js"), path.join(OUT_DIR, "maplibre-gl-worker.js")],
@@ -56,6 +60,28 @@ async function main() {
       platform: "browser",
       target: ["es2022"],
       sourcemap: false,
+      minify: false,
+      legalComments: "none",
+    }),
+    build({
+      entryPoints: [path.join(GLOBE_ROOT, "src", "client", "sdk.ts")],
+      outfile: path.join(OUT_DIR, "pact-globe-sdk.js"),
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: ["es2022"],
+      sourcemap: true,
+      minify: false,
+      legalComments: "none",
+    }),
+    build({
+      entryPoints: [path.join(GLOBE_ROOT, "src", "client", "sdk.ts")],
+      outfile: path.join(SDK_OUT_DIR, "index.js"),
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: ["es2022"],
+      sourcemap: true,
       minify: false,
       legalComments: "none",
     }),

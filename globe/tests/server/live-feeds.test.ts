@@ -693,3 +693,310 @@ test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preser
   assert.equal(hungSolar.items.length, 26);
   assert.ok(elapsed < 3_200, `Expected <= 2500ms solar weather timeout (with jitter margin), took ${elapsed}ms`);
 });
+
+function buildSyntheticGtfsRtPayload(): Uint8Array {
+  const varint = (v: number): number[] => {
+    let n = v;
+    const out: number[] = [];
+    do {
+      let b = n & 0x7f;
+      n >>>= 7;
+      if (n > 0) b |= 0x80;
+      out.push(b);
+    } while (n > 0);
+    return out;
+  };
+  const fieldBytes = (f: number, bytes: readonly number[]): number[] => [
+    ...varint((f << 3) | 2),
+    ...varint(bytes.length),
+    ...bytes,
+  ];
+  const fieldStr = (f: number, s: string): number[] => fieldBytes(f, [...new TextEncoder().encode(s)]);
+  const fieldF32 = (f: number, val: number): number[] => {
+    const ab = new ArrayBuffer(4);
+    new DataView(ab).setFloat32(0, val, true);
+    return [...varint((f << 3) | 5), ...new Uint8Array(ab)];
+  };
+  const entity = (id: string, route: string, label: string, lat: number, lon: number): number[] =>
+    fieldBytes(2, [
+      ...fieldStr(1, id),
+      ...fieldBytes(4, [
+        ...fieldBytes(1, fieldStr(5, route)),
+        ...fieldBytes(2, [...fieldF32(1, lat), ...fieldF32(2, lon)]),
+        ...fieldBytes(8, [...fieldStr(1, id), ...fieldStr(2, label)]),
+      ]),
+    ]);
+
+  return new Uint8Array([
+    ...entity("rail-bris", "BNFG-5", "1E49", -27.465, 153.026),
+    ...entity("ferry-bris", "F1-18", "Neville Bonner", -27.472, 153.029),
+    ...entity("tram-gc", "L1-32", "1", -28.002, 153.428),
+    ...entity("bus-bris", "411-4", "1001", -27.492, 152.994),
+  ]);
+}
+
+test("QLD live telemetry handlers: TransLink GTFS-RT, DESI Air Quality, QFD/BOM Emergencies, Spatial QLD SDAs/PDAs, combined /api/globe/qld summary, bbox filtering, stale-grace, and 2,500 ms transit timeout", async () => {
+  let nowMs = Date.UTC(2026, 11, 11, 7, 0, 0);
+  const initialIso = new Date(nowMs).toISOString();
+  let failUpstreams = false;
+  let failBomOnly = false;
+  const gtfsBytes = buildSyntheticGtfsRtPayload();
+
+  const nemCsv = [
+    "I,DISPATCH,PRICE,2,SETTLEMENTDATE,RUNNO,REGIONID,DISPATCHINTERVAL,INTERVENTION,RRP",
+    "D,DISPATCH,PRICE,2,2026/12/11 07:00:00,1,QLD1,1,0,62.60",
+    "I,DISPATCH,REGIONSUM,5,SETTLEMENTDATE,RUNNO,REGIONID,DISPATCHINTERVAL,INTERVENTION,TOTALDEMAND",
+    "D,DISPATCH,REGIONSUM,5,2026/12/11 07:00:00,1,QLD1,1,0,6523.7",
+    "I,DISPATCH,INTERCONNECTORRES,4,SETTLEMENTDATE,RUNNO,INTERCONNECTORID,DISPATCHINTERVAL,INTERVENTION,MWFLOW",
+    "D,DISPATCH,INTERCONNECTORRES,4,2026/12/11 07:00:00,1,NSW1-QLD1,1,0,364.9",
+    "D,DISPATCH,INTERCONNECTORRES,4,2026/12/11 07:00:00,1,N-Q-MNSP1,1,0,25.9",
+  ].join("\n");
+  const nemZip = buildStoredPkzip("PUBLIC_DISPATCHIS_202612110700_0000000552135700.CSV", nemCsv);
+
+  const desiXml = `<?xml version="1.0"?><airdata><category name="Air Quality"><region name="South East Queensland"><station name="South Brisbane" information="https://apps.des.qld.gov.au/air-quality/stations/?station=sbr" longitude="153.0321" latitude="-27.4848" measurementhour="7" measurementdate="2026-12-11"><measurement name="Particle PM2.5" index="22" rating="1" rating_name="Very Good">5.5</measurement></station></region></category></airdata>`;
+  const qfdXml = `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:georss="http://www.georss.org/georss"><entry><id>QFD1</id><title>Advice - GLADSTONE</title><category term="Advice"/><updated>2026-12-11T06:45:00+10:00</updated><georss:point>-23.84 151.25</georss:point><content>Smoke in area.</content></entry></feed>`;
+  const bomXml = `<?xml version="1.0"?><rss version="2.0"><channel><item><title>Initial Minor Flood Warning for the Lower Condamine River</title><link>http://reg.bom.gov.au/qld/warnings/flood/lower-condamine.shtml</link><pubDate>Fri, 11 Dec 2026 06:00:00 GMT</pubDate></item></channel></rss>`;
+  const sdaGeoJson = JSON.stringify({
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { objectid: 1, sda_name: "Gladstone State Development Area", gazdate: 1219968000000, sdaareaha: 28000 },
+        geometry: { type: "Polygon", coordinates: [[[151.1, -23.95], [151.3, -23.95], [151.3, -23.75], [151.1, -23.75], [151.1, -23.95]]] },
+      },
+    ],
+  });
+  const pdaGeoJson = JSON.stringify({
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { objectid: 2, pda_name: "Bowen Hills", gazetted_date: 1206662400000, pda_status: "Declared", lga_name: "Brisbane" },
+        geometry: { type: "Polygon", coordinates: [[[153.03, -27.45], [153.05, -27.45], [153.05, -27.43], [153.03, -27.43], [153.03, -27.45]]] },
+      },
+    ],
+  });
+
+  const handlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 2_000,
+    fetchImpl: async (input) => {
+      if (failUpstreams) {
+        return makeStreamingMockResponse(503, "outage");
+      }
+      const u = new URL(input);
+      if (u.hostname === "gtfsrt.api.translink.com.au") {
+        return makeStreamingMockResponse(200, gtfsBytes);
+      }
+      if (u.hostname === "apps.des.qld.gov.au") {
+        return makeStreamingMockResponse(200, desiXml);
+      }
+      if (u.hostname === "publiccontent-gis-psba-qld-gov-au.s3.amazonaws.com") {
+        return makeStreamingMockResponse(200, qfdXml);
+      }
+      if (u.hostname === "reg.bom.gov.au") {
+        if (failBomOnly) {
+          return makeStreamingMockResponse(503, "bom down");
+        }
+        return makeStreamingMockResponse(200, bomXml);
+      }
+      if (u.hostname === "spatial-gis.information.qld.gov.au") {
+        if (u.pathname.includes("StateDevelopmentAreas")) {
+          return makeStreamingMockResponse(200, sdaGeoJson);
+        }
+        if (u.pathname.includes("PriorityDevelopmentAreas")) {
+          return makeStreamingMockResponse(200, pdaGeoJson);
+        }
+      }
+      if (u.hostname === "nemweb.com.au" && u.pathname.endsWith("/DispatchIS_Reports/")) {
+        return makeStreamingMockResponse(200, '<a href="PUBLIC_DISPATCHIS_202612110700_0000000552135700.zip">new</a>');
+      }
+      if (u.hostname === "nemweb.com.au" && u.pathname.endsWith(".zip")) {
+        return makeStreamingMockResponse(200, nemZip);
+      }
+      return makeStreamingMockResponse(404, "not found");
+    },
+  });
+
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG, telemetryHandlers: handlers });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Live /api/globe/qld/transit (full + bbox filtered)
+    const transitFull = (await (await fetch(`${base}/api/globe/qld/transit`)).json()) as {
+      mode: string;
+      source: string;
+      totalLiveVehicles: number;
+      byMode: { rail: number; ferry: number; tram: number; bus: number };
+      items: readonly { mode: string }[];
+    };
+    assert.equal(transitFull.mode, "live");
+    assert.equal(transitFull.source, "translink-seq-gtfsrt");
+    assert.equal(transitFull.totalLiveVehicles, 4);
+    assert.deepEqual(transitFull.byMode, { rail: 1, ferry: 1, tram: 1, bus: 1 });
+    assert.equal(transitFull.items.length, 4);
+
+    const transitGc = (await (await fetch(`${base}/api/globe/qld/transit?bbox=153.3,-28.1,153.5,-27.9`)).json()) as {
+      totalLiveVehicles: number;
+      bbox: number[];
+      items: readonly { id: string }[];
+    };
+    assert.equal(transitGc.totalLiveVehicles, 1);
+    assert.deepEqual(transitGc.bbox, [153.3, -28.1, 153.5, -27.9]);
+    assert.equal(transitGc.items[0]?.id, "qld-transit:tram-gc");
+
+    // 2. Live /api/globe/qld/air-quality
+    const airRes = (await (await fetch(`${base}/api/globe/qld/air-quality`)).json()) as {
+      mode: string;
+      items: readonly { id: string; pm25: number }[];
+    };
+    assert.equal(airRes.mode, "live");
+    assert.equal(airRes.items.length, 1);
+    assert.equal(airRes.items[0]?.pm25, 5.5);
+
+    // 3. Live /api/globe/qld/emergencies
+    const emergRes = (await (await fetch(`${base}/api/globe/qld/emergencies`)).json()) as {
+      mode: string;
+      incidentCount: number;
+      warningCount: number;
+      items: readonly { qldCategory: string }[];
+    };
+    assert.equal(emergRes.mode, "live");
+    assert.equal(emergRes.incidentCount, 1);
+    assert.equal(emergRes.warningCount, 1);
+    assert.equal(emergRes.items.length, 2);
+
+    // 4. Live /api/globe/qld/planning (all + bbox filtered for Gladstone + type=pda)
+    const planAll = (await (await fetch(`${base}/api/globe/qld/planning`)).json()) as {
+      mode: string;
+      sdaCount: number;
+      pdaCount: number;
+      items: readonly { id: string; geometry: { type: string } }[];
+    };
+    assert.equal(planAll.mode, "live");
+    assert.equal(planAll.sdaCount, 1);
+    assert.equal(planAll.pdaCount, 1);
+    assert.equal(planAll.items.length, 2);
+
+    const planGladstone = (await (await fetch(`${base}/api/globe/qld/planning?bbox=151.0,-24.0,151.5,-23.5`)).json()) as {
+      sdaCount: number;
+      pdaCount: number;
+      items: readonly { id: string }[];
+    };
+    assert.equal(planGladstone.sdaCount, 1);
+    assert.equal(planGladstone.pdaCount, 0);
+    assert.equal(planGladstone.items[0]?.id, "qld-sda:1");
+
+    const planPda = (await (await fetch(`${base}/api/globe/qld/planning?type=pda`)).json()) as {
+      sdaCount: number;
+      pdaCount: number;
+      items: readonly { id: string }[];
+    };
+    assert.equal(planPda.sdaCount, 0);
+    assert.equal(planPda.pdaCount, 1);
+    assert.equal(planPda.items[0]?.id, "qld-pda:2");
+
+    // 5. Combined /api/globe/qld summary reusing all single-flight caches + QLD1 energy
+    const qldSum = (await (await fetch(`${base}/api/globe/qld`)).json()) as {
+      mode: string;
+      summary: {
+        qld1DemandMw: number;
+        qld1PriceAudMwh: number;
+        qniFlowMw: number;
+        terranoraFlowMw: number;
+        transitVehiclesLive: number;
+        airStationsLive: number;
+        activeIncidents: number;
+        activeWarnings: number;
+        planningZonesCount: number;
+      };
+      items: readonly { qldCategory: string }[];
+    };
+    assert.equal(qldSum.mode, "live");
+    assert.equal(qldSum.summary.qld1DemandMw, 6523.7);
+    assert.equal(qldSum.summary.qld1PriceAudMwh, 62.6);
+    assert.equal(qldSum.summary.qniFlowMw, 364.9);
+    assert.equal(qldSum.summary.terranoraFlowMw, 25.9);
+    assert.equal(qldSum.summary.transitVehiclesLive, 4);
+    assert.equal(qldSum.summary.airStationsLive, 1);
+    assert.equal(qldSum.summary.activeIncidents, 1);
+    assert.equal(qldSum.summary.activeWarnings, 1);
+    assert.equal(qldSum.summary.planningZonesCount, 2);
+    const categories = new Set(qldSum.items.map((i) => i.qldCategory));
+    for (const cat of ["energy", "transit", "air-quality", "emergency", "warning", "planning"]) {
+      assert.equal(categories.has(cat), true, `Combined /api/globe/qld missing category ${cat}`);
+    }
+
+    // 6. Stale-grace preservation on /api/globe/qld/transit after 15s TTL expires during upstream outage
+    nowMs += 20_000;
+    failUpstreams = true;
+    const staleTransit = (await (await fetch(`${base}/api/globe/qld/transit`)).json()) as {
+      mode: string;
+      fetchedAt: string;
+      staleReason: string | null;
+      totalLiveVehicles: number;
+    };
+    assert.equal(staleTransit.mode, "degraded");
+    assert.equal(staleTransit.fetchedAt, initialIso);
+    assert.ok(staleTransit.staleReason);
+    assert.equal(staleTransit.totalLiveVehicles, 4);
+
+    // 7. Partial outage on emergencies (BOM down, QFD up) after 120s TTL expires -> degraded with QFD live
+    failUpstreams = false;
+    failBomOnly = true;
+    nowMs += 130_000;
+    const partialEmerg = (await (await fetch(`${base}/api/globe/qld/emergencies`)).json()) as {
+      mode: string;
+      staleReason: string | null;
+      incidentCount: number;
+      warningCount: number;
+    };
+    assert.equal(partialEmerg.mode, "degraded");
+    assert.equal(partialEmerg.staleReason, "bom_qld_unavailable");
+    assert.equal(partialEmerg.incidentCount, 1);
+    assert.equal(partialEmerg.warningCount, 0);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+
+  // 8. Hanging TransLink upstream respects <= 2,500 ms timeout bound even when default timeoutMs is 8,000 ms
+  const hangingTransitHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+  });
+  const t0 = Date.now();
+  const hungTransit = await hangingTransitHandlers["qld/transit"](new URL("http://127.0.0.1/api/globe/qld/transit"));
+  const elapsed = Date.now() - t0;
+  assert.equal(hungTransit.mode, "reference");
+  assert.equal(hungTransit.staleReason, "translink_seq_unavailable");
+  assert.ok(elapsed < 3_200, `Expected <= 2500ms QLD transit timeout (with jitter margin), took ${elapsed}ms`);
+
+  // 9. Regression: ArcGIS HTTP 200 {"error": ...} or empty features must NOT poison the 1-hour planning cache as live
+  const arcgisErrHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async (input) => {
+      const u = new URL(input);
+      if (u.pathname.includes("StateDevelopmentAreas")) {
+        return makeStreamingMockResponse(200, JSON.stringify({ error: { code: 499, message: "Token Required" } }));
+      }
+      return makeStreamingMockResponse(200, pdaGeoJson);
+    },
+  });
+  const partialPlan = await arcgisErrHandlers["qld/planning"](new URL("http://127.0.0.1/api/globe/qld/planning"));
+  assert.equal(partialPlan.mode, "degraded");
+  assert.equal(partialPlan.staleReason, "spatial_qld_sda_unavailable");
+  assert.equal(partialPlan.sdaCount, 0);
+  assert.equal(partialPlan.pdaCount, 1);
+
+  const bothArcgisErrHandlers = createLiveTelemetryHandlers({
+    fetchImpl: async () =>
+      makeStreamingMockResponse(200, JSON.stringify({ error: { code: 500, message: "Upstream ArcGIS error" } })),
+  });
+  const refPlan = await bothArcgisErrHandlers["qld/planning"](new URL("http://127.0.0.1/api/globe/qld/planning"));
+  assert.equal(refPlan.mode, "reference");
+  assert.equal(refPlan.staleReason, "spatial_qld_unavailable");
+  assert.equal(refPlan.items.length, 0);
+});

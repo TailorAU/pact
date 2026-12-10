@@ -172,6 +172,16 @@ export interface FeatureSelectEvent {
   readonly elevationM: number | null;
 }
 
+export interface QldPublicFeedsConfig {
+  readonly transit?: boolean;
+  readonly airQuality?: boolean;
+  readonly emergencies?: boolean;
+  readonly planning?: boolean;
+  readonly energyQld1?: boolean;
+  /** Optional geographic bounding box [west, south, east, north] in degrees for transit/planning filtering. */
+  readonly bbox?: readonly [number, number, number, number];
+}
+
 export interface PublicFeedsConfig {
   readonly energy?: boolean;
   readonly flights?: boolean;
@@ -180,6 +190,8 @@ export interface PublicFeedsConfig {
   readonly weather?: boolean;
   readonly graph?: boolean;
   readonly truth?: boolean;
+  /** Enable all Queensland live public feeds (`true`) or individual QLD operational layers. */
+  readonly qld?: boolean | QldPublicFeedsConfig;
 }
 
 export type PactGlobeInitialBody = "system" | "earth" | "moon" | "mars";

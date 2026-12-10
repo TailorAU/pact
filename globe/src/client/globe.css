@@ -317,6 +317,28 @@ body {
   color: #ffedd5;
 }
 
+.pg-qld-pill-btn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(127, 29, 29, 0.36);
+  color: #fef3c7;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.pg-qld-pill-btn:hover:not(:disabled) {
+  background: rgba(153, 27, 27, 0.56);
+  border-color: #fbbf24;
+  color: #fffbeb;
+}
+
+.pg-qld-pill-btn[aria-pressed="true"],
+.pg-qld-pill-btn.pg-btn-active {
+  background: linear-gradient(135deg, rgba(153, 27, 27, 0.72), rgba(180, 83, 9, 0.58));
+  border-color: #fbbf24;
+  color: #fffbeb;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.28);
+}
+
 .pg-pill-divider {
   width: 1px;
   height: 20px;
@@ -853,6 +875,171 @@ body {
   background: var(--pg-panel-strong);
 }
 
+/* Queensland Live Operations Drawer */
+.pg-qld-drawer {
+  top: 64px;
+  bottom: 72px;
+  left: 12px;
+  width: min(358px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--pg-panel-strong);
+  border-color: rgba(245, 158, 11, 0.34);
+  z-index: 23;
+}
+
+.pg-qld-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pg-qld-preset-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.pg-qld-preset-btn {
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 11px;
+  justify-content: center;
+}
+
+.pg-qld-grid-bar {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  background: rgba(6, 20, 34, 0.78);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pg-qld-grid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pg-qld-grid-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.pg-qld-layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pg-qld-layer-btn {
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 10px;
+  justify-content: space-between;
+  text-align: left;
+  gap: 8px;
+}
+
+.pg-qld-layer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pg-qld-layer-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pg-qld-layer-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pg-qld-layer-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--pg-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pg-qld-layer-sub {
+  font-size: 10px;
+  color: var(--pg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pg-qld-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 2px 0;
+  font-size: 10px;
+  color: var(--pg-muted);
+}
+
+.pg-qld-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pg-qld-legend-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.pg-qld-warnings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pg-qld-warning-item {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  background: rgba(30, 20, 12, 0.56);
+  color: var(--pg-text);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: inherit;
+  font-size: 11px;
+}
+
+.pg-qld-warning-item:hover {
+  border-color: rgba(251, 191, 36, 0.72);
+  background: rgba(48, 28, 14, 0.75);
+}
+
+.pg-qld-attrib {
+  font-size: 10px;
+  color: var(--pg-muted);
+  line-height: 1.35;
+}
+
 .pg-date-popover {
   bottom: 96px;
   left: 12px;
@@ -1088,6 +1275,18 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
   .pg-solar-dock {
     display: none !important;
   }
+  .pg-qld-drawer {
+    top: 60px;
+    bottom: 60px;
+    width: min(340px, calc(100vw - 24px));
+  }
+}
+
+@media (max-height: 460px) and (min-width: 640px) {
+  .pg-qld-drawer {
+    top: 58px;
+    bottom: 58px;
+  }
 }
 
 /* Mobile viewport (< 640px, incl. 390x844) */
@@ -1159,6 +1358,15 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
     right: 8px;
     width: calc(100vw - 16px);
     max-height: min(310px, calc(100vh - 150px));
+  }
+
+  .pg-qld-drawer {
+    top: auto;
+    bottom: 64px;
+    left: 8px;
+    right: 8px;
+    width: calc(100vw - 16px);
+    max-height: min(360px, calc(100vh - 128px));
   }
 
   .pg-date-popover {

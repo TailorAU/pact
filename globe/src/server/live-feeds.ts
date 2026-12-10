@@ -15,9 +15,29 @@ import {
   type MaritimeRawFrame,
   type MaritimeSocketLike,
 } from "../slices/feeds/index.js";
+import {
+  buildQldEnergySnapshot,
+  decodeGtfsRtVehiclePositions,
+  filterPlanningZones,
+  parseBomQldWarningsRssXml,
+  parseQfdBushfireAtomXml,
+  parseQldDesiAirQualityXml,
+  parseQldPlanningGeoJson,
+  parseStrictBbox,
+  QLD_ATTRIBUTION,
+  QLD_FEED_LIMITS,
+  QLD_LICENSE,
+  selectPrioritizedTransitVehicles,
+  summarizePlanningZone,
+  type QldBbox,
+  type QldEmergencyItem,
+  type QldFeedEnvelope,
+  type QldPlanningZone,
+  type QldSummaryItem,
+} from "../slices/feeds/qld-live.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
 import { computeSolarSystemSnapshot, type SolarSpaceWeatherSummary } from "../slices/solar/index.js";
-import type { GlobeTelemetryFeedName } from "./app.js";
+import type { GlobeTelemetryFeedName, QldTelemetryFeedName } from "./app.js";
 
 export type FetchLike = (
   input: string,
@@ -42,6 +62,8 @@ export interface LiveTelemetryOptions {
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 const AVIATION_RACE_TIMEOUT_MS = 2_000;
 const SOLAR_WEATHER_TIMEOUT_MS = 2_500;
+const QLD_TRANSIT_TIMEOUT_MS = 2_500;
+const QLD_FEED_TIMEOUT_MS = 6_000;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_AIRCRAFT_ITEMS = 250;
@@ -60,6 +82,17 @@ const RAINVIEWER_MAPS_URL = "https://api.rainviewer.com/public/weather-maps.json
 const NOAA_SWPC_KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
 const NOAA_SWPC_PLASMA_URL = "https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind-1-hour.json";
 const NOAA_SWPC_XRAYS_URL = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json";
+const TRANSLINK_SEQ_VP_URL = "https://gtfsrt.api.translink.com.au/api/realtime/SEQ/VehiclePositions";
+const QLD_DESI_AIR_URL = "https://apps.des.qld.gov.au/air-quality/xml/feed.php";
+const QFD_BUSHFIRE_ATOM_URL =
+  "https://publiccontent-gis-psba-qld-gov-au.s3.amazonaws.com/content/Feeds/BushfireCurrentIncidents/bushfireAlert.xml";
+const BOM_QLD_WARNINGS_URL = "https://reg.bom.gov.au/fwo/IDZ00056.warnings_qld.xml";
+const SPATIAL_QLD_SDA_URL =
+  "https://spatial-gis.information.qld.gov.au/arcgis/rest/services/PlanningCadastre/StateDevelopmentAreas/MapServer/10/query?where=1%3D1&outFields=objectid,sda_name,gazdate,sdaareaha&outSR=4326&maxAllowableOffset=0.002&f=geojson";
+const SPATIAL_QLD_PDA_URL =
+  "https://spatial-gis.information.qld.gov.au/arcgis/rest/services/PlanningCadastre/PriorityDevelopmentAreas/MapServer/10/query?where=1%3D1&outFields=objectid,pda_name,gazetted_date,pda_status,lga_name&outSR=4326&maxAllowableOffset=0.002&f=geojson";
+const QLD_HTTP_USER_AGENT = "PACT-Globe/0.1 (+https://pact.tailor.au)";
+const MAX_QLD_SUMMARY_TRANSIT_HIGHLIGHTS = 40;
 // Real AEMO NEMWEB DispatchIS filenames carry 12-digit timestamps and 16-digit sequence numbers (allow 14..18).
 const NEMWEB_ZIP_RE = /PUBLIC_DISPATCHIS_(\d{12})_(\d{14,18})\.zip/g;
 const FLIGHT_ICAO_RE = /^[0-9a-f]{6}$/i;
@@ -174,6 +207,7 @@ async function fetchBoundedBuffer(
   maxBytes: number,
   timeoutMs: number,
   parentSignal: AbortSignal,
+  extraHeaders?: Record<string, string>,
 ): Promise<Uint8Array> {
   if (parentSignal.aborted) {
     throw new Error("Upstream fetch aborted before start");
@@ -190,7 +224,10 @@ async function fetchBoundedBuffer(
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
-      headers: { Accept: "application/json, application/zip, text/html;q=0.5" },
+      headers: {
+        Accept: "application/json, application/zip, text/html;q=0.5",
+        ...extraHeaders,
+      },
     });
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {});
@@ -786,6 +823,40 @@ function buildReferenceSpaceWeather(fetchedAt: string): SolarSpaceWeatherSummary
   };
 }
 
+export type LiveTelemetryHandlers = Record<
+  GlobeTelemetryFeedName,
+  (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>
+> &
+  Record<
+    QldTelemetryFeedName,
+    (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>
+  >;
+
+async function runQldWithClientAbort<T>(
+  signal: AbortSignal | undefined,
+  work: () => Promise<QldFeedEnvelope<T>>,
+  onAbort: () => QldFeedEnvelope<T>,
+): Promise<QldFeedEnvelope<T>> {
+  if (!signal) {
+    return work();
+  }
+  if (signal.aborted) {
+    return onAbort();
+  }
+  let onAbortEvent: (() => void) | null = null;
+  const abortRace = new Promise<QldFeedEnvelope<T>>((resolve) => {
+    onAbortEvent = () => resolve(onAbort());
+    signal.addEventListener("abort", onAbortEvent, { once: true });
+  });
+  try {
+    return await Promise.race([work(), abortRace]);
+  } finally {
+    if (onAbortEvent) {
+      signal.removeEventListener("abort", onAbortEvent);
+    }
+  }
+}
+
 /**
  * Builds bounded, stale-grace-cached live public telemetry route handlers for /api/globe/*
  * reusing Stage 5 feeds slice adapters, PKZIP/stream guards, NER Clause 3.9.3 parser, and orbit guards.
@@ -794,7 +865,7 @@ function buildReferenceSpaceWeather(fetchedAt: string): SolarSpaceWeatherSummary
  */
 export function createLiveTelemetryHandlers(
   options: LiveTelemetryOptions = {},
-): Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>> {
+): LiveTelemetryHandlers {
   const fetchImpl = options.fetchImpl ?? defaultFetch();
   const timeoutMs =
     typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
@@ -802,6 +873,8 @@ export function createLiveTelemetryHandlers(
       : DEFAULT_FETCH_TIMEOUT_MS;
   const aviationTimeoutMs = Math.min(timeoutMs, AVIATION_RACE_TIMEOUT_MS);
   const solarTimeoutMs = Math.min(timeoutMs, SOLAR_WEATHER_TIMEOUT_MS);
+  const qldTransitTimeoutMs = Math.min(timeoutMs, QLD_TRANSIT_TIMEOUT_MS);
+  const qldFeedTimeoutMs = Math.min(timeoutMs, QLD_FEED_TIMEOUT_MS);
   const rawNow = options.now ?? (() => Date.now());
   const safeNowMs = (): number => {
     const value = rawNow();
@@ -828,6 +901,552 @@ export function createLiveTelemetryHandlers(
     { namespace: "solar", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
     safeNowMs,
   );
+  const qldTransitCache = createStaleGraceCache(
+    { namespace: "qld-transit", maxEntries: 4, maxBytes: 4 * 1024 * 1024, ttlMs: 15_000, staleGraceMs: 120_000 },
+    safeNowMs,
+  );
+  const qldAirCache = createStaleGraceCache(
+    { namespace: "qld-air", maxEntries: 4, maxBytes: 1 * 1024 * 1024, ttlMs: 300_000, staleGraceMs: 1_800_000 },
+    safeNowMs,
+  );
+  const qldEmergenciesCache = createStaleGraceCache(
+    { namespace: "qld-emergencies", maxEntries: 4, maxBytes: 1 * 1024 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const qldPlanningCache = createStaleGraceCache(
+    { namespace: "qld-planning", maxEntries: 4, maxBytes: 4 * 1024 * 1024, ttlMs: 3_600_000, staleGraceMs: 86_400_000 },
+    safeNowMs,
+  );
+
+  const loadNemEnergyDispatch = () =>
+    energyCache.getOrLoad("nem-latest", async () => {
+      // Shared wall-clock budget across both sequential AEMO NEMWEB requests; detached from per-client disconnect.
+      const sharedController = new AbortController();
+      const deadlineMs = safeNowMs() + timeoutMs;
+      const listingBytes = await fetchBoundedBuffer(
+        fetchImpl,
+        NEMWEB_DIR_URL,
+        MAX_JSON_STREAM_BYTES,
+        timeoutMs,
+        sharedController.signal,
+      );
+      const listingHtml = Buffer.from(listingBytes).toString("utf8");
+      const latestFilename = selectLatestNemwebDispatchZip(listingHtml);
+      if (!latestFilename) {
+        throw new Error("No DispatchIS ZIP found in AEMO NEMWEB listing");
+      }
+      const remainingMs = deadlineMs - safeNowMs();
+      if (remainingMs <= 0) {
+        throw new Error(`AEMO NEMWEB timeout budget exhausted (${timeoutMs} ms)`);
+      }
+      const zipUrl = `${NEMWEB_DIR_URL}${latestFilename}`;
+      const zipBytes = await fetchBoundedBuffer(
+        fetchImpl,
+        zipUrl,
+        MAX_ZIP_STREAM_BYTES,
+        remainingMs,
+        sharedController.signal,
+      );
+      const csvText = extractBoundedPkzipCsv(zipBytes, {
+        maxOutputBytes: MAX_ZIP_STREAM_BYTES,
+        allowedSuffix: ".csv",
+      });
+      const dispatch = parseEnergyDispatchNer393(csvText);
+      if (dispatch.regions.length === 0) {
+        throw new Error("Empty DispatchIS region table");
+      }
+      return {
+        filename: latestFilename,
+        regions: dispatch.regions,
+        interconnectors: dispatch.interconnectors,
+        fetchedAtMs: safeNowMs(),
+      };
+    });
+
+  const loadQldTransitSnapshot = () =>
+    qldTransitCache.getOrLoad("seq-vehicle-positions", async () => {
+      const sharedController = new AbortController();
+      const bytes = await fetchBoundedBuffer(
+        fetchImpl,
+        TRANSLINK_SEQ_VP_URL,
+        QLD_FEED_LIMITS.maxProtobufBytes,
+        qldTransitTimeoutMs,
+        sharedController.signal,
+        { Accept: "application/x-protobuf, application/octet-stream, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+      );
+      const vehicles = decodeGtfsRtVehiclePositions(bytes);
+      return {
+        vehicles,
+        fetchedAtMs: safeNowMs(),
+      };
+    });
+
+  const loadQldAirSnapshot = () =>
+    qldAirCache.getOrLoad("desi-air-quality", async () => {
+      const sharedController = new AbortController();
+      const bytes = await fetchBoundedBuffer(
+        fetchImpl,
+        QLD_DESI_AIR_URL,
+        QLD_FEED_LIMITS.maxXmlBytes,
+        qldFeedTimeoutMs,
+        sharedController.signal,
+        { Accept: "application/xml, text/xml, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+      );
+      const xmlText = Buffer.from(bytes).toString("utf8");
+      const stations = parseQldDesiAirQualityXml(xmlText);
+      if (stations.length === 0) {
+        throw new Error("Empty QLD DESI air quality station feed");
+      }
+      return {
+        stations,
+        fetchedAtMs: safeNowMs(),
+      };
+    });
+
+  const loadQldEmergenciesSnapshot = () =>
+    qldEmergenciesCache.getOrLoad("qfd-bom-qld", async () => {
+      const sharedController = new AbortController();
+      const qldXmlHeaders = { Accept: "application/xml, text/xml, */*", "User-Agent": QLD_HTTP_USER_AGENT };
+      const [qfdRes, bomRes] = await Promise.allSettled([
+        fetchBoundedBuffer(
+          fetchImpl,
+          QFD_BUSHFIRE_ATOM_URL,
+          QLD_FEED_LIMITS.maxXmlBytes,
+          qldFeedTimeoutMs,
+          sharedController.signal,
+          qldXmlHeaders,
+        ).then((b) => parseQfdBushfireAtomXml(Buffer.from(b).toString("utf8"))),
+        fetchBoundedBuffer(
+          fetchImpl,
+          BOM_QLD_WARNINGS_URL,
+          QLD_FEED_LIMITS.maxXmlBytes,
+          qldFeedTimeoutMs,
+          sharedController.signal,
+          qldXmlHeaders,
+        ).then((b) => parseBomQldWarningsRssXml(Buffer.from(b).toString("utf8"))),
+      ]);
+
+      const qfdOk = qfdRes.status === "fulfilled";
+      const bomOk = bomRes.status === "fulfilled";
+      if (!qfdOk && !bomOk) {
+        throw new Error("QFD bushfire alerts and BOM QLD warnings both unavailable");
+      }
+      const incidents: readonly QldEmergencyItem[] = qfdOk ? qfdRes.value : [];
+      const warnings: readonly QldEmergencyItem[] = bomOk ? bomRes.value : [];
+      let partialStaleReason: string | null = null;
+      let source = "qfd-bom-qld";
+      if (!qfdOk) {
+        partialStaleReason = "qfd_alerts_unavailable";
+        source = "bom-qld-warnings";
+      } else if (!bomOk) {
+        partialStaleReason = "bom_qld_unavailable";
+        source = "qfd-bushfire-alerts";
+      }
+
+      return {
+        source,
+        partialStaleReason,
+        incidentCount: incidents.length,
+        warningCount: warnings.length,
+        items: [...incidents, ...warnings].slice(0, QLD_FEED_LIMITS.maxEmergencyItems),
+        fetchedAtMs: safeNowMs(),
+      };
+    });
+
+  const loadQldPlanningSnapshot = () =>
+    qldPlanningCache.getOrLoad("spatial-qld-sda-pda", async () => {
+      const sharedController = new AbortController();
+      const jsonHeaders = { Accept: "application/geo+json, application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT };
+      const [sdaRes, pdaRes] = await Promise.allSettled([
+        fetchBoundedBuffer(
+          fetchImpl,
+          SPATIAL_QLD_SDA_URL,
+          MAX_JSON_STREAM_BYTES,
+          qldFeedTimeoutMs,
+          sharedController.signal,
+          jsonHeaders,
+        ).then((b) => parseQldPlanningGeoJson(JSON.parse(Buffer.from(b).toString("utf8")) as unknown, "SDA")),
+        fetchBoundedBuffer(
+          fetchImpl,
+          SPATIAL_QLD_PDA_URL,
+          MAX_JSON_STREAM_BYTES,
+          qldFeedTimeoutMs,
+          sharedController.signal,
+          jsonHeaders,
+        ).then((b) => parseQldPlanningGeoJson(JSON.parse(Buffer.from(b).toString("utf8")) as unknown, "PDA")),
+      ]);
+
+      const sdaOk = sdaRes.status === "fulfilled";
+      const pdaOk = pdaRes.status === "fulfilled";
+      if (!sdaOk && !pdaOk) {
+        throw new Error("Spatial Information Queensland SDA and PDA services both unavailable");
+      }
+      const sdas: readonly QldPlanningZone[] = sdaOk ? sdaRes.value : [];
+      const pdas: readonly QldPlanningZone[] = pdaOk ? pdaRes.value : [];
+      let partialStaleReason: string | null = null;
+      let source = "spatial-qld-sda-pda";
+      if (!sdaOk) {
+        partialStaleReason = "spatial_qld_sda_unavailable";
+        source = "spatial-qld-pda";
+      } else if (!pdaOk) {
+        partialStaleReason = "spatial_qld_pda_unavailable";
+        source = "spatial-qld-sda";
+      }
+
+      return {
+        source,
+        partialStaleReason,
+        zones: [...sdas, ...pdas].slice(0, QLD_FEED_LIMITS.maxPlanningZones),
+        fetchedAtMs: safeNowMs(),
+      };
+    });
+
+  const handleQldTransit = async (
+    url: URL,
+    reqSignal?: AbortSignal,
+  ): Promise<QldFeedEnvelope<unknown>> => {
+    const bbox: QldBbox | null = parseStrictBbox(url.searchParams.get("bbox"));
+    return runQldWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await loadQldTransitSnapshot();
+          const selected = selectPrioritizedTransitVehicles(cached.value.vehicles, {
+            bbox,
+            limit: QLD_FEED_LIMITS.maxTransitItems,
+          });
+          return {
+            mode: cached.mode,
+            source: "translink-seq-gtfsrt",
+            fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+            staleReason: cached.mode === "degraded" ? (cached.staleReason ?? "stale_cache") : null,
+            attribution: QLD_ATTRIBUTION.transit,
+            license: QLD_LICENSE.ccByQld,
+            bbox,
+            totalLiveVehicles: selected.totalLiveVehicles,
+            byMode: selected.byMode,
+            items: selected.items,
+          };
+        } catch {
+          return {
+            mode: "reference",
+            source: "pact-globe-reference:qld/transit",
+            fetchedAt: safeIsoTimestamp(safeNowMs()),
+            staleReason: "translink_seq_unavailable",
+            attribution: QLD_ATTRIBUTION.transit,
+            license: QLD_LICENSE.ccByQld,
+            bbox,
+            totalLiveVehicles: 0,
+            byMode: { rail: 0, ferry: 0, tram: 0, bus: 0 },
+            items: [],
+          };
+        }
+      },
+      () => ({
+        mode: "reference",
+        source: "pact-globe-reference:qld/transit",
+        fetchedAt: safeIsoTimestamp(safeNowMs()),
+        staleReason: "request aborted",
+        attribution: QLD_ATTRIBUTION.transit,
+        license: QLD_LICENSE.ccByQld,
+        bbox,
+        totalLiveVehicles: 0,
+        byMode: { rail: 0, ferry: 0, tram: 0, bus: 0 },
+        items: [],
+      }),
+    );
+  };
+
+  const handleQldAirQuality = async (
+    _url: URL,
+    reqSignal?: AbortSignal,
+  ): Promise<QldFeedEnvelope<unknown>> =>
+    runQldWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await loadQldAirSnapshot();
+          return {
+            mode: cached.mode,
+            source: "qld-desi-air-quality",
+            fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+            staleReason: cached.mode === "degraded" ? (cached.staleReason ?? "stale_cache") : null,
+            attribution: QLD_ATTRIBUTION.airQuality,
+            license: QLD_LICENSE.ccByQld,
+            items: cached.value.stations,
+          };
+        } catch {
+          return {
+            mode: "reference",
+            source: "pact-globe-reference:qld/air-quality",
+            fetchedAt: safeIsoTimestamp(safeNowMs()),
+            staleReason: "qld_desi_unavailable",
+            attribution: QLD_ATTRIBUTION.airQuality,
+            license: QLD_LICENSE.ccByQld,
+            items: [],
+          };
+        }
+      },
+      () => ({
+        mode: "reference",
+        source: "pact-globe-reference:qld/air-quality",
+        fetchedAt: safeIsoTimestamp(safeNowMs()),
+        staleReason: "request aborted",
+        attribution: QLD_ATTRIBUTION.airQuality,
+        license: QLD_LICENSE.ccByQld,
+        items: [],
+      }),
+    );
+
+  const handleQldEmergencies = async (
+    _url: URL,
+    reqSignal?: AbortSignal,
+  ): Promise<QldFeedEnvelope<unknown>> =>
+    runQldWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await loadQldEmergenciesSnapshot();
+          const isDegraded = cached.mode === "degraded" || cached.value.partialStaleReason !== null;
+          const staleReason =
+            cached.mode === "degraded"
+              ? (cached.staleReason ?? cached.value.partialStaleReason ?? "stale_cache")
+              : cached.value.partialStaleReason;
+          return {
+            mode: isDegraded ? "degraded" : "live",
+            source: cached.value.source,
+            fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+            staleReason,
+            attribution: QLD_ATTRIBUTION.emergencies,
+            license: QLD_LICENSE.emergencies,
+            incidentCount: cached.value.incidentCount,
+            warningCount: cached.value.warningCount,
+            items: cached.value.items,
+          };
+        } catch {
+          return {
+            mode: "reference",
+            source: "pact-globe-reference:qld/emergencies",
+            fetchedAt: safeIsoTimestamp(safeNowMs()),
+            staleReason: "qfd_bom_unavailable",
+            attribution: QLD_ATTRIBUTION.emergencies,
+            license: QLD_LICENSE.emergencies,
+            incidentCount: 0,
+            warningCount: 0,
+            items: [],
+          };
+        }
+      },
+      () => ({
+        mode: "reference",
+        source: "pact-globe-reference:qld/emergencies",
+        fetchedAt: safeIsoTimestamp(safeNowMs()),
+        staleReason: "request aborted",
+        attribution: QLD_ATTRIBUTION.emergencies,
+        license: QLD_LICENSE.emergencies,
+        incidentCount: 0,
+        warningCount: 0,
+        items: [],
+      }),
+    );
+
+  const handleQldPlanning = async (
+    url: URL,
+    reqSignal?: AbortSignal,
+  ): Promise<QldFeedEnvelope<unknown>> => {
+    const bbox: QldBbox | null = parseStrictBbox(url.searchParams.get("bbox"));
+    const rawType = url.searchParams.get("type")?.trim().toLowerCase() ?? null;
+    const zoneType: "SDA" | "PDA" | null = rawType === "sda" ? "SDA" : rawType === "pda" ? "PDA" : null;
+    return runQldWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await loadQldPlanningSnapshot();
+          const filtered = filterPlanningZones(cached.value.zones, { bbox, zoneType });
+          let sdaCount = 0;
+          let pdaCount = 0;
+          for (const z of filtered) {
+            if (z.zoneType === "SDA") sdaCount += 1;
+            else pdaCount += 1;
+          }
+          const isDegraded = cached.mode === "degraded" || cached.value.partialStaleReason !== null;
+          const staleReason =
+            cached.mode === "degraded"
+              ? (cached.staleReason ?? cached.value.partialStaleReason ?? "stale_cache")
+              : cached.value.partialStaleReason;
+          return {
+            mode: isDegraded ? "degraded" : "live",
+            source: cached.value.source,
+            fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+            staleReason,
+            attribution: QLD_ATTRIBUTION.planning,
+            license: QLD_LICENSE.ccByQld,
+            bbox,
+            sdaCount,
+            pdaCount,
+            items: filtered,
+          };
+        } catch {
+          return {
+            mode: "reference",
+            source: "pact-globe-reference:qld/planning",
+            fetchedAt: safeIsoTimestamp(safeNowMs()),
+            staleReason: "spatial_qld_unavailable",
+            attribution: QLD_ATTRIBUTION.planning,
+            license: QLD_LICENSE.ccByQld,
+            bbox,
+            sdaCount: 0,
+            pdaCount: 0,
+            items: [],
+          };
+        }
+      },
+      () => ({
+        mode: "reference",
+        source: "pact-globe-reference:qld/planning",
+        fetchedAt: safeIsoTimestamp(safeNowMs()),
+        staleReason: "request aborted",
+        attribution: QLD_ATTRIBUTION.planning,
+        license: QLD_LICENSE.ccByQld,
+        bbox,
+        sdaCount: 0,
+        pdaCount: 0,
+        items: [],
+      }),
+    );
+  };
+
+  const handleQldSummary = async (
+    _url: URL,
+    reqSignal?: AbortSignal,
+  ): Promise<QldFeedEnvelope<unknown>> =>
+    runQldWithClientAbort(
+      reqSignal,
+      async () => {
+        const [energyRes, transitRes, airRes, emergRes, planRes] = await Promise.allSettled([
+          loadNemEnergyDispatch(),
+          loadQldTransitSnapshot(),
+          loadQldAirSnapshot(),
+          loadQldEmergenciesSnapshot(),
+          loadQldPlanningSnapshot(),
+        ]);
+
+        const energyCached = energyRes.status === "fulfilled" ? energyRes.value : null;
+        const transitCached = transitRes.status === "fulfilled" ? transitRes.value : null;
+        const airCached = airRes.status === "fulfilled" ? airRes.value : null;
+        const emergCached = emergRes.status === "fulfilled" ? emergRes.value : null;
+        const planCached = planRes.status === "fulfilled" ? planRes.value : null;
+
+        const energySnap = buildQldEnergySnapshot(
+          energyCached?.value.regions ?? [],
+          energyCached?.value.interconnectors ?? [],
+        );
+        const transitSelection = transitCached
+          ? selectPrioritizedTransitVehicles(transitCached.value.vehicles, {
+              limit: MAX_QLD_SUMMARY_TRANSIT_HIGHLIGHTS,
+            })
+          : { totalLiveVehicles: 0, byMode: { rail: 0, ferry: 0, tram: 0, bus: 0 }, items: [] };
+        const airStations = airCached ? airCached.value.stations : [];
+        const emergencyItems = emergCached ? emergCached.value.items : [];
+        const planningZones = planCached ? planCached.value.zones : [];
+
+        const missing: string[] = [];
+        let liveCount = 0;
+        let degradedCount = 0;
+
+        const recordStatus = (
+          name: string,
+          cached: { readonly mode: "live" | "degraded" } | null,
+          partialReason: string | null = null,
+        ): void => {
+          if (!cached) {
+            missing.push(name);
+            return;
+          }
+          if (cached.mode === "degraded" || partialReason !== null) {
+            degradedCount += 1;
+            missing.push(partialReason ?? `${name}_stale`);
+          } else {
+            liveCount += 1;
+          }
+        };
+
+        recordStatus("energy", energyCached);
+        recordStatus("transit", transitCached);
+        recordStatus("air", airCached);
+        recordStatus("emergencies", emergCached, emergCached?.value.partialStaleReason ?? null);
+        recordStatus("planning", planCached, planCached?.value.partialStaleReason ?? null);
+
+        let mode: "live" | "degraded" | "reference";
+        if (liveCount === 5) {
+          mode = "live";
+        } else if (liveCount > 0 || degradedCount > 0) {
+          mode = "degraded";
+        } else {
+          mode = "reference";
+        }
+
+        const timestamps = [
+          energyCached?.value.fetchedAtMs,
+          transitCached?.value.fetchedAtMs,
+          airCached?.value.fetchedAtMs,
+          emergCached?.value.fetchedAtMs,
+          planCached?.value.fetchedAtMs,
+        ].filter((t): t is number => typeof t === "number" && Number.isFinite(t));
+        const newestMs = timestamps.length > 0 ? Math.max(...timestamps) : safeNowMs();
+
+        const items: QldSummaryItem[] = [
+          ...energySnap.markers,
+          ...transitSelection.items,
+          ...airStations,
+          ...emergencyItems,
+          ...planningZones.map(summarizePlanningZone),
+        ];
+
+        return {
+          mode,
+          source: mode === "reference" ? "pact-globe-reference:qld" : "qld-open-data-live",
+          fetchedAt: safeIsoTimestamp(newestMs),
+          staleReason: mode === "live" ? null : `qld_partial_${missing.join("_")}`.slice(0, 256),
+          attribution: QLD_ATTRIBUTION.summary,
+          license: QLD_LICENSE.summary,
+          summary: {
+            qld1DemandMw: energySnap.qld1DemandMw,
+            qld1PriceAudMwh: energySnap.qld1PriceAudMwh,
+            qniFlowMw: energySnap.qniFlowMw,
+            terranoraFlowMw: energySnap.terranoraFlowMw,
+            transitVehiclesLive: transitSelection.totalLiveVehicles,
+            transitByMode: transitSelection.byMode,
+            airStationsLive: airStations.length,
+            activeIncidents: emergCached?.value.incidentCount ?? 0,
+            activeWarnings: emergCached?.value.warningCount ?? 0,
+            planningZonesCount: planningZones.length,
+          },
+          items,
+        };
+      },
+      () => ({
+        mode: "reference",
+        source: "pact-globe-reference:qld",
+        fetchedAt: safeIsoTimestamp(safeNowMs()),
+        staleReason: "request aborted",
+        attribution: QLD_ATTRIBUTION.summary,
+        license: QLD_LICENSE.summary,
+        summary: {
+          qld1DemandMw: null,
+          qld1PriceAudMwh: null,
+          qniFlowMw: null,
+          terranoraFlowMw: null,
+          transitVehiclesLive: 0,
+          transitByMode: { rail: 0, ferry: 0, tram: 0, bus: 0 },
+          airStationsLive: 0,
+          activeIncidents: 0,
+          activeWarnings: 0,
+          planningZonesCount: 0,
+        },
+        items: [],
+      }),
+    );
 
   return {
     flights: async (url, reqSignal) => {
@@ -899,49 +1518,7 @@ export function createLiveTelemetryHandlers(
         {
           adapterId: "pact-globe:energy",
           fetch: async () => {
-            const cached = await energyCache.getOrLoad("nem-latest", async () => {
-              // Shared wall-clock budget across both sequential AEMO NEMWEB requests; detached from per-client disconnect.
-              const sharedController = new AbortController();
-              const deadlineMs = safeNowMs() + timeoutMs;
-              const listingBytes = await fetchBoundedBuffer(
-                fetchImpl,
-                NEMWEB_DIR_URL,
-                MAX_JSON_STREAM_BYTES,
-                timeoutMs,
-                sharedController.signal,
-              );
-              const listingHtml = Buffer.from(listingBytes).toString("utf8");
-              const latestFilename = selectLatestNemwebDispatchZip(listingHtml);
-              if (!latestFilename) {
-                throw new Error("No DispatchIS ZIP found in AEMO NEMWEB listing");
-              }
-              const remainingMs = deadlineMs - safeNowMs();
-              if (remainingMs <= 0) {
-                throw new Error(`AEMO NEMWEB timeout budget exhausted (${timeoutMs} ms)`);
-              }
-              const zipUrl = `${NEMWEB_DIR_URL}${latestFilename}`;
-              const zipBytes = await fetchBoundedBuffer(
-                fetchImpl,
-                zipUrl,
-                MAX_ZIP_STREAM_BYTES,
-                remainingMs,
-                sharedController.signal,
-              );
-              const csvText = extractBoundedPkzipCsv(zipBytes, {
-                maxOutputBytes: MAX_ZIP_STREAM_BYTES,
-                allowedSuffix: ".csv",
-              });
-              const dispatch = parseEnergyDispatchNer393(csvText);
-              if (dispatch.regions.length === 0) {
-                throw new Error("Empty DispatchIS region table");
-              }
-              return {
-                filename: latestFilename,
-                regions: dispatch.regions,
-                interconnectors: dispatch.interconnectors,
-                fetchedAtMs: safeNowMs(),
-              };
-            });
+            const cached = await loadNemEnergyDispatch();
 
             return {
               mode: cached.mode,
@@ -1328,5 +1905,11 @@ export function createLiveTelemetryHandlers(
         effectiveSignal,
       );
     },
+
+    qld: handleQldSummary,
+    "qld/transit": handleQldTransit,
+    "qld/air-quality": handleQldAirQuality,
+    "qld/emergencies": handleQldEmergencies,
+    "qld/planning": handleQldPlanning,
   };
 }

@@ -9,6 +9,7 @@ import {
   classifyRouteSecurityTier,
   createGlobeServer,
   GLOBE_TELEMETRY_FEEDS,
+  QLD_TELEMETRY_FEEDS,
 } from "../../src/server/app.js";
 import {
   DEFAULT_IMAGERY_ORIGINS,
@@ -531,12 +532,18 @@ test("Public read-only CORS: wildcard ACAO emitted strictly on public GET/HEAD A
 
     // Read-only public endpoints MUST emit Access-Control-Allow-Origin: * and omit Vary: Origin
     for (const corsRoute of [
+      "/api/globe/catalog",
       "/api/globe/graph",
       "/api/globe/energy",
       "/api/globe/flights",
       "/api/globe/solar",
       "/api/globe/weather",
       "/api/globe/earth-events",
+      "/api/globe/qld",
+      "/api/globe/qld/transit",
+      "/api/globe/qld/air-quality",
+      "/api/globe/qld/emergencies",
+      "/api/globe/qld/planning",
       "/api/v1/pact/truth",
       "/assets/globe.css",
       "/assets/pact-globe-sdk.js",
@@ -598,5 +605,75 @@ test("Public read-only CORS: wildcard ACAO emitted strictly on public GET/HEAD A
     for (const tempFile of createdTempFiles) {
       fs.rmSync(tempFile, { force: true });
     }
+  }
+});
+
+test("QLD routes and /api/globe/catalog enforce strict query validation, public CORS, nosniff, and safe fallbacks", async () => {
+  const server = createGlobeServer({
+    securityConfig: STAGE4_CSP_TEST_CONFIG,
+    telemetryHandlers: {
+      "qld/air-quality": async () => {
+        throw new Error("simulated desi outage");
+      },
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. /api/globe/catalog discovery payload
+    const catRes = await fetch(`${base}/api/globe/catalog`);
+    assert.equal(catRes.status, 200);
+    assert.equal(catRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(catRes.headers.get("x-content-type-options"), "nosniff");
+    const catalog = (await catRes.json()) as {
+      surface: string;
+      schemaVersion: string;
+      sdk: { moduleUrl: string; stylesheetUrl: string; embedUrl: string };
+      feeds: readonly { id: string; path: string; queryParams: readonly string[]; attribution: string; license: string }[];
+    };
+    assert.equal(catalog.surface, "PACT Globe (4D)");
+    assert.equal(catalog.schemaVersion, "1.0");
+    assert.equal(catalog.sdk.moduleUrl, "/assets/pact-globe-sdk.js");
+    const paths = new Set(catalog.feeds.map((f) => f.path));
+    for (const qldFeed of QLD_TELEMETRY_FEEDS) {
+      assert.equal(paths.has(`/api/globe/${qldFeed}`), true, `Catalog missing /api/globe/${qldFeed}`);
+    }
+    assert.equal(paths.has("/api/v1/pact/truth"), true);
+    const transitMeta = catalog.feeds.find((f) => f.path === "/api/globe/qld/transit");
+    assert.ok(transitMeta?.queryParams.includes("bbox"));
+    assert.ok((transitMeta?.license ?? "").includes("CC BY 4.0"));
+
+    // Duplicate query params rejected on catalog & QLD routes
+    assert.equal((await fetch(`${base}/api/globe/catalog?a=1&a=2`)).status, 400);
+    assert.equal((await fetch(`${base}/api/globe/qld/transit?bbox=152,-28,154,-27&bbox=150,-28,151,-27`)).status, 400);
+
+    // 2. Strict bbox and type validation on /api/globe/qld/transit and /api/globe/qld/planning
+    const badBboxTransit = await fetch(`${base}/api/globe/qld/transit?bbox=153,-27,152,-26`);
+    assert.equal(badBboxTransit.status, 400);
+    assert.equal(badBboxTransit.headers.get("access-control-allow-origin"), "*");
+    const badBboxPlan = await fetch(`${base}/api/globe/qld/planning?bbox=not-a-bbox`);
+    assert.equal(badBboxPlan.status, 400);
+    const badTypePlan = await fetch(`${base}/api/globe/qld/planning?type=invalid`);
+    assert.equal(badTypePlan.status, 400);
+
+    // Valid bbox/type passes with reference fallback when handler omitted
+    const okPlan = await fetch(`${base}/api/globe/qld/planning?bbox=152.5,-28.0,153.5,-27.0&type=sda`);
+    assert.equal(okPlan.status, 200);
+    const okPlanJson = (await okPlan.json()) as { mode: string; bbox: number[]; attribution: string; license: string };
+    assert.equal(okPlanJson.mode, "reference");
+    assert.deepEqual(okPlanJson.bbox, [152.5, -28, 153.5, -27]);
+    assert.ok(okPlanJson.license.includes("CC BY 4.0"));
+
+    // Handler exception degrades cleanly to 200 degraded (never 500)
+    const degAir = await fetch(`${base}/api/globe/qld/air-quality`);
+    assert.equal(degAir.status, 200);
+    const degAirJson = (await degAir.json()) as { mode: string; staleReason: string | null; attribution: string };
+    assert.equal(degAirJson.mode, "degraded");
+    assert.equal(degAirJson.staleReason, "upstream_unavailable");
+    assert.ok(degAirJson.attribution.includes("DESI"));
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });

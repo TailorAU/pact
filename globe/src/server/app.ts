@@ -6,6 +6,15 @@ import type { PublicTruthItem } from "../ports/pact-client.js";
 import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../ports/security-policy.js";
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
 import {
+  parseStrictBbox,
+  QLD_ATTRIBUTION,
+  QLD_LICENSE,
+  type QldBbox,
+  type QldFeedEnvelope,
+  type QldOperationalSummary,
+  type QldTransitModeCounts,
+} from "../slices/feeds/qld-live.js";
+import {
   filterEpistemicSnapshot,
   getNeutralStackTerminology,
   parseEffectiveTimestampMs,
@@ -38,16 +47,54 @@ export const GLOBE_TELEMETRY_FEEDS = [
 
 export type GlobeTelemetryFeedName = (typeof GLOBE_TELEMETRY_FEEDS)[number];
 
+export const QLD_TELEMETRY_FEEDS = [
+  "qld",
+  "qld/transit",
+  "qld/air-quality",
+  "qld/emergencies",
+  "qld/planning",
+] as const;
+
+export type QldTelemetryFeedName = (typeof QLD_TELEMETRY_FEEDS)[number];
+
+export interface GlobeCatalogFeedEntry {
+  readonly id: string;
+  readonly path: string;
+  readonly method: "GET";
+  readonly group: "qld-live" | "global-live" | "epistemic-truth";
+  readonly description: string;
+  readonly queryParams: readonly string[];
+  readonly ttlSeconds: number | null;
+  readonly attribution: string;
+  readonly license: string;
+  readonly cors: "*";
+}
+
+export interface GlobeCatalogResponse {
+  readonly surface: "PACT Globe (4D)";
+  readonly schemaVersion: "1.0";
+  readonly generatedAt: string;
+  readonly sdk: {
+    readonly moduleUrl: "/assets/pact-globe-sdk.js";
+    readonly stylesheetUrl: "/assets/globe.css";
+    readonly embedUrl: "/globe/embed";
+  };
+  readonly feeds: readonly GlobeCatalogFeedEntry[];
+}
+
 const GLOBE_FEED_ALIASES: ReadonlyMap<string, GlobeTelemetryFeedName> = new Map([
   ["vessels", "maritime"],
   ["earth", "earth-events"],
 ]);
 
+export type GlobeTelemetryHandlersMap = Partial<
+  Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>> &
+    Record<QldTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>>
+>;
+
 export interface GlobeServerOptions {
   readonly securityConfig: SecurityPolicyConfig;
-  readonly telemetryHandlers?: Partial<
-    Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>>
-  >;
+  readonly telemetryHandlers?: GlobeTelemetryHandlersMap;
 }
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
@@ -59,6 +106,219 @@ const MAX_JSON_BODY_BYTES = 64 * 1024;
 const CITATION_PREFIX = "/api/v1/pact/citations/";
 const GLOBE_FEED_PREFIX = "/api/globe/";
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
+const QLD_FEED_SET: ReadonlySet<string> = new Set(QLD_TELEMETRY_FEEDS);
+
+export function buildGlobeCatalog(generatedAt = new Date().toISOString()): GlobeCatalogResponse {
+  return {
+    surface: "PACT Globe (4D)",
+    schemaVersion: "1.0",
+    generatedAt,
+    sdk: {
+      moduleUrl: "/assets/pact-globe-sdk.js",
+      stylesheetUrl: "/assets/globe.css",
+      embedUrl: "/globe/embed",
+    },
+    feeds: [
+      {
+        id: "qld",
+        path: "/api/globe/qld",
+        method: "GET",
+        group: "qld-live",
+        description:
+          "Combined live Queensland operational summary across QLD1 grid, SEQ transit, DESI air quality, QFD/BOM alerts, and public SDA/PDA planning zones.",
+        queryParams: [],
+        ttlSeconds: 15,
+        attribution: QLD_ATTRIBUTION.summary,
+        license: QLD_LICENSE.summary,
+        cors: "*",
+      },
+      {
+        id: "qld-transit",
+        path: "/api/globe/qld/transit",
+        method: "GET",
+        group: "qld-live",
+        description:
+          "Live TransLink South East Queensland GTFS-RT vehicle positions (rail, CityCat/SMBI ferries, G:link trams, buses), prioritized up to 400 vehicles.",
+        queryParams: ["bbox"],
+        ttlSeconds: 15,
+        attribution: QLD_ATTRIBUTION.transit,
+        license: QLD_LICENSE.ccByQld,
+        cors: "*",
+      },
+      {
+        id: "qld-air-quality",
+        path: "/api/globe/qld/air-quality",
+        method: "GET",
+        group: "qld-live",
+        description:
+          "Live Queensland DESI air quality monitoring stations (PM2.5, PM10, Ozone, NO2, SO2, AQI category).",
+        queryParams: [],
+        ttlSeconds: 300,
+        attribution: QLD_ATTRIBUTION.airQuality,
+        license: QLD_LICENSE.ccByQld,
+        cors: "*",
+      },
+      {
+        id: "qld-emergencies",
+        path: "/api/globe/qld/emergencies",
+        method: "GET",
+        group: "qld-live",
+        description:
+          "Live Queensland Fire Department (QFD) bushfire/smoke alerts and Bureau of Meteorology (BOM) Queensland weather warnings.",
+        queryParams: [],
+        ttlSeconds: 120,
+        attribution: QLD_ATTRIBUTION.emergencies,
+        license: QLD_LICENSE.emergencies,
+        cors: "*",
+      },
+      {
+        id: "qld-planning",
+        path: "/api/globe/qld/planning",
+        method: "GET",
+        group: "qld-live",
+        description:
+          "Gazetted Queensland State Development Areas (SDAs) and Priority Development Areas (PDAs) as simplified WGS84 GeoJSON polygons.",
+        queryParams: ["bbox", "type"],
+        ttlSeconds: 3600,
+        attribution: QLD_ATTRIBUTION.planning,
+        license: QLD_LICENSE.ccByQld,
+        cors: "*",
+      },
+      {
+        id: "energy",
+        path: "/api/globe/energy",
+        method: "GET",
+        group: "global-live",
+        description: "Live Australian NEM regional dispatch prices, demand MW, and interconnector flows (NER Clause 3.9.3).",
+        queryParams: [],
+        ttlSeconds: 60,
+        attribution: QLD_ATTRIBUTION.energy,
+        license: QLD_LICENSE.aemo,
+        cors: "*",
+      },
+      {
+        id: "flights",
+        path: "/api/globe/flights",
+        method: "GET",
+        group: "global-live",
+        description: "Live ADS-B public aircraft positions around a quantized coordinate cell.",
+        queryParams: ["lat", "lon", "dist"],
+        ttlSeconds: 15,
+        attribution: "Public ADS-B Exchange Mirrors (adsb.lol / adsb.fi)",
+        license: "Open Public ADS-B Data",
+        cors: "*",
+      },
+      {
+        id: "earth-events",
+        path: "/api/globe/earth-events",
+        method: "GET",
+        group: "global-live",
+        description: "Live global natural events and M4.5+ earthquakes.",
+        queryParams: [],
+        ttlSeconds: 120,
+        attribution: "NASA EONET & USGS Earthquake Hazards Program",
+        license: "Public Domain (US Government)",
+        cors: "*",
+      },
+      {
+        id: "weather",
+        path: "/api/globe/weather",
+        method: "GET",
+        group: "global-live",
+        description: "Live global weather radar frame timestamps.",
+        queryParams: [],
+        ttlSeconds: 120,
+        attribution: "RainViewer Public Weather Radar API",
+        license: "Public Weather Radar Data",
+        cors: "*",
+      },
+      {
+        id: "solar",
+        path: "/api/globe/solar",
+        method: "GET",
+        group: "global-live",
+        description: "Live J2000 solar system ephemerides and NOAA SWPC space weather indices.",
+        queryParams: [],
+        ttlSeconds: 120,
+        attribution: "NOAA Space Weather Prediction Center & J2000 Ephemeris",
+        license: "Public Domain (NOAA SWPC)",
+        cors: "*",
+      },
+      {
+        id: "satellites",
+        path: "/api/globe/satellites",
+        method: "GET",
+        group: "global-live",
+        description: "Curated public orbital reference ground tracks.",
+        queryParams: [],
+        ttlSeconds: 180,
+        attribution: "PACT Globe Orbital Reference",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "maritime",
+        path: "/api/globe/maritime",
+        method: "GET",
+        group: "global-live",
+        description: "Public AIS maritime vessel telemetry adapter.",
+        queryParams: [],
+        ttlSeconds: 60,
+        attribution: "PACT Globe Maritime Adapter",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "spatial",
+        path: "/api/globe/spatial",
+        method: "GET",
+        group: "global-live",
+        description: "Public spatial reference stations and authority nodes.",
+        queryParams: ["q"],
+        ttlSeconds: 300,
+        attribution: "PACT Globe Public Spatial Reference",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "infra",
+        path: "/api/globe/infra",
+        method: "GET",
+        group: "global-live",
+        description: "Curated public submarine cable and HVDC interconnector references.",
+        queryParams: [],
+        ttlSeconds: 3600,
+        attribution: "PACT Globe Public Infrastructure Reference",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "graph",
+        path: "/api/globe/graph",
+        method: "GET",
+        group: "epistemic-truth",
+        description: "4D epistemic truth/consensus graph filtered by jurisdiction and ISO-8601 effective timestamp.",
+        queryParams: ["jurisdiction", "asOf"],
+        ttlSeconds: null,
+        attribution: "PACT Protocol Public Epistemic Reference Graph",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "pact-truth",
+        path: "/api/v1/pact/truth",
+        method: "GET",
+        group: "epistemic-truth",
+        description: "PACT v2.3 paginated public truth registry (legislation, standards, claims, axioms).",
+        queryParams: ["jurisdiction", "kind", "asOf", "cursor", "limit"],
+        ttlSeconds: null,
+        attribution: "PACT Protocol Public Truth Plane",
+        license: "MIT",
+        cors: "*",
+      },
+    ],
+  };
+}
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GLOBE_PACKAGE_ROOT =
   path.basename(path.resolve(THIS_DIR, "..", "..")) === "dist"
@@ -592,6 +852,199 @@ function sanitizeTelemetryEnvelope(
   return { mode, source, fetchedAt, staleReason, items };
 }
 
+function defaultQldAttribution(feed: QldTelemetryFeedName): { readonly attribution: string; readonly license: string } {
+  if (feed === "qld/transit") {
+    return { attribution: QLD_ATTRIBUTION.transit, license: QLD_LICENSE.ccByQld };
+  }
+  if (feed === "qld/air-quality") {
+    return { attribution: QLD_ATTRIBUTION.airQuality, license: QLD_LICENSE.ccByQld };
+  }
+  if (feed === "qld/emergencies") {
+    return { attribution: QLD_ATTRIBUTION.emergencies, license: QLD_LICENSE.emergencies };
+  }
+  if (feed === "qld/planning") {
+    return { attribution: QLD_ATTRIBUTION.planning, license: QLD_LICENSE.ccByQld };
+  }
+  return { attribution: QLD_ATTRIBUTION.summary, license: QLD_LICENSE.summary };
+}
+
+function defaultQldSummary(): QldOperationalSummary {
+  return {
+    qld1DemandMw: null,
+    qld1PriceAudMwh: null,
+    qniFlowMw: null,
+    terranoraFlowMw: null,
+    transitVehiclesLive: 0,
+    transitByMode: { rail: 0, ferry: 0, tram: 0, bus: 0 },
+    airStationsLive: 0,
+    activeIncidents: 0,
+    activeWarnings: 0,
+    planningZonesCount: 0,
+  };
+}
+
+function buildFallbackQldEnvelope(
+  feed: QldTelemetryFeedName,
+  mode: "degraded" | "reference",
+  staleReason: string | null,
+  bbox: QldBbox | null,
+): QldFeedEnvelope<unknown> {
+  const { attribution, license } = defaultQldAttribution(feed);
+  const base: QldFeedEnvelope<unknown> = {
+    mode,
+    source: mode === "reference" ? `pact-globe-reference:${feed}` : `pact-globe:${feed}`,
+    fetchedAt: new Date().toISOString(),
+    staleReason,
+    attribution,
+    license,
+    items: [],
+  };
+  if (feed === "qld") {
+    return { ...base, summary: defaultQldSummary() };
+  }
+  if (feed === "qld/transit") {
+    return {
+      ...base,
+      bbox,
+      totalLiveVehicles: 0,
+      byMode: { rail: 0, ferry: 0, tram: 0, bus: 0 },
+    };
+  }
+  if (feed === "qld/emergencies") {
+    return { ...base, incidentCount: 0, warningCount: 0 };
+  }
+  if (feed === "qld/planning") {
+    return { ...base, bbox, sdaCount: 0, pdaCount: 0 };
+  }
+  return base;
+}
+
+function sanitizeTransitModeCounts(raw: unknown): QldTransitModeCounts {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { rail: 0, ferry: 0, tram: 0, bus: 0 };
+  }
+  const obj = raw as Record<string, unknown>;
+  const safeCount = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  return {
+    rail: safeCount(obj["rail"]),
+    ferry: safeCount(obj["ferry"]),
+    tram: safeCount(obj["tram"]),
+    bus: safeCount(obj["bus"]),
+  };
+}
+
+function sanitizeQldEnvelope(
+  feed: QldTelemetryFeedName,
+  candidate: unknown,
+  bbox: QldBbox | null,
+): QldFeedEnvelope<unknown> {
+  if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return buildFallbackQldEnvelope(feed, "degraded", "upstream_invalid_payload", bbox);
+  }
+  const obj = candidate as Partial<QldFeedEnvelope<unknown>>;
+  const mode = obj.mode === "live" || obj.mode === "degraded" ? obj.mode : "reference";
+  const defaultSource = mode === "reference" ? `pact-globe-reference:${feed}` : `pact-globe:${feed}`;
+  const source =
+    typeof obj.source === "string" && obj.source.trim().length > 0
+      ? obj.source.trim().slice(0, 128)
+      : defaultSource;
+  const fetchedAt = parseStrictRfc3339UtcIso(obj.fetchedAt) ?? new Date().toISOString();
+  const items = Array.isArray(obj.items) ? obj.items : [];
+  let staleReason: string | null;
+  if (mode === "degraded") {
+    staleReason =
+      typeof obj.staleReason === "string" && obj.staleReason.trim().length > 0
+        ? obj.staleReason.trim().slice(0, 256)
+        : "upstream_degraded";
+  } else if (mode === "live") {
+    staleReason = null;
+  } else {
+    staleReason =
+      typeof obj.staleReason === "string" && obj.staleReason.trim().length > 0
+        ? obj.staleReason.trim().slice(0, 256)
+        : null;
+  }
+  const defaults = defaultQldAttribution(feed);
+  const attribution =
+    typeof obj.attribution === "string" && obj.attribution.trim().length > 0
+      ? obj.attribution.trim().slice(0, 256)
+      : defaults.attribution;
+  const license =
+    typeof obj.license === "string" && obj.license.trim().length > 0
+      ? obj.license.trim().slice(0, 256)
+      : defaults.license;
+
+  const base: QldFeedEnvelope<unknown> = {
+    mode,
+    source,
+    fetchedAt,
+    staleReason,
+    attribution,
+    license,
+    items,
+  };
+
+  if (feed === "qld") {
+    const rawSum = obj.summary;
+    const summary: QldOperationalSummary =
+      rawSum && typeof rawSum === "object" && !Array.isArray(rawSum)
+        ? {
+            qld1DemandMw: typeof rawSum.qld1DemandMw === "number" && Number.isFinite(rawSum.qld1DemandMw) ? rawSum.qld1DemandMw : null,
+            qld1PriceAudMwh: typeof rawSum.qld1PriceAudMwh === "number" && Number.isFinite(rawSum.qld1PriceAudMwh) ? rawSum.qld1PriceAudMwh : null,
+            qniFlowMw: typeof rawSum.qniFlowMw === "number" && Number.isFinite(rawSum.qniFlowMw) ? rawSum.qniFlowMw : null,
+            terranoraFlowMw: typeof rawSum.terranoraFlowMw === "number" && Number.isFinite(rawSum.terranoraFlowMw) ? rawSum.terranoraFlowMw : null,
+            transitVehiclesLive: typeof rawSum.transitVehiclesLive === "number" && Number.isFinite(rawSum.transitVehiclesLive) ? Math.max(0, Math.floor(rawSum.transitVehiclesLive)) : 0,
+            transitByMode: sanitizeTransitModeCounts(rawSum.transitByMode),
+            airStationsLive: typeof rawSum.airStationsLive === "number" && Number.isFinite(rawSum.airStationsLive) ? Math.max(0, Math.floor(rawSum.airStationsLive)) : 0,
+            activeIncidents: typeof rawSum.activeIncidents === "number" && Number.isFinite(rawSum.activeIncidents) ? Math.max(0, Math.floor(rawSum.activeIncidents)) : 0,
+            activeWarnings: typeof rawSum.activeWarnings === "number" && Number.isFinite(rawSum.activeWarnings) ? Math.max(0, Math.floor(rawSum.activeWarnings)) : 0,
+            planningZonesCount: typeof rawSum.planningZonesCount === "number" && Number.isFinite(rawSum.planningZonesCount) ? Math.max(0, Math.floor(rawSum.planningZonesCount)) : 0,
+          }
+        : defaultQldSummary();
+    return { ...base, summary };
+  }
+
+  if (feed === "qld/transit") {
+    const totalLiveVehicles =
+      typeof obj.totalLiveVehicles === "number" && Number.isFinite(obj.totalLiveVehicles) && obj.totalLiveVehicles >= 0
+        ? Math.floor(obj.totalLiveVehicles)
+        : items.length;
+    return {
+      ...base,
+      bbox: obj.bbox ?? bbox,
+      totalLiveVehicles,
+      byMode: sanitizeTransitModeCounts(obj.byMode),
+    };
+  }
+
+  if (feed === "qld/emergencies") {
+    const incidentCount =
+      typeof obj.incidentCount === "number" && Number.isFinite(obj.incidentCount) && obj.incidentCount >= 0
+        ? Math.floor(obj.incidentCount)
+        : 0;
+    const warningCount =
+      typeof obj.warningCount === "number" && Number.isFinite(obj.warningCount) && obj.warningCount >= 0
+        ? Math.floor(obj.warningCount)
+        : 0;
+    return { ...base, incidentCount, warningCount };
+  }
+
+  if (feed === "qld/planning") {
+    const sdaCount =
+      typeof obj.sdaCount === "number" && Number.isFinite(obj.sdaCount) && obj.sdaCount >= 0
+        ? Math.floor(obj.sdaCount)
+        : 0;
+    const pdaCount =
+      typeof obj.pdaCount === "number" && Number.isFinite(obj.pdaCount) && obj.pdaCount >= 0
+        ? Math.floor(obj.pdaCount)
+        : 0;
+    return { ...base, bbox: obj.bbox ?? bbox, sdaCount, pdaCount };
+  }
+
+  return base;
+}
+
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -734,6 +1187,25 @@ async function handleRequest(
     return;
   }
 
+  if (url.pathname === "/api/globe/catalog") {
+    if (!requireGetOrHead(method, "/api/globe/catalog", req, res, secHeaders)) {
+      return;
+    }
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "catalog.invalid_query", "Duplicate query parameters are not permitted", {
+        ...secHeaders,
+        ...PUBLIC_READONLY_CORS_HEADERS,
+      });
+      return;
+    }
+    sendJson(req, res, 200, buildGlobeCatalog(), {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+      "Cache-Control": "public, max-age=300",
+    });
+    return;
+  }
+
   if (url.pathname === "/api/globe/graph") {
     if (!requireGetOrHead(method, "/api/globe/graph", req, res, secHeaders)) {
       return;
@@ -861,6 +1333,78 @@ async function handleRequest(
       sendBody(req, res, 200, "application/json; charset=utf-8", serializedEnvelope, {
         ...secHeaders,
         ...PUBLIC_READONLY_CORS_HEADERS,
+        "Cache-Control": "no-store",
+      });
+      return;
+    }
+
+    if (QLD_FEED_SET.has(rawFeed)) {
+      const qldFeedName = rawFeed as QldTelemetryFeedName;
+      if (!requireGetOrHead(method, `/api/globe/${rawFeed}`, req, res, secHeaders)) {
+        return;
+      }
+      const qldCorsHeaders: ResponseHeaders = {
+        ...secHeaders,
+        ...PUBLIC_READONLY_CORS_HEADERS,
+      };
+      if (hasDuplicateSearchParams(url)) {
+        sendPactError(req, res, 400, "qld.invalid_query", "Duplicate query parameters are not permitted", qldCorsHeaders);
+        return;
+      }
+
+      let parsedBbox: QldBbox | null = null;
+      if (qldFeedName === "qld/transit" || qldFeedName === "qld/planning") {
+        try {
+          parsedBbox = parseStrictBbox(url.searchParams.get("bbox"));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Invalid bbox parameter";
+          sendPactError(req, res, 400, "qld.invalid_bbox", msg, qldCorsHeaders);
+          return;
+        }
+      }
+
+      if (qldFeedName === "qld/planning") {
+        const rawType = url.searchParams.get("type");
+        if (rawType !== null) {
+          const normType = rawType.trim().toLowerCase();
+          if (normType !== "sda" && normType !== "pda") {
+            sendPactError(req, res, 400, "qld.invalid_type", "type must be 'sda' or 'pda'", qldCorsHeaders);
+            return;
+          }
+        }
+      }
+
+      const handler = options.telemetryHandlers?.[qldFeedName];
+      let serializedEnvelope: string;
+      if (handler) {
+        const reqAbort = new AbortController();
+        const onClose = (): void => {
+          if (!res.writableFinished) {
+            reqAbort.abort(new Error("client disconnected"));
+          }
+        };
+        res.once("close", onClose);
+        if (res.destroyed && !res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+        try {
+          const sanitized = sanitizeQldEnvelope(qldFeedName, await handler(url, reqAbort.signal), parsedBbox);
+          serializedEnvelope = JSON.stringify(sanitized);
+        } catch {
+          serializedEnvelope = JSON.stringify(
+            buildFallbackQldEnvelope(qldFeedName, "degraded", "upstream_unavailable", parsedBbox),
+          );
+        } finally {
+          res.off("close", onClose);
+        }
+      } else {
+        serializedEnvelope = JSON.stringify(
+          buildFallbackQldEnvelope(qldFeedName, "reference", null, parsedBbox),
+        );
+      }
+
+      sendBody(req, res, 200, "application/json; charset=utf-8", serializedEnvelope, {
+        ...qldCorsHeaders,
         "Cache-Control": "no-store",
       });
       return;

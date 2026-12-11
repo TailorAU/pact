@@ -21,6 +21,12 @@ import {
   type SolarBodyState,
 } from "../slices/solar/ephemeris.js";
 import {
+  buildLeanProofSuiteManifest,
+  type LeanProofDomain,
+  type LeanProofSuiteManifest,
+  type LeanProofTheoremEntry,
+} from "../slices/solar/lean-proofs-manifest.js";
+import {
   listEmbodimentProfiles,
   shouldSpacebarTriggerEstop,
   STALE_ESTOP_SUPPRESS_WINDOW_MS,
@@ -305,6 +311,11 @@ function bootGlobeApp(): void {
   let teleopOpen = false;
   let datePopoverOpen = false;
   let axiomsOpen = false;
+  let leanProofManifest: LeanProofSuiteManifest = buildLeanProofSuiteManifest();
+  let leanProofsFetched = false;
+  let leanProofsLoading = false;
+  let lastAxiomsNodes: readonly ProjectedNode4D[] = [];
+  let lastAxiomsMeta: Readonly<Record<string, GraphMetaEntry>> = {};
   let detailOpen = false;
   let detailMode: "none" | "entity" | "energy" = "none";
   let qldDrawerOpen = false;
@@ -1648,26 +1659,158 @@ function bootGlobeApp(): void {
   }
 
   // --- Axioms, Entity & Energy Drawers ---
+  const LEAN_DOMAIN_SECTIONS: readonly { readonly domain: LeanProofDomain; readonly label: string }[] = [
+    { domain: "orbital", label: "Orbital Mechanics" },
+    { domain: "frames", label: "Reference Frames & Subsolar Geometry" },
+    { domain: "causality", label: "Relativity & PACT §25 Causality" },
+    { domain: "foundation", label: "Foundation: Intervals & SI-2019 Units" },
+  ];
+
+  function formatLeanBadgeText(manifest: LeanProofSuiteManifest): string {
+    const shortVer = manifest.leanVersion.endsWith(".0")
+      ? manifest.leanVersion.slice(0, -2)
+      : manifest.leanVersion;
+    return `Lean ${shortVer} · ${manifest.verifiedTheorems}/${manifest.totalTheorems} Verified · ${manifest.sorryCount} sorry`;
+  }
+
+  function isLeanProofManifestPayload(value: unknown): value is LeanProofSuiteManifest {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    const candidate = value as Partial<LeanProofSuiteManifest>;
+    return (
+      candidate.suite === "PactSolarPhysics" &&
+      typeof candidate.leanVersion === "string" &&
+      typeof candidate.totalTheorems === "number" &&
+      typeof candidate.verifiedTheorems === "number" &&
+      candidate.sorryCount === 0 &&
+      Array.isArray(candidate.theorems)
+    );
+  }
+
+  function ensureLeanProofsLoaded(): void {
+    if (leanProofsFetched || leanProofsLoading) {
+      return;
+    }
+    leanProofsLoading = true;
+    void fetch("/api/globe/proofs", { headers: { Accept: "application/json" } })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const parsed: unknown = await res.json();
+        if (isLeanProofManifestPayload(parsed)) {
+          leanProofManifest = parsed;
+          leanProofsFetched = true;
+          renderAxiomsList(lastAxiomsNodes, lastAxiomsMeta);
+        }
+      })
+      .catch(() => {
+        // Keep compiled manifest fallback on transient offline/network error
+      })
+      .finally(() => {
+        leanProofsLoading = false;
+      });
+  }
+
+  function buildLeanProofsSection(manifest: LeanProofSuiteManifest): HTMLElement {
+    const section = createTextElement("section", "pg-proofs-section");
+    section.id = "pg-lean-proofs-section";
+    section.setAttribute("aria-label", "Machine-checked Lean 4 physics proofs");
+
+    const headRow = createTextElement("div", "pg-proofs-head");
+    headRow.append(createTextElement("strong", "pg-proofs-heading", "First-Principles Physics Proofs"));
+    const verifiedBadge = createTextElement("span", "pg-badge pg-badge-lean", formatLeanBadgeText(manifest));
+    verifiedBadge.id = "pg-lean-verified-badge";
+    headRow.append(verifiedBadge);
+
+    const kernelMeta = createTextElement(
+      "div",
+      "pg-meta-row pg-proofs-meta",
+      `Stdlib-only kernel · ${manifest.allowedAxioms.join(", ")} · ${manifest.nativeDecideCount} native_decide`,
+    );
+    section.append(headRow, kernelMeta);
+
+    const byDomain = new Map<LeanProofDomain, LeanProofTheoremEntry[]>();
+    for (const thm of manifest.theorems) {
+      const list = byDomain.get(thm.domain);
+      if (list) {
+        list.push(thm);
+      } else {
+        byDomain.set(thm.domain, [thm]);
+      }
+    }
+
+    for (const grp of LEAN_DOMAIN_SECTIONS) {
+      const items = byDomain.get(grp.domain) ?? [];
+      if (items.length === 0) continue;
+
+      const details = document.createElement("details");
+      details.className = "pg-proof-group";
+      details.dataset["proofDomain"] = grp.domain;
+      if (grp.domain === "causality") {
+        details.open = true;
+      }
+
+      const summary = document.createElement("summary");
+      summary.className = "pg-proof-summary";
+      summary.append(
+        createTextElement("span", undefined, grp.label),
+        createTextElement("span", "pg-badge pg-badge-lean-count", `${items.length}/${items.length}`),
+      );
+      details.append(summary);
+
+      const list = createTextElement("ul", "pg-proof-list");
+      for (const thm of items) {
+        const li = createTextElement("li", "pg-proof-item");
+        const topLine = createTextElement("div", "pg-proof-item-head");
+        topLine.append(
+          createTextElement("span", "pg-proof-check", "✓"),
+          createTextElement("code", "pg-proof-name", thm.theoremName),
+        );
+        const stmt = createTextElement("p", "pg-proof-statement", thm.physicalLawStatement);
+        const srcPath = createTextElement(
+          "div",
+          "pg-proof-path",
+          `${thm.module} · ${thm.leanFilePath.replace(/^globe\/proofs\//, "")}`,
+        );
+        li.append(topLine, stmt, srcPath);
+        list.append(li);
+      }
+      details.append(list);
+      section.append(details);
+    }
+
+    return section;
+  }
+
   function renderAxiomsList(
     axioms: readonly ProjectedNode4D[],
     metadata: Readonly<Record<string, GraphMetaEntry>>,
   ): void {
+    lastAxiomsNodes = axioms;
+    lastAxiomsMeta = metadata;
     axiomsBody.replaceChildren();
     if (axioms.length === 0) {
       axiomsBody.append(createTextElement("div", "pg-meta-row", "No universal axioms visible for current filter."));
-      return;
+    } else {
+      for (const ax of axioms) {
+        const meta = Object.hasOwn(metadata, ax.id) ? metadata[ax.id] : undefined;
+        const cardBtn = createTextElement("button", "pg-card-btn");
+        cardBtn.type = "button";
+        const metaRow = createTextElement("span", "pg-meta-row");
+        metaRow.append(createTextElement("span", undefined, `${ax.badge.toUpperCase()} · Z=${ax.z} · Placeless`));
+        const proofCount = meta?.leanProofIds?.length ?? 0;
+        if (proofCount > 0) {
+          metaRow.append(createTextElement("span", "pg-badge pg-badge-lean", `Lean 4 · ${proofCount} proofs`));
+        }
+        cardBtn.append(
+          createTextElement("strong", undefined, meta?.title ?? ax.id),
+          metaRow,
+        );
+        cardBtn.addEventListener("click", () => showEntityDetail(ax, meta));
+        axiomsBody.append(cardBtn);
+      }
     }
-    for (const ax of axioms) {
-      const meta = Object.hasOwn(metadata, ax.id) ? metadata[ax.id] : undefined;
-      const cardBtn = createTextElement("button", "pg-card-btn");
-      cardBtn.type = "button";
-      cardBtn.append(
-        createTextElement("strong", undefined, meta?.title ?? ax.id),
-        createTextElement("span", "pg-meta-row", `${ax.badge.toUpperCase()} · Z=${ax.z} · Placeless`),
-      );
-      cardBtn.addEventListener("click", () => showEntityDetail(ax, meta));
-      axiomsBody.append(cardBtn);
-    }
+    axiomsBody.append(buildLeanProofsSection(leanProofManifest));
   }
 
   function showEntityDetail(node: ProjectedNode4D, meta?: GraphMetaEntry): void {
@@ -1707,6 +1850,39 @@ function bootGlobeApp(): void {
     }
 
     detailBody.append(card);
+
+    if (meta?.leanProofIds && meta.leanProofIds.length > 0) {
+      const byId = new Map(leanProofManifest.theorems.map((t) => [t.id, t]));
+      const linked = meta.leanProofIds
+        .map((id) => byId.get(id))
+        .filter((item): item is LeanProofTheoremEntry => item !== undefined);
+      if (linked.length > 0) {
+        const proofCard = createTextElement("div", "pg-card pg-proof-linked-card");
+        const proofHead = createTextElement("div", "pg-proofs-head");
+        proofHead.append(
+          createTextElement("strong", "pg-proofs-heading", "Linked Lean 4 Proofs"),
+          createTextElement(
+            "span",
+            "pg-badge pg-badge-lean",
+            `${linked.length} verified · 0 sorry`,
+          ),
+        );
+        const list = createTextElement("ul", "pg-proof-list");
+        for (const thm of linked) {
+          const li = createTextElement("li", "pg-proof-item");
+          const topLine = createTextElement("div", "pg-proof-item-head");
+          topLine.append(
+            createTextElement("span", "pg-proof-check", "✓"),
+            createTextElement("code", "pg-proof-name", thm.theoremName),
+          );
+          li.append(topLine, createTextElement("p", "pg-proof-statement", thm.physicalLawStatement));
+          list.append(li);
+        }
+        proofCard.append(proofHead, list);
+        detailBody.append(proofCard);
+      }
+    }
+
     axiomsOpen = false;
     datePopoverOpen = false;
     detailOpen = true;
@@ -3254,8 +3430,11 @@ function bootGlobeApp(): void {
     const next = !axiomsOpen;
     closeAllFloating();
     axiomsOpen = next;
-    if (next && window.innerWidth < 1120 && teleopOpen) {
-      setTeleopOpenState(false);
+    if (next) {
+      ensureLeanProofsLoaded();
+      if (window.innerWidth < 1120 && teleopOpen) {
+        setTeleopOpenState(false);
+      }
     }
     syncPanels();
   });

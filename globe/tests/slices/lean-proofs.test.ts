@@ -274,3 +274,11 @@ test("GET /api/globe/proofs serves verified Lean 4 manifest with public CORS, no
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test("Client Axioms drawer wires GET /api/globe/proofs and leanProofIds cleanly without innerHTML", () => {
+  const appSrc = fs.readFileSync(path.join(GLOBE_PACKAGE_ROOT, "src", "client", "globe-app.ts"), "utf8");
+  assert.equal(appSrc.includes('"/api/globe/proofs"'), true, "globe-app.ts must fetch /api/globe/proofs");
+  assert.equal(appSrc.includes("pg-lean-verified-badge"), true, "globe-app.ts must render Lean verified badge");
+  assert.equal(appSrc.includes("meta?.leanProofIds"), true, "globe-app.ts must render linked leanProofIds");
+  assert.equal(/\binnerHTML\b/.test(appSrc), false, "globe-app.ts must never use innerHTML");
+});

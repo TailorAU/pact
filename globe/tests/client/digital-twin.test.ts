@@ -5,13 +5,16 @@ import {
   clampCameraDistanceKm,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
+  computeGalacticPlaneBasis,
   computeGmstRad,
   computeMarsRotationRad,
   computeSubsolarAtUtcMs,
+  computeSubsolarDwellDensity,
   computeSubsolarPoint,
   computeTwinCameraFrame,
   evaluateCameraFlight,
   formatContinuousScaleReadout,
+  GALACTIC_ECLIPTIC_INCLINATION_DEG,
   getBodyPhysicalRadiusKm,
   getDefaultFocusDistanceKm,
   getMinCameraDistanceKm,
@@ -20,6 +23,7 @@ import {
   raycastFocusSphereLatLon,
   sampleSubsolarTrailSegment,
   sampleSubsolarYearSweep,
+  slerpUnitVec3,
   surfaceLatLonToWorldKm,
   vec3Dot,
   vec3Length,
@@ -319,4 +323,39 @@ test("Subsolar Point Astronomy: exact solstices, March equinox, Dec 11 Coral Sea
     tropicBandCount > equatorBandCount * 2.5,
     `Expected dense solstice dwell bands (${tropicBandCount}) >> equatorial crossings (${equatorBandCount})`,
   );
+});
+
+test("Photorealism math: analytical 1-Yr solstice dwell density, 60.2-deg Galactic plane basis, and 96-segment slerp", () => {
+  // 1. Analytical subsolar dwell density peaks cleanly at Tropics (+/-23.44 deg), drops smoothly to 0 outside
+  const dEq = computeSubsolarDwellDensity(0);
+  const dMid = computeSubsolarDwellDensity(15);
+  const dTropicS = computeSubsolarDwellDensity(-23.439);
+  const dTropicN = computeSubsolarDwellDensity(23.439);
+  const dOutside = computeSubsolarDwellDensity(28);
+  assert.ok(Math.abs(dEq) < 1e-4, `Expected normalized equator dwell ~0, got ${dEq}`);
+  assert.ok(dMid > dEq && dMid < dTropicS, `Expected monotonic rise from equator to tropics: ${dEq} < ${dMid} < ${dTropicS}`);
+  assert.ok(dTropicS > 0.65 && Math.abs(dTropicS - dTropicN) < 1e-6, `Expected symmetric solstice peak, got ${dTropicS}`);
+  assert.equal(dOutside, 0, "Expected zero subsolar dwell beyond +/-24.15 deg");
+
+  // 2. Orthonormal J2000 Galactic plane basis tilted ~60.2 deg to the ecliptic
+  const gal = computeGalacticPlaneBasis();
+  assert.ok(Math.abs(vec3Length(gal.east0) - 1) < 1e-9);
+  assert.ok(Math.abs(vec3Length(gal.east90) - 1) < 1e-9);
+  assert.ok(Math.abs(vec3Length(gal.pole) - 1) < 1e-9);
+  assert.ok(Math.abs(vec3Dot(gal.east0, gal.pole)) < 1e-9);
+  assert.ok(Math.abs(vec3Dot(gal.east0, gal.east90)) < 1e-9);
+  const inclDeg = Math.acos(Math.max(-1, Math.min(1, gal.pole.z))) * (180 / Math.PI);
+  assert.ok(
+    Math.abs(inclDeg - GALACTIC_ECLIPTIC_INCLINATION_DEG) < 0.05,
+    `Expected Galactic inclination ~60.19 deg, got ${inclDeg}`,
+  );
+
+  // 3. Exact slerp midpoint stays unit length and bisects angular arc evenly across 96 segments
+  const a = latLonToLocalUnit(153.0, -27.5);
+  const b = latLonToLocalUnit(-122.4, 37.8);
+  const mid = slerpUnitVec3(a, b, 0.5);
+  assert.ok(Math.abs(vec3Length(mid) - 1) < 1e-9);
+  const angA = Math.acos(Math.max(-1, Math.min(1, vec3Dot(a, mid))));
+  const angB = Math.acos(Math.max(-1, Math.min(1, vec3Dot(b, mid))));
+  assert.ok(Math.abs(angA - angB) < 1e-6, `Expected exact angular bisection, got ${angA} vs ${angB}`);
 });

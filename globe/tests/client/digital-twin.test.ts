@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildRtcViewProjectionMatrix,
+  buildSatelliteOrbitalRingUnits,
   clampCameraDistanceKm,
+  clipPolylineToNearPlaneRtc,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
   computeGalacticPlaneBasis,
   computeGmstRad,
+  computeHeliocentricOrbitFade,
   computeMarsRotationRad,
   computeSubsolarAtUtcMs,
   computeSubsolarDwellDensity,
@@ -24,6 +27,7 @@ import {
   sampleSubsolarTrailSegment,
   sampleSubsolarYearSweep,
   slerpUnitVec3,
+  subdivideOrbitTrackUnitVectors,
   surfaceLatLonToWorldKm,
   vec3Dot,
   vec3Length,
@@ -32,11 +36,14 @@ import {
   type TwinCameraState,
 } from "../../src/client/digital-twin-math.js";
 import {
+  BLACK_MARBLE_MAX_ZOOM,
+  buildNightLightsTileUrl,
   buildPlanetaryTileFallbackUrl,
   buildPlanetaryTileUrl,
   computeTargetTileZoom,
   getMaxTileZoom,
   isTiledSurfaceBody,
+  nightLightsTileKey,
   resolveTileFallbackChain,
   selectVisibleQuadtreeTiles,
   tileBoundsDeg,
@@ -358,4 +365,93 @@ test("Photorealism math: analytical 1-Yr solstice dwell density, 60.2-deg Galact
   const angA = Math.acos(Math.max(-1, Math.min(1, vec3Dot(a, mid))));
   const angB = Math.acos(Math.max(-1, Math.min(1, vec3Dot(b, mid))));
   assert.ok(Math.abs(angA - angB) < 1e-6, `Expected exact angular bisection, got ${angA} vs ${angB}`);
+});
+
+test("Photorealism Pass 2: NASA VIIRS Black Marble tiles, true-scale distant planets near Earth, near-plane orbit clipping, and 128-segment satellite rings", () => {
+  // 1. NASA VIIRS Black Marble night-lights URL uses allow-listed gibs.earthdata.nasa.gov with WMTS {z}/{y}/{x}.png & maxZoom=8
+  assert.equal(BLACK_MARBLE_MAX_ZOOM, 8);
+  const bmUrl = buildNightLightsTileUrl(2, 1, 2);
+  assert.equal(new URL(bmUrl).origin, "https://gibs.earthdata.nasa.gov");
+  assert.equal(
+    bmUrl,
+    "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/GoogleMapsCompatible_Level8/2/2/1.png",
+  );
+  const clampedBmUrl = buildNightLightsTileUrl(12, 3, 4);
+  assert.match(clampedBmUrl, /GoogleMapsCompatible_Level8\/8\/4\/3\.png$/);
+  assert.equal(nightLightsTileKey(2, 1, 2), "earth:night-lights:2/1/2");
+
+  // 2. Distant planets stay at EXACT 1.000x physical scale when orbiting close to Earth (< 0.015 AU), ramping only in interplanetary space
+  const saturnR = getBodyPhysicalRadiusKm("saturn");
+  const jupiterR = getBodyPhysicalRadiusKm("jupiter");
+  const earthOrbitDistKm = getDefaultFocusDistanceKm("earth"); // ~19,750 km
+  assert.equal(
+    computeAdaptiveBodyRadiusKm("saturn", saturnR, 9.5 * AU_KM, false, earthOrbitDistKm),
+    saturnR,
+    "Saturn must NOT inflate when orbiting close to Earth",
+  );
+  assert.equal(
+    computeAdaptiveBodyRadiusKm("jupiter", jupiterR, 5.2 * AU_KM, false, earthOrbitDistKm),
+    jupiterR,
+    "Jupiter must NOT inflate when orbiting close to Earth",
+  );
+  const midMacro = computeAdaptiveBodyRadiusKm("saturn", saturnR, 9.5 * AU_KM, false, 0.12 * AU_KM);
+  const fullMacro = computeAdaptiveBodyRadiusKm("saturn", saturnR, 9.5 * AU_KM, false, 18 * AU_KM);
+  assert.ok(midMacro > saturnR && midMacro < fullMacro, "Adaptive boost should ramp smoothly between 0.015 AU and 0.25 AU");
+  assert.ok(fullMacro > saturnR * 10, "Full Solar System overview retains clickable boosted orrery planets");
+
+  // 3. Heliocentric planetary orbit fade suppresses diagonal grid lines near Earth and fades them in smoothly past 250,000 km
+  assert.equal(computeHeliocentricOrbitFade(earthOrbitDistKm), 0);
+  assert.equal(computeHeliocentricOrbitFade(250_000), 0);
+  const midFade = computeHeliocentricOrbitFade(1_875_000);
+  assert.ok(midFade > 0.45 && midFade < 0.55, `Expected ~0.5 midpoint orbit fade, got ${midFade}`);
+  assert.equal(computeHeliocentricOrbitFade(3_500_000), 1);
+
+  // 4. Camera near-plane polyline clipping eliminates behind-camera V-kink vertices cleanly
+  const forward = { x: 0, y: 0, z: -1 };
+  const clipped = clipPolylineToNearPlaneRtc(
+    [
+      { x: -100, y: 0, z: 50 }, // behind camera (depth = -50)
+      { x: 100, y: 0, z: -150 }, // in front (depth = +150)
+      { x: 200, y: 50, z: -300 }, // in front (depth = +300)
+      { x: 300, y: 50, z: 20 }, // behind camera (depth = -20)
+    ],
+    forward,
+    10,
+  );
+  assert.equal(clipped.length, 3 * 2 * 3, "Expected 3 clipped line segments (6 vertices = 18 floats)");
+  for (let i = 0; i < clipped.length; i += 3) {
+    const depth = -(clipped[i + 2] ?? 0);
+    assert.ok(depth >= 10, `Every clipped vertex must stay strictly in front of near plane (>= 10 km), got ${depth}`);
+  }
+
+  // 5. Coarse 12-point satellite track slerp-subdivides to >= 128 silky smooth spherical ring segments
+  const coarseTrack: { lon: number; lat: number }[] = [];
+  for (let i = 0; i <= 12; i += 1) {
+    coarseTrack.push({ lon: -180 + i * 30, lat: Math.sin((i / 12) * Math.PI * 2) * 51.6 });
+  }
+  const smoothRing = subdivideOrbitTrackUnitVectors(coarseTrack, 128);
+  assert.ok(smoothRing.length >= 129, `Expected >= 129 vertices (128+ segments), got ${smoothRing.length}`);
+  for (let i = 0; i < smoothRing.length; i += 1) {
+    assert.ok(Math.abs(vec3Length(smoothRing[i]!) - 1) < 1e-6);
+    if (i > 0) {
+      const dot = Math.max(-1, Math.min(1, vec3Dot(smoothRing[i - 1]!, smoothRing[i]!)));
+      const deg = Math.acos(dot) * (180 / Math.PI);
+      assert.ok(deg < 4.5, `Expected silky segment angle < 4.5 deg, got ${deg}`);
+    }
+  }
+
+  // 6. True 3D 128-segment circular inclined satellite orbital ring passes exactly through satellite at inclination 81.8 deg with uniform ~2.81 deg spacing
+  const polarRing = buildSatelliteOrbitalRingUnits(110, 22, [{ lon: 110, lat: 22 }, { lon: 114, lat: 81.8 }], 128);
+  assert.equal(polarRing.length, 129);
+  const satUnit = latLonToLocalUnit(110, 22);
+  assert.ok(vec3Dot(polarRing[0]!, satUnit) > 0.999999, "Ring must start directly on satellite position");
+  assert.ok(vec3Dot(polarRing[128]!, satUnit) > 0.999999, "Ring must close cleanly on satellite position");
+  let ringMaxLat = 0;
+  for (let i = 1; i < polarRing.length; i += 1) {
+    const u = polarRing[i]!;
+    ringMaxLat = Math.max(ringMaxLat, Math.abs(Math.asin(Math.max(-1, Math.min(1, u.z))) * (180 / Math.PI)));
+    const stepDeg = Math.acos(Math.max(-1, Math.min(1, vec3Dot(polarRing[i - 1]!, u)))) * (180 / Math.PI);
+    assert.ok(Math.abs(stepDeg - 360 / 128) < 0.05, `Expected uniform ~2.81 deg segment step, got ${stepDeg}`);
+  }
+  assert.ok(Math.abs(ringMaxLat - 81.8) < 0.25, `Expected orbital inclination ~81.8 deg, got ${ringMaxLat}`);
 });

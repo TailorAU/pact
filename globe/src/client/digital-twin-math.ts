@@ -515,9 +515,24 @@ export function computeAdaptiveBodyRadiusKm(
   physicalRadiusKm: number,
   distanceToCameraKm: number,
   isFocusedBody: boolean,
+  focusCameraDistanceKm?: number,
 ): number {
   const safeR = Math.max(0.005, physicalRadiusKm);
   if (!Number.isFinite(distanceToCameraKm) || distanceToCameraKm <= 0) {
+    return safeR;
+  }
+  // Scale adaptive visibility boost smoothly by camera distance from the focused body:
+  // 0.0 when orbiting close to Earth/Moon/Mars/Saturn (< 0.015 AU), ramping smoothly to 1.0
+  // only as the camera pulls out into interplanetary Solar System space (0.015 AU -> 0.25 AU).
+  let macroFactor = 1;
+  if (focusCameraDistanceKm !== undefined && Number.isFinite(focusCameraDistanceKm) && !isFocusedBody) {
+    const startKm = 0.015 * AU_KM;
+    const endKm = 0.25 * AU_KM;
+    const mRaw = (focusCameraDistanceKm - startKm) / (endKm - startKm);
+    const m = Math.max(0, Math.min(1, mRaw));
+    macroFactor = m * m * (3 - 2 * m);
+  }
+  if (macroFactor <= 0) {
     return safeR;
   }
   const minAngularRad =
@@ -543,7 +558,169 @@ export function computeAdaptiveBodyRadiusKm(
   const t = Math.max(0, Math.min(1, tRaw));
   const smooth = t * t * (3 - 2 * t);
   const boosted = Math.max(safeR, distanceToCameraKm * minAngularRad);
-  return safeR + (boosted - safeR) * smooth;
+  return safeR + (boosted - safeR) * smooth * macroFactor;
+}
+
+/**
+ * Smoothly fades heliocentric planetary orbit lines down to 0 when zoomed close to a planet
+ * (< 250,000 km) and back to 1 as the camera zooms out into interplanetary space (3,500,000 km).
+ */
+export function computeHeliocentricOrbitFade(cameraDistanceKm: number): number {
+  if (!Number.isFinite(cameraDistanceKm) || cameraDistanceKm <= 250_000) {
+    return 0;
+  }
+  if (cameraDistanceKm >= 3_500_000) {
+    return 1;
+  }
+  const t = (cameraDistanceKm - 250_000) / (3_500_000 - 250_000);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Clips a 3D RTC polyline against the camera near plane (`dot(p, forward) > nearKm`) BEFORE
+ * submitting to WebGL2 so orbit chords crossing near/behind the camera never produce sharp
+ * screen-space V-kinks or wrap-around streaks. Returns a Float32Array of `gl.LINES` vertex pairs.
+ */
+export function clipPolylineToNearPlaneRtc(
+  ptsRtc: readonly Vec3d[],
+  forward: Vec3d,
+  nearKm: number,
+): Float32Array {
+  if (ptsRtc.length < 2) {
+    return new Float32Array(0);
+  }
+  const clipNear = Math.max(1e-3, nearKm * 1.05);
+  const out: number[] = [];
+  for (let i = 0; i + 1 < ptsRtc.length; i += 1) {
+    const a = ptsRtc[i]!;
+    const b = ptsRtc[i + 1]!;
+    const da = vec3Dot(a, forward);
+    const db = vec3Dot(b, forward);
+    if (da <= clipNear && db <= clipNear) {
+      continue;
+    }
+    if (da > clipNear && db > clipNear) {
+      out.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      continue;
+    }
+    const denom = db - da;
+    if (Math.abs(denom) < 1e-12) {
+      continue;
+    }
+    const t = Math.max(0, Math.min(1, (clipNear - da) / denom));
+    const ix = a.x + (b.x - a.x) * t;
+    const iy = a.y + (b.y - a.y) * t;
+    const iz = a.z + (b.z - a.z) * t;
+    if (da > clipNear) {
+      out.push(a.x, a.y, a.z, ix, iy, iz);
+    } else {
+      out.push(ix, iy, iz, b.x, b.y, b.z);
+    }
+  }
+  return new Float32Array(out);
+}
+
+/**
+ * Smoothly slerp-subdivides a satellite ground/orbit track on the unit sphere so even coarse
+ * 12-to-24-point feeds render as silky 128+ segment circular/elliptical 3D orbital rings.
+ */
+export function subdivideOrbitTrackUnitVectors(
+  track: readonly { readonly lon: number; readonly lat: number }[],
+  minSegments = 128,
+): readonly Vec3d[] {
+  if (track.length < 2) {
+    return [];
+  }
+  const rawUnits: Vec3d[] = [];
+  for (const pt of track) {
+    if (Number.isFinite(pt.lon) && Number.isFinite(pt.lat)) {
+      rawUnits.push(latLonToLocalUnit(pt.lon, pt.lat));
+    }
+  }
+  if (rawUnits.length < 2) {
+    return [];
+  }
+  const spanCount = rawUnits.length - 1;
+  const targetSegs = Math.max(spanCount, Math.floor(minSegments));
+  const stepsPerSpan = Math.max(1, Math.ceil(targetSegs / spanCount));
+  const out: Vec3d[] = [rawUnits[0]!];
+  for (let i = 0; i < spanCount; i += 1) {
+    const a = rawUnits[i]!;
+    const b = rawUnits[i + 1]!;
+    for (let s = 1; s <= stepsPerSpan; s += 1) {
+      out.push(s === stepsPerSpan ? b : slerpUnitVec3(a, b, s / stepsPerSpan));
+    }
+  }
+  return out;
+}
+
+/**
+ * Constructs a mathematically exact, closed 128-segment 3D inclined circular orbital ring on the
+ * unit sphere passing directly through `(satLonDeg, satLatDeg)` at the satellite's orbital inclination
+ * inferred from `track` — eliminating Mercator sine-wave polar dimples and coarse chord corners.
+ */
+export function buildSatelliteOrbitalRingUnits(
+  satLonDeg: number,
+  satLatDeg: number,
+  track: readonly { readonly lon: number; readonly lat: number }[],
+  segments = 128,
+): readonly Vec3d[] {
+  const safeSegs = Math.max(32, Math.floor(segments));
+  let maxLatDeg = Math.abs(satLatDeg);
+  let ascending = true;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < track.length; i += 1) {
+    const pt = track[i]!;
+    if (!Number.isFinite(pt.lat) || !Number.isFinite(pt.lon)) continue;
+    const absL = Math.abs(pt.lat);
+    if (absL > maxLatDeg) {
+      maxLatDeg = absL;
+    }
+    const dLat = pt.lat - satLatDeg;
+    let dLon = pt.lon - satLonDeg;
+    if (dLon > 180) dLon -= 360;
+    if (dLon < -180) dLon += 360;
+    const distSq = dLat * dLat + dLon * dLon;
+    if (distSq < bestDistSq && i + 1 < track.length) {
+      const nxt = track[i + 1]!;
+      if (Number.isFinite(nxt.lat)) {
+        bestDistSq = distSq;
+        ascending = nxt.lat >= pt.lat;
+      }
+    }
+  }
+
+  const phi = Math.max(-89.5, Math.min(89.5, satLatDeg)) * DEG2RAD;
+  const lam = satLonDeg * DEG2RAD;
+  const inc = Math.max(Math.abs(phi) + 1e-4, Math.min(89.5 * DEG2RAD, maxLatDeg * DEG2RAD));
+
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+  const cosLam = Math.cos(lam);
+  const sinLam = Math.sin(lam);
+
+  // Unit radial to satellite (U) and local tangent East / North basis
+  const uVec: Vec3d = { x: cosPhi * cosLam, y: cosPhi * sinLam, z: sinPhi };
+  const eEast: Vec3d = { x: -sinLam, y: cosLam, z: 0 };
+  const eNorth: Vec3d = { x: -sinPhi * cosLam, y: -sinPhi * sinLam, z: cosPhi };
+
+  // Exact spherical trigonometry: cos(inc) = cos(phi) * cos(az)
+  const cosAz = Math.max(-1, Math.min(1, Math.cos(inc) / Math.max(1e-5, cosPhi)));
+  const sinAz = (ascending ? 1 : -1) * Math.sqrt(Math.max(0, 1 - cosAz * cosAz));
+  const vVec = vec3Normalize(vec3Add(vec3Scale(eEast, cosAz), vec3Scale(eNorth, sinAz)));
+
+  const out: Vec3d[] = [];
+  for (let k = 0; k <= safeSegs; k += 1) {
+    const theta = (k / safeSegs) * Math.PI * 2;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    out.push({
+      x: uVec.x * ct + vVec.x * st,
+      y: uVec.y * ct + vVec.y * st,
+      z: uVec.z * ct + vVec.z * st,
+    });
+  }
+  return out;
 }
 
 /**

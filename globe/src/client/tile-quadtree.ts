@@ -54,6 +54,9 @@ export const WORLD_LIGHT_TILE_TEMPLATE =
   "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}";
 export const GIBS_BLUEMARBLE_TILE_TEMPLATE =
   "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_ShadedRelief_Bathymetry/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpg";
+export const GIBS_BLACK_MARBLE_TILE_TEMPLATE =
+  "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png";
+export const BLACK_MARBLE_MAX_ZOOM = 8;
 
 const STRICT_UTC_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_MERCATOR_LAT = 85.05112877980659;
@@ -250,6 +253,18 @@ export function getMaxTileZoom(body: TiledBodyId, basemap: BasemapMode): number 
 export function tileCoordKey(body: TiledBodyId, basemap: BasemapMode, utcDate: string, z: number, x: number, y: number): string {
   const layerTag = body === "earth" ? (basemap === "satellite" && utcDate ? `sat-${utcDate}` : basemap) : body;
   return `${body}:${layerTag}:${z}/${x}/${y}`;
+}
+
+export function nightLightsTileKey(z: number, x: number, y: number): string {
+  return `earth:night-lights:${z}/${x}/${y}`;
+}
+
+export function buildNightLightsTileUrl(z: number, x: number, y: number): string {
+  const safeZ = Math.max(0, Math.min(BLACK_MARBLE_MAX_ZOOM, Math.floor(z)));
+  return GIBS_BLACK_MARBLE_TILE_TEMPLATE
+    .replace("{z}", String(safeZ))
+    .replace("{y}", String(y))
+    .replace("{x}", String(x));
 }
 
 export function buildPlanetaryTileUrl(

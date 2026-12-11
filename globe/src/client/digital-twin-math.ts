@@ -11,7 +11,7 @@
  *
  * Strictly zero DOM globals so both browser bundles and Node test suites import cleanly.
  */
-import { AU_KM, getSolarBodyMetadata, type SolarBodyState } from "../slices/solar/ephemeris.js";
+import { AU_KM, computeEarthHeliocentricAu, getSolarBodyMetadata, type SolarBodyState } from "../slices/solar/ephemeris.js";
 
 export interface Vec3d {
   readonly x: number;
@@ -72,6 +72,32 @@ export interface ProjectedPoint2D {
   readonly y: number;
   readonly depthKm: number;
   readonly visible: boolean;
+}
+
+export interface SubsolarPointState {
+  /** Subsolar latitude (solar declination) in degrees (-23.44..+23.44) */
+  readonly latDeg: number;
+  /** Subsolar longitude in degrees (-180..180) */
+  readonly lonDeg: number;
+  /** Center-to-center Earth-Sun heliocentric distance in km */
+  readonly heliocentricKm: number;
+  /** Center-to-center Earth-Sun heliocentric distance in AU */
+  readonly heliocentricAu: number;
+  /** Exact surface-to-Sun distance from the subsolar point (closest point on Earth to Sun) in km */
+  readonly surfaceDistanceToSunKm: number;
+  /** Westward ground sweep speed of the subsolar point along its parallel in km/h */
+  readonly groundSpeedKmh: number;
+  /** Float64 J2000 world position (km) of the subsolar point on Earth's surface */
+  readonly worldPosKm: Vec3d;
+  /** Unit outward normal in Earth body-fixed coordinates pointing toward the Sun */
+  readonly localUnit: Vec3d;
+}
+
+export interface SubsolarTrailSample {
+  readonly utcMs: number;
+  readonly latDeg: number;
+  readonly lonDeg: number;
+  readonly localUnit: Vec3d;
 }
 
 export const DEG2RAD = Math.PI / 180;
@@ -370,6 +396,110 @@ export function bodyStateToWorldKm(state: Pick<SolarBodyState, "xAu" | "yAu" | "
     y: state.yAu * AU_KM,
     z: state.zAu * AU_KM,
   };
+}
+
+const EARTH_MEAN_RADIUS_KM = 6_371;
+const TROPICAL_YEAR_MS = 365.2422 * MS_PER_DAY;
+
+/**
+ * Computes the exact live Subsolar Point (the point on Earth's surface directly beneath the Sun
+ * and closest to the Sun) from UTC time and Earth's J2000 heliocentric position (km).
+ */
+export function computeSubsolarPoint(utcDate: Date, earthPosKm: Vec3d): SubsolarPointState {
+  const basis = computeBodyOrientationBasis("earth", utcDate, earthPosKm, earthPosKm);
+  const sunDir = vec3Normalize(vec3Scale(earthPosKm, -1));
+  const localSun = vec3Normalize(worldToLocalDirection(sunDir, basis));
+  const latDeg = Math.asin(Math.max(-1, Math.min(1, localSun.z))) * RAD2DEG;
+  const lonDeg = wrapLonDeg(Math.atan2(localSun.y, localSun.x) * RAD2DEG);
+  const heliocentricKm = vec3Length(earthPosKm);
+  const heliocentricAu = heliocentricKm / AU_KM;
+  const surfaceDistanceToSunKm = Math.max(0, heliocentricKm - EARTH_MEAN_RADIUS_KM);
+  const groundSpeedKmh = (2 * Math.PI * EARTH_MEAN_RADIUS_KM * Math.cos(latDeg * DEG2RAD)) / 24;
+  const worldPosKm = surfaceLatLonToWorldKm(earthPosKm, basis, EARTH_MEAN_RADIUS_KM, lonDeg, latDeg, 0);
+  return {
+    latDeg,
+    lonDeg,
+    heliocentricKm,
+    heliocentricAu,
+    surfaceDistanceToSunKm,
+    groundSpeedKmh,
+    worldPosKm,
+    localUnit: localSun,
+  };
+}
+
+/**
+ * Evaluates the exact subsolar point for any UTC millisecond epoch using Earth's Keplerian orbit.
+ */
+export function computeSubsolarAtUtcMs(utcMs: number): SubsolarPointState {
+  const safeMs = Number.isFinite(utcMs) ? utcMs : Date.now();
+  const atUtc = new Date(safeMs);
+  const earthAu = computeEarthHeliocentricAu(atUtc);
+  const earthPosKm: Vec3d = {
+    x: earthAu.xAu * AU_KM,
+    y: earthAu.yAu * AU_KM,
+    z: earthAu.zAu * AU_KM,
+  };
+  return computeSubsolarPoint(atUtc, earthPosKm);
+}
+
+/**
+ * Samples smoothly spaced subsolar surface points between `fromMs` (exclusive) and `toMs` (inclusive)
+ * so fast Time Warp never creates jagged chord jumps across Earth's curved surface.
+ */
+export function sampleSubsolarTrailSegment(
+  fromMs: number,
+  toMs: number,
+  maxStepMs = 900_000,
+  maxSamples = 256,
+): readonly SubsolarTrailSample[] {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs === toMs) {
+    return [];
+  }
+  const delta = toMs - fromMs;
+  const absDelta = Math.abs(delta);
+  const safeMaxStep = Math.max(60_000, maxStepMs);
+  const safeMaxSamples = Math.max(1, Math.min(4_000, Math.floor(maxSamples)));
+  const steps = Math.max(1, Math.min(safeMaxSamples, Math.ceil(absDelta / safeMaxStep)));
+  const out: SubsolarTrailSample[] = [];
+  for (let i = 1; i <= steps; i += 1) {
+    const ms = i === steps ? toMs : fromMs + (delta * i) / steps;
+    const pt = computeSubsolarAtUtcMs(ms);
+    out.push({
+      utcMs: ms,
+      latDeg: pt.latDeg,
+      lonDeg: pt.lonDeg,
+      localUnit: pt.localUnit,
+    });
+  }
+  return out;
+}
+
+/**
+ * Computes a complete 365-day subsolar exposure sweep (default 3,650 astronomical steps)
+ * ending at `endUtcDate`, revealing the dense solstice dwell bands along the Tropics of
+ * Cancer & Capricorn (~+/-23.44 deg) vs rapid equinox crossings across the equatorial belt.
+ */
+export function sampleSubsolarYearSweep(
+  endUtcDate: Date = new Date(),
+  stepCount = 3_650,
+): readonly SubsolarTrailSample[] {
+  const endMs = Number.isFinite(endUtcDate.getTime()) ? endUtcDate.getTime() : Date.now();
+  const startMs = endMs - TROPICAL_YEAR_MS;
+  const count = Math.max(365, Math.min(4_000, Math.floor(stepCount)));
+  const out: SubsolarTrailSample[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const frac = count > 1 ? i / (count - 1) : 1;
+    const ms = startMs + TROPICAL_YEAR_MS * frac;
+    const pt = computeSubsolarAtUtcMs(ms);
+    out.push({
+      utcMs: ms,
+      latDeg: pt.latDeg,
+      lonDeg: pt.lonDeg,
+      localUnit: pt.localUnit,
+    });
+  }
+  return out;
 }
 
 /**

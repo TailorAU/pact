@@ -5,6 +5,10 @@
  * Node test suites import this module cleanly.
  */
 
+import type { SubsolarPointState } from "./digital-twin-math.js";
+
+export type { SubsolarPointState };
+
 export type GeoJsonPosition = readonly number[];
 
 export interface GeoJsonPoint {
@@ -249,5 +253,10 @@ export interface PactGlobeHandle {
   setTimelineTime(isoDate: string): void;
   flyTo(target: PactGlobeFlyToTarget): void;
   setBasemap(basemap: PactGlobeBasemap): void;
+  setSubsolarSpotlight(enabled: boolean): void;
+  getSubsolarPoint(): SubsolarPointState | null;
+  setSubsolarPaintEnabled(enabled: boolean): void;
+  paintSubsolarYear(): void;
+  clearSubsolarPaint(): void;
   dispose(): void;
 }

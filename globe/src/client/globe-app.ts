@@ -39,6 +39,7 @@ import {
 } from "../slices/ux/index.js";
 import {
   getDefaultFocusDistanceKm,
+  type SubsolarPointState,
   type TwinCameraState,
 } from "./digital-twin-math.js";
 import {
@@ -294,7 +295,13 @@ function bootGlobeApp(): void {
   );
 
   let solarInspectorOpen = false;
-  let solarInspectorMode: "body" | "weather" = "body";
+  let solarInspectorMode: "body" | "weather" | "subsolar" = "body";
+  let subsolarSpotlightOn = false;
+  let subsolarTrackingOn = false;
+  let subsolarPaintOn = false;
+  let subsolarTrailCount = 0;
+  let subsolarTrailIsYearSweep = false;
+  let latestSubsolarState: SubsolarPointState | null = null;
   let teleopOpen = false;
   let datePopoverOpen = false;
   let axiomsOpen = false;
@@ -517,6 +524,14 @@ function bootGlobeApp(): void {
   btnOrbits.type = "button";
   btnOrbits.setAttribute("aria-label", "Toggle live Earth orbital satellites");
 
+  // Subsolar Point Spotlight toggle (OFF by default on cold load)
+  const btnSubsolar = createTextElement("button", "pg-btn pg-btn-compact pg-subsolar-pill-btn", "Sun Spot");
+  btnSubsolar.id = "pg-subsolar-btn";
+  btnSubsolar.type = "button";
+  btnSubsolar.setAttribute("aria-pressed", "false");
+  btnSubsolar.setAttribute("aria-label", "Toggle live Subsolar Point spotlight and surface exposure paint");
+  btnSubsolar.title = "Toggle live Subsolar Point spotlight (closest point on Earth to Sun)";
+
   // Solar orbits toggle
   const btnSolarOrbits = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orbits");
   btnSolarOrbits.id = "pg-solar-orbits-btn";
@@ -544,6 +559,7 @@ function bootGlobeApp(): void {
     btnBasemapDark,
     btnBasemapLight,
     btnBasemapSatellite,
+    btnSubsolar,
     btnFlights,
     btnEnergy,
     btnEarth,
@@ -559,6 +575,7 @@ function bootGlobeApp(): void {
     btnBasemapDark,
     btnBasemapLight,
     btnBasemapSatellite,
+    btnSubsolar,
     btnFlights,
     btnEnergy,
     btnEarth,
@@ -1383,6 +1400,8 @@ function bootGlobeApp(): void {
     syncSpaceWeatherUi();
     syncLayerButtons();
     syncBasemapButtons();
+    btnSubsolar.setAttribute("aria-pressed", String(subsolarSpotlightOn));
+    btnSubsolar.classList.toggle("pg-btn-active", subsolarSpotlightOn);
   }
 
   function syncPanels(): void {
@@ -1704,6 +1723,10 @@ function bootGlobeApp(): void {
       showEnergyPanel(lastEnergyPayload);
       return;
     }
+    if (feature.kind === "subsolar") {
+      renderSubsolarInspector(true);
+      return;
+    }
     detailBody.replaceChildren();
     detailTitle.textContent = feature.title;
     const card = createTextElement("div", "pg-card");
@@ -1897,7 +1920,7 @@ function bootGlobeApp(): void {
     syncPanels();
   }
 
-  // --- Body & Space Weather Inspector ---
+  // --- Body, Space Weather & Subsolar Point Inspector ---
   let inspectorRenderedBodyId: string | null = null;
   let inspectorHelioValue: HTMLElement | null = null;
   let inspectorEarthDistValue: HTMLElement | null = null;
@@ -1905,9 +1928,207 @@ function bootGlobeApp(): void {
   let inspectorVelocityValue: HTMLElement | null = null;
   let inspectorCoordsLine: HTMLElement | null = null;
 
+  let subsolarLatVal: HTMLElement | null = null;
+  let subsolarLonVal: HTMLElement | null = null;
+  let subsolarDistVal: HTMLElement | null = null;
+  let subsolarSpeedVal: HTMLElement | null = null;
+  let subsolarPaintStatusEl: HTMLElement | null = null;
+  let subsolarTrackBtn: HTMLButtonElement | null = null;
+  let subsolarPaintBtn: HTMLButtonElement | null = null;
+
+  function formatSubsolarLat(latDeg: number): string {
+    return `${Math.abs(latDeg).toFixed(2)}° ${latDeg >= 0 ? "N" : "S"}`;
+  }
+
+  function formatSubsolarLon(lonDeg: number): string {
+    return `${Math.abs(lonDeg).toFixed(2)}° ${lonDeg >= 0 ? "E" : "W"}`;
+  }
+
+  function syncSubsolarInspectorValues(): void {
+    const sub = latestSubsolarState ?? twinController?.getSubsolarPoint() ?? null;
+    if (sub && subsolarLatVal && subsolarLonVal && subsolarDistVal && subsolarSpeedVal) {
+      subsolarLatVal.textContent = formatSubsolarLat(sub.latDeg);
+      subsolarLonVal.textContent = formatSubsolarLon(sub.lonDeg);
+      subsolarDistVal.textContent = `${(sub.surfaceDistanceToSunKm / 1_000_000).toFixed(2)} Mkm`;
+      subsolarSpeedVal.textContent = `${Math.round(sub.groundSpeedKmh).toLocaleString("en-US")} km/h`;
+    }
+    if (subsolarTrackBtn) {
+      subsolarTrackBtn.setAttribute("aria-pressed", String(subsolarTrackingOn));
+      subsolarTrackBtn.classList.toggle("pg-btn-active", subsolarTrackingOn);
+      subsolarTrackBtn.textContent = subsolarTrackingOn ? "Tracking On" : "Track Spotlight";
+    }
+    if (subsolarPaintBtn) {
+      subsolarPaintBtn.setAttribute("aria-pressed", String(subsolarPaintOn));
+      subsolarPaintBtn.classList.toggle("pg-btn-active", subsolarPaintOn);
+      subsolarPaintBtn.textContent = subsolarPaintOn ? "Paint Path: ON" : "Paint Path";
+    }
+    if (subsolarPaintStatusEl) {
+      if (!subsolarPaintOn || subsolarTrailCount === 0) {
+        subsolarPaintStatusEl.textContent =
+          "Surface Paint: OFF — toggle Paint Path or Paint 1 Yr to trace golden solar exposure over Earth.";
+      } else if (subsolarTrailIsYearSweep) {
+        subsolarPaintStatusEl.textContent = `Surface Paint: ${subsolarTrailCount.toLocaleString("en-US")} pts · 1-Yr Solstice Dwell (±23.4°) & Equinox Sweep`;
+      } else {
+        subsolarPaintStatusEl.textContent = `Surface Paint: ${subsolarTrailCount.toLocaleString("en-US")} live pts (advance clock or Time Warp to sweep)`;
+      }
+    }
+  }
+
+  function renderSubsolarInspector(openPanel: boolean): void {
+    const alreadySubsolar =
+      solarInspectorMode === "subsolar" &&
+      subsolarLatVal !== null &&
+      subsolarLonVal !== null &&
+      subsolarDistVal !== null &&
+      subsolarSpeedVal !== null;
+    if (alreadySubsolar) {
+      syncSubsolarInspectorValues();
+      if (openPanel && !solarInspectorOpen) {
+        solarInspectorOpen = true;
+        datePopoverOpen = false;
+        syncPanels();
+      }
+      return;
+    }
+
+    solarInspectorMode = "subsolar";
+    inspectorRenderedBodyId = null;
+    solarInspectorSwatch.style.background = "#fbbf24";
+    solarInspectorTitle.textContent = "☀ Subsolar Point";
+    solarInspectorBody.replaceChildren();
+
+    const headerCard = createTextElement("div", "pg-card");
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    badgeRow.append(
+      createTextElement("span", "pg-badge pg-badge-system", "CLOSEST TO SUN"),
+      createTextElement("span", "pg-badge pg-badge-live", "90° SOLAR ZENITH"),
+    );
+    headerCard.append(
+      badgeRow,
+      createTextElement(
+        "div",
+        "pg-meta-row",
+        "Exact point on Earth's surface directly beneath the Sun where solar rays strike at 90° zenith.",
+      ),
+    );
+
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const makeCell = (label: string, id: string): HTMLElement => {
+      const cell = createTextElement("div", "pg-telemetry-cell");
+      cell.append(createTextElement("span", "pg-telemetry-label", label));
+      const val = createTextElement("span", "pg-telemetry-value", "—");
+      val.id = id;
+      cell.append(val);
+      grid.append(cell);
+      return val;
+    };
+    subsolarLatVal = makeCell("Latitude", "pg-subsolar-lat");
+    subsolarLonVal = makeCell("Longitude", "pg-subsolar-lon");
+    subsolarDistVal = makeCell("Sun Distance", "pg-subsolar-dist");
+    subsolarSpeedVal = makeCell("Ground Speed", "pg-subsolar-speed");
+
+    const navCard = createTextElement("div", "pg-card");
+    navCard.append(createTextElement("span", "pg-telemetry-label", "Spotlight Camera"));
+    const navRow = createTextElement("div", "pg-subsolar-actions");
+    const btnFly = createTextElement("button", "pg-btn pg-btn-compact pg-btn-primary", "Fly to Spotlight");
+    btnFly.id = "pg-subsolar-fly-btn";
+    btnFly.type = "button";
+    btnFly.addEventListener("click", () => {
+      if (!subsolarSpotlightOn) {
+        subsolarSpotlightOn = true;
+        twinController?.setSubsolarSpotlight(true);
+        syncContextualHud();
+      }
+      twinController?.flyToSubsolar(900);
+    });
+
+    const btnTrack = createTextElement("button", "pg-btn pg-btn-compact", "Track Spotlight");
+    btnTrack.id = "pg-subsolar-track-btn";
+    btnTrack.type = "button";
+    btnTrack.setAttribute("aria-pressed", String(subsolarTrackingOn));
+    btnTrack.addEventListener("click", () => {
+      subsolarTrackingOn = !subsolarTrackingOn;
+      if (subsolarTrackingOn && !subsolarSpotlightOn) {
+        subsolarSpotlightOn = true;
+        twinController?.setSubsolarSpotlight(true);
+        syncContextualHud();
+      }
+      twinController?.setSubsolarTracking(subsolarTrackingOn);
+      syncSubsolarInspectorValues();
+    });
+    subsolarTrackBtn = btnTrack;
+    navRow.append(btnFly, btnTrack);
+    navCard.append(navRow);
+
+    const paintCard = createTextElement("div", "pg-card");
+    paintCard.append(createTextElement("span", "pg-telemetry-label", "Earth Surface Exposure Paint"));
+    const paintRow = createTextElement("div", "pg-subsolar-actions");
+    const btnPaint = createTextElement("button", "pg-btn pg-btn-compact", "Paint Path");
+    btnPaint.id = "pg-subsolar-paint-btn";
+    btnPaint.type = "button";
+    btnPaint.setAttribute("aria-pressed", String(subsolarPaintOn));
+    btnPaint.addEventListener("click", () => {
+      subsolarPaintOn = !subsolarPaintOn;
+      twinController?.setSubsolarPaintEnabled(subsolarPaintOn);
+      subsolarTrailCount = twinController?.getSubsolarTrailCount() ?? 0;
+      if (!subsolarPaintOn) {
+        subsolarTrailIsYearSweep = false;
+      }
+      syncSubsolarInspectorValues();
+    });
+    subsolarPaintBtn = btnPaint;
+
+    const btnPaintYear = createTextElement("button", "pg-btn pg-btn-compact pg-subsolar-pill-btn", "Paint 1 Yr");
+    btnPaintYear.id = "pg-subsolar-paint-year-btn";
+    btnPaintYear.type = "button";
+    btnPaintYear.title = "Paint a full 365-day subsolar sweep across Earth showing solstice dwell bands along ±23.4°";
+    btnPaintYear.addEventListener("click", () => {
+      twinController?.paintSubsolarYear();
+      subsolarPaintOn = true;
+      subsolarTrailIsYearSweep = true;
+      subsolarTrailCount = twinController?.getSubsolarTrailCount() ?? 3_650;
+      syncSubsolarInspectorValues();
+    });
+
+    const btnClearPaint = createTextElement("button", "pg-btn pg-btn-compact", "Clear Paint");
+    btnClearPaint.id = "pg-subsolar-clear-paint-btn";
+    btnClearPaint.type = "button";
+    btnClearPaint.addEventListener("click", () => {
+      twinController?.clearSubsolarPaint();
+      subsolarPaintOn = false;
+      subsolarTrailIsYearSweep = false;
+      subsolarTrailCount = 0;
+      syncSubsolarInspectorValues();
+    });
+    paintRow.append(btnPaint, btnPaintYear, btnClearPaint);
+
+    subsolarPaintStatusEl = createTextElement("div", "pg-meta-row", "");
+    subsolarPaintStatusEl.id = "pg-subsolar-paint-status";
+    paintCard.append(paintRow, subsolarPaintStatusEl);
+
+    solarInspectorBody.append(headerCard, grid, navCard, paintCard);
+    syncSubsolarInspectorValues();
+    if (openPanel) {
+      solarInspectorOpen = true;
+      datePopoverOpen = false;
+      syncPanels();
+    }
+  }
+
+  function clearSubsolarInspectorRefs(): void {
+    subsolarLatVal = null;
+    subsolarLonVal = null;
+    subsolarDistVal = null;
+    subsolarSpeedVal = null;
+    subsolarPaintStatusEl = null;
+    subsolarTrackBtn = null;
+    subsolarPaintBtn = null;
+  }
+
   function renderSolarSpaceWeatherInspector(): void {
     solarInspectorMode = "weather";
     inspectorRenderedBodyId = null;
+    clearSubsolarInspectorRefs();
     solarInspectorSwatch.style.background = "#fbbf24";
     solarInspectorTitle.textContent = "NOAA SWPC Space Weather";
     solarInspectorBody.replaceChildren();
@@ -1986,6 +2207,7 @@ function bootGlobeApp(): void {
     }
 
     inspectorRenderedBodyId = body.id;
+    clearSubsolarInspectorRefs();
     solarInspectorSwatch.style.background = meta?.color ?? "#38bdf8";
     solarInspectorTitle.textContent = body.name;
     solarInspectorBody.replaceChildren();
@@ -2641,7 +2863,8 @@ function bootGlobeApp(): void {
   twinController = createDigitalTwinRenderer(container, initialSetup.camera, {
     onSelectBody: (body, meta, userInitiated) => {
       activeFocusBodyId = body.id;
-      if (userInitiated && body.id !== "sun" && !qldDrawerOpen) {
+      const keepSubsolarOpen = body.id === "earth" && solarInspectorOpen && solarInspectorMode === "subsolar";
+      if (userInitiated && body.id !== "sun" && !qldDrawerOpen && !keepSubsolarOpen) {
         renderSolarBodyInspector(body, meta, true);
       } else if (body.id === "sun") {
         solarInspectorOpen = false;
@@ -2690,6 +2913,17 @@ function bootGlobeApp(): void {
 
       if (telemetry.focusBody && solarInspectorOpen && solarInspectorMode === "body") {
         renderSolarBodyInspector(telemetry.focusBody, getSolarBodyMetadata(telemetry.focusBody.id), false);
+      }
+      latestSubsolarState = telemetry.subsolarPoint;
+      subsolarSpotlightOn = telemetry.subsolarSpotlightEnabled;
+      subsolarTrackingOn = telemetry.subsolarTracking;
+      subsolarPaintOn = telemetry.subsolarPaintEnabled;
+      subsolarTrailCount = telemetry.subsolarTrailCount;
+      subsolarTrailIsYearSweep = telemetry.subsolarTrailIsYearSweep;
+      btnSubsolar.setAttribute("aria-pressed", String(subsolarSpotlightOn));
+      btnSubsolar.classList.toggle("pg-btn-active", subsolarSpotlightOn);
+      if (solarInspectorOpen && solarInspectorMode === "subsolar") {
+        syncSubsolarInspectorValues();
       }
     },
   });
@@ -2928,6 +3162,23 @@ function bootGlobeApp(): void {
   btnEnergy.addEventListener("click", () => toggleTelemetryLayer("energy"));
   btnEarth.addEventListener("click", () => toggleTelemetryLayer("earth"));
   btnOrbits.addEventListener("click", () => toggleTelemetryLayer("orbits"));
+
+  btnSubsolar.addEventListener("click", () => {
+    const next = !subsolarSpotlightOn;
+    subsolarSpotlightOn = next;
+    twinController?.setSubsolarSpotlight(next);
+    if (!next) {
+      subsolarTrackingOn = false;
+      if (solarInspectorOpen && solarInspectorMode === "subsolar") {
+        solarInspectorOpen = false;
+        syncPanels();
+      }
+    } else {
+      latestSubsolarState = twinController?.getSubsolarPoint() ?? latestSubsolarState;
+      renderSubsolarInspector(true);
+    }
+    syncContextualHud();
+  });
 
   btnQldPill.addEventListener("click", () => {
     const opening = !qldDrawerOpen;

@@ -218,7 +218,9 @@ test("Roman Dec 7, 2026 First-Light Deep-Sky Targets: exact J2000 equatorial->ec
   for (const t of FALLBACK_ROMAN_FIRST_LIGHT_TARGETS) {
     assert.ok(Math.abs(vec3Length(t.unitDirEcliptic) - 1) < 1e-9);
     assert.equal(t.releaseDate, "2026-12-07");
-    assert.match(t.nasaGalleryUrl, /^https:\/\/.*nasa\.gov\//);
+    const galleryUrl = new URL(t.nasaGalleryUrl);
+    assert.equal(galleryUrl.protocol, "https:");
+    assert.ok(galleryUrl.hostname === "nasa.gov" || galleryUrl.hostname.endsWith(".nasa.gov"));
   }
 
   // 4. Sgr A* aligns right onto the rendered 3D Milky Way Galactic Center basis!

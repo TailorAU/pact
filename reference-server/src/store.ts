@@ -12,8 +12,73 @@
  * non-exhaustive `subset` shapes), it is marked so in a comment.
  */
 
+import { createHash } from 'node:crypto';
+
 export type Phase = 'forming' | 'negotiating' | 'converged' | 'escalated' | 'closed';
 export type Liveness = 'live' | 'stale';
+export type EffectClass = 'internal-reversible' | 'external-irreversible';
+export type HumanAttestationRequirement = 'required' | 'not-required';
+export type ApprovalPolicy = 'auto' | 'single' | 'majority' | 'unanimous' | 'objection-based';
+export type ProposalStatus =
+  | 'open'
+  | 'approved'
+  | 'merged'
+  | 'auto-merged'
+  | 'AwaitingAttestation'
+  | 'Settled'
+  | 'rejected'
+  | 'withdrawn';
+
+export interface CredentialRegistryCredential {
+  id: string;
+  revoked?: boolean;
+  public_key?: string;
+  type?: string;
+}
+
+export interface CredentialRegistryPrincipal {
+  id: string;
+  credentials?: CredentialRegistryCredential[];
+  tombstoned_at?: string;
+}
+
+export interface CredentialRegistry {
+  version?: string;
+  principals: CredentialRegistryPrincipal[];
+}
+
+/** §25.5 fail-closed effect classification floor (spec/v2.3/resource-types.yaml). */
+export function defaultEffectClassification(resourceType: string): {
+  effect_class: EffectClass;
+  human_attestation: HumanAttestationRequirement;
+} {
+  if (resourceType === 'document' || resourceType === 'fact') {
+    return { effect_class: 'internal-reversible', human_attestation: 'not-required' };
+  }
+  // Unclassified is not internal (§25.5): transaction, record, and any unknown
+  // resource type fail closed to external-irreversible / required.
+  return { effect_class: 'external-irreversible', human_attestation: 'required' };
+}
+
+/** Deterministic RFC 8785-style canonical JSON serialization for payload hashing. */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalJson(entry)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+/** §25.7 check 4: base64url SHA-256 of canonical JSON payload. */
+export function computePayloadHash(payload: unknown): string {
+  return createHash('sha256').update(canonicalJson(payload), 'utf8').digest('base64url');
+}
 
 /** A published constraint (§4.4.5 / §10.3). */
 export interface Constraint {
@@ -32,6 +97,7 @@ export interface Obligation {
   principal_id: string;
   kind: 'vote' | 'respond' | 'sign' | 'ack';
   event_ref: string;
+  effect_class?: EffectClass;
   created_at: string;
   due_by?: string;
   discharged_at: string | null;
@@ -72,10 +138,33 @@ export interface PactEvent {
 
 export interface Proposal {
   id: string;
-  status: 'open' | 'approved' | 'rejected' | 'withdrawn';
+  status: ProposalStatus;
   required_voters: string[];
   voted_by: string[];
   due_by?: string;
+  // §25 execution-boundary state
+  effect_class: EffectClass;
+  human_attestation: HumanAttestationRequirement;
+  required_principals: string[];
+  effect_scope?: string;
+  payload?: unknown;
+  payload_hash?: string;
+  ttl_seconds?: number;
+  created_at: string;
+  created_at_ms: number;
+  ttl_expires_at_ms?: number;
+  ttl_expired_at?: string;
+  merged_at?: string;
+  merged_by?: string;
+  blocked_at?: string;
+  blocked_reason?: string;
+  attested: boolean;
+  authorization_proof: Record<string, unknown> | null;
+  attestations: Record<string, unknown>[];
+  signature_records: Record<string, unknown>[];
+  settled: boolean;
+  executed: boolean;
+  revision: number;
 }
 
 export interface Fabric {
@@ -92,6 +181,16 @@ export interface Fabric {
   heartbeat_timeout_seconds: number;
   /** server "now" override used only by deterministic fixtures. */
   clock_iso?: string;
+  /** §25 execution-boundary metadata */
+  resource_type: string;
+  effect_class: EffectClass;
+  human_attestation: HumanAttestationRequirement;
+  approval_policy: ApprovalPolicy;
+  required_principals: string[];
+  credential_registry?: CredentialRegistry;
+  consumed_nonces: string[];
+  done_by: string[];
+  document_state: 'draft' | 'merged';
   seq: number;
 }
 
@@ -273,6 +372,14 @@ export class Store {
         events: [],
         policy: { max_disclosure_ceiling: 2 },
         heartbeat_timeout_seconds: 60,
+        resource_type: 'document',
+        effect_class: 'internal-reversible',
+        human_attestation: 'not-required',
+        approval_policy: 'single',
+        required_principals: [],
+        consumed_nonces: [],
+        done_by: [],
+        document_state: 'draft',
         seq: 0,
       };
       this.fabrics.set(id, f);
@@ -373,6 +480,14 @@ export function seedFixtures(store: Store): void {
       policy: { max_disclosure_ceiling: 2 },
       heartbeat_timeout_seconds: 60,
       clock_iso: now,
+      resource_type: 'document',
+      effect_class: 'internal-reversible',
+      human_attestation: 'not-required',
+      approval_policy: 'single',
+      required_principals: [],
+      consumed_nonces: [],
+      done_by: [],
+      document_state: 'draft',
       seq: 0,
     };
     store.registerFabric(f);
@@ -449,6 +564,14 @@ export function seedFixtures(store: Store): void {
       events: [],
       policy: { max_disclosure_ceiling: 2 },
       heartbeat_timeout_seconds: 60,
+      resource_type: 'document',
+      effect_class: 'internal-reversible',
+      human_attestation: 'not-required',
+      approval_policy: 'single',
+      required_principals: [],
+      consumed_nonces: [],
+      done_by: [],
+      document_state: 'draft',
       seq: 0,
     };
     store.registerFabric(f);
@@ -500,11 +623,31 @@ export function seedFixtures(store: Store): void {
           required_voters: ['did:web:bob.example'],
           voted_by: [],
           due_by: '2026-05-16T10:00:00Z',
+          effect_class: 'internal-reversible',
+          human_attestation: 'not-required',
+          required_principals: [],
+          created_at: '2026-05-15T10:30:00Z',
+          created_at_ms: Date.parse('2026-05-15T10:30:00Z'),
+          attested: false,
+          authorization_proof: null,
+          attestations: [],
+          signature_records: [],
+          settled: false,
+          executed: false,
+          revision: 1,
         },
       ],
       events: [],
       policy: { max_disclosure_ceiling: 2 },
       heartbeat_timeout_seconds: 60,
+      resource_type: 'document',
+      effect_class: 'internal-reversible',
+      human_attestation: 'not-required',
+      approval_policy: 'single',
+      required_principals: [],
+      consumed_nonces: [],
+      done_by: [],
+      document_state: 'draft',
       seq: 0,
     };
     store.registerFabric(f);
@@ -563,6 +706,18 @@ function materializeFabric(store: Store, state: Record<string, unknown>): void {
     status: 'open',
     required_voters: index < pendingForKnox ? [KNOX_FIXTURE_PRINCIPAL] : [],
     voted_by: [],
+    effect_class: 'internal-reversible',
+    human_attestation: 'not-required',
+    required_principals: [],
+    created_at: FIXTURE_TIMESTAMP,
+    created_at_ms: Date.parse(FIXTURE_TIMESTAMP),
+    attested: false,
+    authorization_proof: null,
+    attestations: [],
+    signature_records: [],
+    settled: false,
+    executed: false,
+    revision: 1,
   }));
   const obligations: Obligation[] = Array.from({ length: pendingForKnox }, (_, index) => ({
     id: `obl_fixture_knox_${index + 1}`,
@@ -587,8 +742,143 @@ function materializeFabric(store: Store, state: Record<string, unknown>): void {
     events: [],
     policy: { max_disclosure_ceiling: 2 },
     heartbeat_timeout_seconds: 60,
+    resource_type: 'document',
+    effect_class: 'internal-reversible',
+    human_attestation: 'not-required',
+    approval_policy: 'single',
+    required_principals: [],
+    consumed_nonces: [],
+    done_by: [],
+    document_state: 'draft',
     seq: 0,
   });
+}
+
+function fixtureEffectClass(value: unknown): EffectClass | undefined {
+  return value === 'internal-reversible' || value === 'external-irreversible' ? value : undefined;
+}
+
+function fixtureHumanAttestation(value: unknown): HumanAttestationRequirement | undefined {
+  return value === 'required' || value === 'not-required' ? value : undefined;
+}
+
+function fixtureApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
+  return value === 'auto' ||
+    value === 'single' ||
+    value === 'majority' ||
+    value === 'unanimous' ||
+    value === 'objection-based'
+    ? value
+    : undefined;
+}
+
+function fixtureProposalStatus(value: unknown): ProposalStatus {
+  return value === 'open' ||
+    value === 'approved' ||
+    value === 'merged' ||
+    value === 'auto-merged' ||
+    value === 'AwaitingAttestation' ||
+    value === 'Settled' ||
+    value === 'rejected' ||
+    value === 'withdrawn'
+    ? value
+    : 'open';
+}
+
+function fixtureStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
+
+function fixtureCredentialRegistry(value: unknown): CredentialRegistry | undefined {
+  const obj = fixtureObject(value);
+  if (!obj || !Array.isArray(obj.principals)) return undefined;
+  const principals: CredentialRegistryPrincipal[] = fixtureObjects(obj.principals).flatMap((p) => {
+    if (typeof p.id !== 'string' || p.id.length === 0) return [];
+    const credentials: CredentialRegistryCredential[] = fixtureObjects(p.credentials).flatMap((c) => {
+      if (typeof c.id !== 'string' || c.id.length === 0) return [];
+      return [
+        {
+          id: c.id,
+          revoked: c.revoked === true,
+          ...(typeof c.public_key === 'string' ? { public_key: c.public_key } : {}),
+          ...(typeof c.type === 'string' ? { type: c.type } : {}),
+        },
+      ];
+    });
+    return [
+      {
+        id: p.id,
+        credentials,
+        ...(typeof p.tombstoned_at === 'string' ? { tombstoned_at: p.tombstoned_at } : {}),
+      },
+    ];
+  });
+  return {
+    ...(typeof obj.version === 'string' ? { version: obj.version } : {}),
+    principals,
+  };
+}
+
+function materializeSeededProposal(fabric: Fabric, raw: Record<string, unknown>): void {
+  const proposalId =
+    typeof raw.proposalId === 'string' && raw.proposalId.length > 0
+      ? raw.proposalId
+      : typeof raw.id === 'string' && raw.id.length > 0
+        ? raw.id
+        : '';
+  if (!proposalId) return;
+
+  const status = fixtureProposalStatus(raw.status);
+  const effectClass = fixtureEffectClass(raw.effect_class) ?? fabric.effect_class;
+  const humanAttestation: HumanAttestationRequirement =
+    effectClass === 'external-irreversible'
+      ? 'required'
+      : fixtureHumanAttestation(raw.human_attestation) ?? fabric.human_attestation;
+  const requiredPrincipals = fixtureStringArray(raw.required_principals);
+  const effectiveRequired =
+    requiredPrincipals.length > 0 ? requiredPrincipals : [...fabric.required_principals];
+  const payloadHash =
+    typeof raw.payload_hash === 'string' && raw.payload_hash.length > 0
+      ? raw.payload_hash
+      : raw.payload !== undefined
+        ? computePayloadHash(raw.payload)
+        : undefined;
+
+  const proposal: Proposal = {
+    id: proposalId,
+    status,
+    required_voters: fixtureStringArray(raw.required_voters),
+    voted_by: fixtureStringArray(raw.voted_by),
+    ...(typeof raw.due_by === 'string' ? { due_by: raw.due_by } : {}),
+    effect_class: effectClass,
+    human_attestation: humanAttestation,
+    required_principals: effectiveRequired,
+    ...(typeof raw.effect_scope === 'string' ? { effect_scope: raw.effect_scope } : {}),
+    ...(raw.payload !== undefined ? { payload: raw.payload } : {}),
+    ...(payloadHash !== undefined ? { payload_hash: payloadHash } : {}),
+    created_at: FIXTURE_TIMESTAMP,
+    created_at_ms: Date.parse(FIXTURE_TIMESTAMP),
+    ...(status === 'AwaitingAttestation'
+      ? { blocked_at: FIXTURE_TIMESTAMP, blocked_reason: 'attestation_missing' }
+      : {}),
+    attested: false,
+    authorization_proof: null,
+    attestations: [],
+    signature_records: [],
+    settled: status === 'Settled',
+    executed: false,
+    revision: 1,
+  };
+
+  fabric.proposals = fabric.proposals.filter((p) => p.id !== proposalId);
+  fabric.proposals.push(proposal);
+
+  for (const principalId of effectiveRequired) {
+    if (!fabric.required_principals.includes(principalId)) {
+      fabric.required_principals.push(principalId);
+    }
+  }
 }
 
 function materializeResource(store: Store, state: Record<string, unknown>): boolean {
@@ -606,6 +896,38 @@ function materializeResource(store: Store, state: Record<string, unknown>): bool
     fabric.heartbeat_timeout_seconds = state.heartbeat_timeout_seconds;
   }
   if (typeof state.server_clock === 'string') fabric.clock_iso = state.server_clock;
+
+  if (typeof state.resource_type === 'string' && state.resource_type.length > 0) {
+    fabric.resource_type = state.resource_type;
+    const defaults = defaultEffectClassification(state.resource_type);
+    fabric.effect_class = defaults.effect_class;
+    fabric.human_attestation = defaults.human_attestation;
+  }
+  const explicitEffectClass = fixtureEffectClass(state.effect_class);
+  if (explicitEffectClass) {
+    fabric.effect_class = explicitEffectClass;
+    if (explicitEffectClass === 'external-irreversible') {
+      fabric.human_attestation = 'required';
+    }
+  }
+  const explicitAttestation = fixtureHumanAttestation(state.human_attestation);
+  if (explicitAttestation) {
+    // §25.5/§25.6: external-irreversible always requires human attestation.
+    fabric.human_attestation =
+      fabric.effect_class === 'external-irreversible' ? 'required' : explicitAttestation;
+  }
+  const explicitPolicy = fixtureApprovalPolicy(state.approval_policy);
+  if (explicitPolicy) fabric.approval_policy = explicitPolicy;
+
+  const requiredPrincipals = fixtureStringArray(state.required_principals);
+  if (requiredPrincipals.length > 0) {
+    fabric.required_principals = requiredPrincipals;
+  }
+
+  const registry = fixtureCredentialRegistry(state.credential_registry);
+  if (registry) {
+    fabric.credential_registry = registry;
+  }
 
   const policy = fixtureObject(state.fabric_policy);
   if (
@@ -647,6 +969,14 @@ function materializeResource(store: Store, state: Record<string, unknown>): bool
         constraints: [],
       }];
     });
+  }
+
+  const seededProposal = fixtureObject(state.proposal);
+  if (seededProposal) {
+    materializeSeededProposal(fabric, seededProposal);
+  }
+  for (const item of fixtureObjects(state.proposals)) {
+    materializeSeededProposal(fabric, item);
   }
 
   return true;

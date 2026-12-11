@@ -114,10 +114,23 @@ class _ConnectedClient:
         data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         return await self.send_frame(_encode_ws_frame(OPCODE_TEXT, data))
 
-    async def close(self, code: int = 1000, reason: str = "") -> None:
-        if not self.closed:
-            await self.send_frame(_encode_close_frame(code, reason))
+    async def send_close(self, code: int = 1000, reason: str = "") -> bool:
+        """Send an RFC 6455 Close frame at most once and mark the client closed."""
+        if self.closed:
+            return False
+        async with self.write_lock:
+            if self.closed:
+                return False
             self.closed = True
+            try:
+                self.writer.write(_encode_close_frame(code, reason))
+                await self.writer.drain()
+                return True
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                return False
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self.send_close(code, reason)
         try:
             self.writer.close()
             await self.writer.wait_closed()
@@ -340,7 +353,7 @@ class TeleopWebSocketServer:
             payload = bytes(byte ^ mask_key[idx & 3] for idx, byte in enumerate(raw_payload))
 
             if opcode == OPCODE_CLOSE:
-                await client.send_frame(_encode_close_frame(1000, ""))
+                await client.send_close(1000, "")
                 return None
             if opcode == OPCODE_PING:
                 await client.send_frame(_encode_ws_frame(OPCODE_PONG, payload))

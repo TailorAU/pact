@@ -802,6 +802,93 @@ export function raycastFocusSphereLatLon(
   return { lonDeg, latDeg };
 }
 
+export const EARTH_OBLIQUITY_DEG = 23.43928;
+export const GALACTIC_ECLIPTIC_INCLINATION_DEG = 60.19;
+
+/**
+ * Exact spherical linear interpolation (slerp) between two unit vectors on the sphere.
+ */
+export function slerpUnitVec3(a: Vec3d, b: Vec3d, t: number): Vec3d {
+  const clampedT = Math.max(0, Math.min(1, t));
+  const dot = Math.max(-1, Math.min(1, vec3Dot(a, b)));
+  const omega = Math.acos(dot);
+  if (omega < 1e-5) {
+    return vec3Normalize({
+      x: a.x + (b.x - a.x) * clampedT,
+      y: a.y + (b.y - a.y) * clampedT,
+      z: a.z + (b.z - a.z) * clampedT,
+    });
+  }
+  const sinOmega = Math.sin(omega);
+  if (Math.abs(sinOmega) < 1e-6) {
+    return vec3Normalize({
+      x: a.x + (b.x - a.x) * clampedT,
+      y: a.y + (b.y - a.y) * clampedT,
+      z: a.z + (b.z - a.z) * clampedT,
+    });
+  }
+  const w0 = Math.sin((1 - clampedT) * omega) / sinOmega;
+  const w1 = Math.sin(clampedT * omega) / sinOmega;
+  return vec3Normalize({
+    x: a.x * w0 + b.x * w1,
+    y: a.y * w0 + b.y * w1,
+    z: a.z * w0 + b.z * w1,
+  });
+}
+
+/**
+ * Computes the analytical normalized subsolar annual dwell density [0..1] at geographic latitude `latDeg`:
+ * d(phi) = 1 / sqrt(max(0.012, sin^2(eps) - sin^2(phi))) for |phi| <= eps (23.439 deg), smoothly feathered outside.
+ * Peaks along the Tropics of Capricorn & Cancer (~+/-23.44 deg) where solar declination turns around at solstices.
+ */
+export function computeSubsolarDwellDensity(latDeg: number): number {
+  if (!Number.isFinite(latDeg)) {
+    return 0;
+  }
+  const absLat = Math.abs(latDeg);
+  if (absLat >= 24.15) {
+    return 0;
+  }
+  const sinEps = Math.sin(EARTH_OBLIQUITY_RAD);
+  const sinLat = Math.sin(latDeg * DEG2RAD);
+  const denom = Math.max(0.012, sinEps * sinEps - sinLat * sinLat);
+  const raw = 1 / Math.sqrt(denom);
+  const minRaw = 1 / sinEps;
+  const maxRaw = 1 / Math.sqrt(0.012);
+  const norm = Math.max(0, Math.min(1, (raw - minRaw) / (maxRaw - minRaw)));
+  if (absLat <= 23.15) {
+    return norm;
+  }
+  const f = (absLat - 23.15) / (24.15 - 23.15);
+  const smoothFade = 1 - f * f * (3 - 2 * f);
+  return norm * smoothFade;
+}
+
+/**
+ * Orthonormal J2000 Ecliptic Galactic Plane basis tilted at the real 60.2 deg inclination
+ * (east0 = Galactic Center in Sagittarius, pole = North Galactic Pole).
+ */
+export function computeGalacticPlaneBasis(): Basis3d {
+  const ngpLon = 179.321 * DEG2RAD;
+  const ngpLat = 29.811 * DEG2RAD;
+  const pole = vec3Normalize({
+    x: Math.cos(ngpLat) * Math.cos(ngpLon),
+    y: Math.cos(ngpLat) * Math.sin(ngpLon),
+    z: Math.sin(ngpLat),
+  });
+  const gcLon = 266.85 * DEG2RAD;
+  const gcLat = -5.54 * DEG2RAD;
+  const gcRaw: Vec3d = {
+    x: Math.cos(gcLat) * Math.cos(gcLon),
+    y: Math.cos(gcLat) * Math.sin(gcLon),
+    z: Math.sin(gcLat),
+  };
+  const proj = vec3Dot(gcRaw, pole);
+  const east0 = vec3Normalize(vec3Sub(gcRaw, vec3Scale(pole, proj)));
+  const east90 = vec3Normalize(vec3Cross(pole, east0));
+  return { east0, east90, pole };
+}
+
 /**
  * Formats a continuous human-readable scale / altitude readout across the entire 10-order-of-magnitude
  * continuum (from 500 m surface altitude to 200+ AU interstellar space).

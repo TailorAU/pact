@@ -29,6 +29,7 @@ import {
   clampTiltRad,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
+  computeGalacticPlaneBasis,
   computeSubsolarAtUtcMs,
   computeSubsolarPoint,
   computeTwinCameraFrame,
@@ -44,6 +45,7 @@ import {
   sampleSubsolarTrailSegment,
   sampleSubsolarYearSweep,
   screenPixelToWorldRay,
+  slerpUnitVec3,
   surfaceLatLonToWorldKm,
   vec3Add,
   vec3Cross,
@@ -910,6 +912,100 @@ function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): 
 
 // --- GLSL ES 3.00 Shaders ---
 
+const MILKY_WAY_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aQuad;
+uniform vec3 uForward;
+uniform vec3 uRight;
+uniform vec3 uUp;
+uniform float uTanHalfY;
+uniform float uAspect;
+out vec3 vDir;
+void main() {
+  gl_Position = vec4(aQuad, 0.99995, 1.0);
+  vDir = uForward + uRight * (aQuad.x * uTanHalfY * uAspect) + uUp * (aQuad.y * uTanHalfY);
+}`;
+
+const MILKY_WAY_FS = `#version 300 es
+precision highp float;
+in vec3 vDir;
+uniform vec3 uGalCenter;
+uniform vec3 uGalEast;
+uniform vec3 uGalNorth;
+out vec4 fragColor;
+
+float hash31(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+float noise3d(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+  float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+  float nx00 = mix(n000, n100, f.x);
+  float nx10 = mix(n010, n110, f.x);
+  float nx01 = mix(n001, n101, f.x);
+  float nx11 = mix(n011, n111, f.x);
+  float nxy0 = mix(nx00, nx10, f.y);
+  float nxy1 = mix(nx01, nx11, f.y);
+  return mix(nxy0, nxy1, f.z);
+}
+
+float fbm3(vec3 p) {
+  float acc = 0.0;
+  float amp = 0.52;
+  for (int i = 0; i < 4; i++) {
+    acc += amp * noise3d(p);
+    p = p * 2.08 + vec3(13.7, -9.2, 5.4);
+    amp *= 0.48;
+  }
+  return acc;
+}
+
+void main() {
+  vec3 d = normalize(vDir);
+  // Real J2000 Galactic coordinates tilted 60.2 deg to the Ecliptic plane
+  float gx = dot(d, uGalCenter);
+  float gy = dot(d, uGalEast);
+  float gz = dot(d, uGalNorth);
+  float galLon = atan(gy, gx);
+
+  // Subtle gossamer galactic plane envelope + wider starlight halo + Sagittarius core bulge
+  float bandCore = exp(-pow(gz / 0.145, 2.0));
+  float bandWide = exp(-pow(gz / 0.34, 2.0));
+  float coreDir = pow(max(0.0, cos(galLon) * 0.5 + 0.5), 2.4);
+  float bulge = exp(-pow(gz / 0.22, 2.0)) * coreDir;
+
+  vec3 gPos = vec3(gx, gy, gz * 2.4);
+  float clouds = fbm3(gPos * 3.6);
+  float fineWisps = fbm3(gPos * 8.2 + vec3(4.1, -2.7, 1.9));
+  float dustNoise = fbm3(gPos * 6.4 + vec3(-7.3, 3.8, -5.1));
+
+  // Great Rift dark interstellar dust lanes right along the galactic equator
+  float riftMask = exp(-pow((gz + (dustNoise - 0.5) * 0.085) / 0.052, 2.0));
+  float riftCut = 1.0 - riftMask * smoothstep(0.36, 0.74, dustNoise) * 0.68;
+
+  float cloudStructure = smoothstep(0.24, 0.84, clouds * 0.68 + fineWisps * 0.32);
+  float mwDensity = (bandCore * (0.42 + 0.58 * cloudStructure) + bandWide * 0.22 * clouds + bulge * 0.52) * riftCut;
+
+  vec3 deepSpace = vec3(0.005, 0.010, 0.022);
+  vec3 outerDiskCol = vec3(0.11, 0.16, 0.27);
+  vec3 coreGlowCol = vec3(0.22, 0.19, 0.16);
+  vec3 mwCol = mix(outerDiskCol, coreGlowCol, clamp(coreDir * 0.65 + bulge * 0.45, 0.0, 1.0));
+  vec3 col = deepSpace + mwCol * mwDensity * 0.52;
+  fragColor = vec4(col, 1.0);
+}`;
+
 const STAR_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aDir;
@@ -917,23 +1013,30 @@ layout(location = 1) in vec4 aColorSize;
 uniform mat4 uViewProj;
 uniform float uDpr;
 out vec3 vColor;
+out float vSize;
 void main() {
   vec4 clip = uViewProj * vec4(aDir * 1.0e8, 1.0);
   gl_Position = vec4(clip.xy, clip.w * 0.9999, clip.w);
   gl_PointSize = aColorSize.w * uDpr;
   vColor = aColorSize.rgb;
+  vSize = aColorSize.w;
 }`;
 
 const STAR_FS = `#version 300 es
 precision mediump float;
 in vec3 vColor;
+in float vSize;
 out vec4 fragColor;
 void main() {
   vec2 c = gl_PointCoord - vec2(0.5);
   float d = dot(c, c);
   if (d > 0.25) discard;
-  float alpha = smoothstep(0.25, 0.02, d);
-  fragColor = vec4(vColor, alpha);
+  // Crisp Airy-disk pinpoint core with delicate blackbody spectral halo
+  float core = exp(-d * 34.0);
+  float halo = exp(-d * 11.5) * smoothstep(1.2, 2.8, vSize) * 0.42;
+  float alpha = clamp(core + halo, 0.0, 1.0) * smoothstep(0.25, 0.16, d);
+  vec3 col = mix(vColor, vec3(1.0, 0.99, 0.97), core * 0.52);
+  fragColor = vec4(col, alpha);
 }`;
 
 const LINE_VS = `#version 300 es
@@ -950,6 +1053,43 @@ uniform vec4 uColor;
 out vec4 fragColor;
 void main() {
   fragColor = uColor;
+}`;
+
+const ARC_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosRtc;
+layout(location = 1) in float aArcT;
+uniform mat4 uViewProj;
+out float vArcT;
+out float vCamDist;
+void main() {
+  gl_Position = uViewProj * vec4(aPosRtc, 1.0);
+  vArcT = aArcT;
+  vCamDist = length(aPosRtc);
+}`;
+
+const ARC_FS = `#version 300 es
+precision mediump float;
+in float vArcT;
+in float vCamDist;
+uniform vec4 uColor;
+uniform int uDashed;
+uniform float uPulse;
+uniform float uRefDistKm;
+out vec4 fragColor;
+void main() {
+  // Smooth endpoint taper + luminous apex highlight + gentle depth attenuation
+  float endFade = smoothstep(0.0, 0.06, vArcT) * smoothstep(1.0, 0.94, vArcT);
+  float apexGlow = 0.78 + 0.26 * sin(3.14159265 * vArcT);
+  float depthFade = clamp(1.18 - 0.34 * (vCamDist / max(1.0, uRefDistKm)), 0.48, 1.0);
+  float dashMask = 1.0;
+  if (uDashed == 1) {
+    float wave = fract(vArcT * 26.0 - uPulse * 0.45);
+    dashMask = smoothstep(0.0, 0.08, wave) * smoothstep(0.68, 0.56, wave);
+    if (dashMask < 0.04) discard;
+  }
+  vec3 col = mix(uColor.rgb, vec3(1.0, 0.97, 0.92), 0.16 * sin(3.14159265 * vArcT));
+  fragColor = vec4(col, uColor.a * endFade * apexGlow * depthFade * dashMask);
 }`;
 
 const POINT_VS = `#version 300 es
@@ -1011,18 +1151,65 @@ uniform vec3 uAccentColor;
 uniform vec3 uSunDir;
 uniform int uStyleId; // 0=generic, 1=sun, 2=earth-base, 3=mars-base, 4=jupiter, 5=saturn, 6=moon-base
 uniform int uSubsolarEnabled;
+uniform int uSubsolarYearBand;
 uniform float uTime;
 out vec4 fragColor;
+
+float orenNayarDiffuse(vec3 n, vec3 l, vec3 v, float sigma) {
+  float ndotl = max(0.0, dot(n, l));
+  float ndotv = max(0.0, dot(n, v));
+  if (ndotl <= 0.0) return 0.0;
+  float s2 = sigma * sigma;
+  float A = 1.0 - 0.5 * (s2 / (s2 + 0.33));
+  float B = 0.45 * (s2 / (s2 + 0.09));
+  float thetaI = acos(clamp(ndotl, 0.0, 1.0));
+  float thetaR = acos(clamp(ndotv, 0.0, 1.0));
+  float alpha = max(thetaI, thetaR);
+  float beta = min(min(thetaI, thetaR), 1.46);
+  vec3 lPerp = l - n * ndotl;
+  vec3 vPerp = v - n * ndotv;
+  float lLen = length(lPerp);
+  float vLen = length(vPerp);
+  float cosPhi = (lLen > 1e-4 && vLen > 1e-4) ? dot(lPerp, vPerp) / (lLen * vLen) : 0.0;
+  float sinAlpha = sin(alpha);
+  float tanBeta = sin(beta) / max(cos(beta), 0.11);
+  return ndotl * (A + B * max(0.0, cosPhi) * sinAlpha * tanBeta);
+}
+
+vec3 applyPlanetSubsolarYearBand(vec3 col, vec3 localDir) {
+  if (uSubsolarYearBand != 1) return col;
+  float sinLat = clamp(localDir.z, -1.0, 1.0);
+  float absLat = abs(degrees(asin(sinLat)));
+  const float sinEps = 0.397777;
+  float insideTropic = 1.0 - smoothstep(23.15, 24.15, absLat);
+  if (insideTropic <= 0.001) return col;
+  float rawDensity = 1.0 / sqrt(max(0.012, sinEps * sinEps - sinLat * sinLat));
+  float normDwell = clamp((rawDensity - 2.514) / (9.129 - 2.514), 0.0, 1.0);
+  float bandAlpha = mix(0.11, 0.33, pow(normDwell, 0.85)) * insideTropic;
+  float tropicLine = exp(-pow((absLat - 23.44) / 0.36, 2.0));
+  vec3 bandCol = mix(vec3(0.98, 0.72, 0.22), vec3(1.0, 0.88, 0.44), normDwell);
+  col = mix(col, mix(col * 1.16, bandCol, 0.56), bandAlpha);
+  col += vec3(1.0, 0.86, 0.40) * (tropicLine * 0.28);
+  return col;
+}
+
 void main() {
   vec3 n = normalize(vWorldNormal);
   vec3 v = normalize(-vWorldPosRtc);
   if (uStyleId == 1) {
-    // Luminous Sun photosphere with dynamic granulation
-    float lat = vLocal.z;
-    float lon = atan(vLocal.y, vLocal.x);
-    float gran = 0.5 + 0.5 * sin(lon * 14.0 + uTime * 0.7) * cos(lat * 18.0 - uTime * 0.5);
-    float limb = pow(max(0.0, dot(n, v)), 0.45);
-    vec3 col = mix(vec3(0.95, 0.42, 0.08), vec3(1.0, 0.95, 0.78), clamp(limb * 0.85 + gran * 0.22, 0.0, 1.0));
+    // Luminous Sun photosphere with astrophysical limb darkening (pow(mu, 0.45)) + convection granulation
+    vec3 p = normalize(vLocal);
+    float g1 = sin(p.x * 18.0 + uTime * 0.35) * cos(p.y * 19.0 - uTime * 0.28) * sin(p.z * 17.0 + uTime * 0.22);
+    float g2 = sin(p.x * 37.0 - p.y * 29.0 + uTime * 0.5) * cos(p.z * 34.0 + p.x * 23.0 - uTime * 0.42);
+    float g3 = cos(p.y * 62.0 + p.z * 54.0 + uTime * 0.7);
+    float gran = clamp(0.52 + 0.26 * g1 + 0.14 * g2 + 0.08 * g3, 0.0, 1.0);
+    float mu = max(0.0, dot(n, v));
+    float limb = pow(mu, 0.45);
+    vec3 limbCol = vec3(0.90, 0.28, 0.04);
+    vec3 midCol = vec3(1.0, 0.74, 0.26);
+    vec3 coreCol = vec3(1.0, 0.98, 0.86);
+    vec3 col = mix(limbCol, midCol, smoothstep(0.0, 0.55, limb));
+    col = mix(col, coreCol, smoothstep(0.45, 1.0, limb * 0.86 + gran * 0.24));
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1046,40 +1233,77 @@ void main() {
   } else if (uStyleId == 2) {
     // Earth procedural fallback under streaming tiles (deep ocean + subtle polar cap)
     float polar = smoothstep(1.38, 1.48, abs(lat));
-    albedo = mix(vec3(0.06, 0.15, 0.28), vec3(0.75, 0.84, 0.92), polar * 0.7);
+    albedo = mix(vec3(0.05, 0.14, 0.27), vec3(0.78, 0.86, 0.94), polar * 0.7);
   } else if (uStyleId == 3) {
     // Mars procedural fallback under streaming tiles
     float polar = smoothstep(1.38, 1.49, abs(lat));
     float reg = 0.5 + 0.5 * sin(lon * 4.0 + lat * 3.0) * cos(lon * 2.0 - lat * 5.0);
-    albedo = mix(vec3(0.58, 0.25, 0.15), vec3(0.82, 0.42, 0.26), reg * 0.6);
+    albedo = mix(vec3(0.56, 0.24, 0.14), vec3(0.82, 0.42, 0.26), reg * 0.6);
     albedo = mix(albedo, vec3(0.95, 0.91, 0.86), polar * 0.8);
   } else if (uStyleId == 6) {
     // Moon procedural fallback under streaming tiles
     float maria = 0.5 + 0.5 * sin(lon * 3.0 + 0.4) * cos(lat * 3.0 - 0.2);
-    albedo = mix(vec3(0.36, 0.38, 0.42), vec3(0.68, 0.70, 0.74), maria * 0.7);
+    albedo = mix(vec3(0.34, 0.36, 0.40), vec3(0.68, 0.70, 0.74), maria * 0.7);
   }
 
   float ndotl = dot(n, uSunDir);
-  float lit = smoothstep(-0.14, 0.22, ndotl);
-  float diffuse = max(0.0, ndotl);
-  float ambient = uStyleId == 6 ? 0.14 : 0.22;
-  float shade = ambient + (1.0 - ambient) * (0.28 * lit + 0.72 * diffuse);
+  float ndotv = max(0.0, dot(n, v));
 
-  // Subtle limb glow
-  float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.2);
-  vec3 rim = uAccentColor * fresnel * (0.15 + 0.35 * max(0.0, ndotl + 0.25));
-  vec3 outCol = albedo * shade + rim;
+  if (uStyleId == 6) {
+    // Moon: Oren-Nayar rough regolith (sigma=0.85) + crisp airless terminator + subtle blue-grey earthshine
+    float onDiff = orenNayarDiffuse(n, uSunDir, v, 0.85);
+    float crispTerm = smoothstep(-0.03, 0.04, ndotl);
+    vec3 litCol = albedo * onDiff * 1.18 * crispTerm;
+    vec3 earthshine = albedo * vec3(0.048, 0.054, 0.066);
+    fragColor = vec4(litCol + earthshine, 1.0);
+    return;
+  }
+
+  if (uStyleId == 3) {
+    // Mars: Oren-Nayar dusty terrain (sigma=0.68) + delicate butterscotch-peach limb haze
+    float onDiff = orenNayarDiffuse(n, uSunDir, v, 0.68);
+    float dayMask = smoothstep(-0.16, 0.18, ndotl);
+    float dusk = exp(-pow((ndotl + 0.02) / 0.14, 2.0));
+    vec3 outCol = albedo * (0.06 + 1.08 * onDiff) + albedo * vec3(0.24, 0.11, 0.05) * dusk * 0.25;
+    float fresnel = pow(1.0 - ndotv, 3.2);
+    vec3 marsHaze = mix(vec3(0.92, 0.58, 0.36), vec3(0.98, 0.70, 0.48), fresnel);
+    outCol = mix(outCol, marsHaze * (0.35 + 0.55 * dayMask), clamp(fresnel * (0.42 * dayMask + 0.18 * dusk), 0.0, 0.55));
+    fragColor = vec4(outCol, 1.0);
+    return;
+  }
+
+  float lit = smoothstep(-0.14, 0.20, ndotl);
+  float diffuse = max(0.0, ndotl);
+  float ambient = uStyleId == 2 ? 0.08 : 0.10;
+  float shade = ambient + (1.0 - ambient) * (0.20 * lit + 0.80 * pow(diffuse, 0.82));
+  vec3 outCol = albedo * shade;
+
+  if (uStyleId == 2) {
+    // Earth fallback: ocean sun glint + sunlit Rayleigh veil + analytical 1-Yr band
+    vec3 h = normalize(uSunDir + v);
+    float ndoth = max(0.0, dot(n, h));
+    float glint = (pow(ndoth, 30.0) * 0.22 + pow(ndoth, 140.0) * 0.48) * smoothstep(0.0, 0.22, ndotl);
+    outCol += vec3(1.0, 0.94, 0.82) * glint * (1.0 - smoothstep(1.32, 1.46, abs(lat)));
+    float fresnel = pow(1.0 - ndotv, 2.9);
+    float twilight = exp(-pow((ndotl + 0.015) / 0.11, 2.0));
+    vec3 veilCol = mix(vec3(0.26, 0.58, 0.96), vec3(1.0, 0.52, 0.22), twilight * 0.6);
+    outCol = mix(outCol, veilCol * (0.45 + 0.48 * diffuse + 0.25 * twilight), clamp(fresnel * (0.46 * lit + 0.14 * twilight), 0.0, 0.62));
+    outCol = applyPlanetSubsolarYearBand(outCol, normalize(vLocal));
+  } else {
+    float fresnel = pow(1.0 - ndotv, 3.4);
+    outCol += uAccentColor * fresnel * (0.36 * max(0.0, ndotl + 0.15));
+  }
 
   if (uStyleId == 2 && uSubsolarEnabled == 1) {
     float ang = acos(clamp(ndotl, -1.0, 1.0));
     float corePool = exp(-pow(ang / 0.11, 2.0));
-    float penumbra = smoothstep(0.18, 0.04, ang);
-    float innerRing = exp(-pow((ang - 0.022) / 0.0042, 2.0));
-    float outerRing = exp(-pow((ang - 0.095) / 0.0055, 2.0));
-    float zenithDot = exp(-pow(ang / 0.009, 2.0));
-    outCol *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
-    outCol += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
-    outCol += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+    float penumbra = smoothstep(0.19, 0.03, ang);
+    float innerRing = exp(-pow((ang - 0.022) / 0.0038, 2.0));
+    float outerRing = exp(-pow((ang - 0.092) / 0.0052, 2.0));
+    float zenithDot = exp(-pow(ang / 0.0085, 2.0));
+    outCol *= (1.0 + 0.28 * corePool + 0.10 * penumbra);
+    outCol += vec3(1.0, 0.85, 0.46) * (0.24 * corePool + 0.08 * penumbra);
+    outCol += vec3(1.0, 0.94, 0.70) * (0.58 * innerRing + 0.34 * outerRing + 0.46 * zenithDot);
   }
 
   fragColor = vec4(outCol, 1.0);
@@ -1098,6 +1322,7 @@ uniform vec3 uPole;
 uniform vec4 uBounds; // (lonMinRad, lonMaxRad, mercYMax, mercYMin)
 uniform vec4 uUvRect; // (u0, v0, u1, v1) ancestor sub-rect
 out vec2 vTexUv;
+out vec3 vLocalDir;
 out vec3 vWorldNormal;
 out vec3 vWorldPosRtc;
 void main() {
@@ -1111,6 +1336,7 @@ void main() {
   vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uPatchLiftKm);
   gl_Position = uViewProj * vec4(posRtc, 1.0);
   vTexUv = vec2(mix(uUvRect.x, uUvRect.z, aGridUv.x), mix(uUvRect.y, uUvRect.w, aGridUv.y));
+  vLocalDir = localDir;
   vWorldNormal = worldDir;
   vWorldPosRtc = posRtc;
 }`;
@@ -1118,25 +1344,68 @@ void main() {
 const TILE_PATCH_FS = `#version 300 es
 precision highp float;
 in vec2 vTexUv;
+in vec3 vLocalDir;
 in vec3 vWorldNormal;
 in vec3 vWorldPosRtc;
 uniform sampler2D uTileTex;
 uniform vec3 uSunDir;
 uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 3=moon, 4=mars
 uniform int uSubsolarEnabled;
+uniform int uSubsolarYearBand;
 out vec4 fragColor;
+
+float orenNayarDiffuse(vec3 n, vec3 l, vec3 v, float sigma) {
+  float ndotl = max(0.0, dot(n, l));
+  float ndotv = max(0.0, dot(n, v));
+  if (ndotl <= 0.0) return 0.0;
+  float s2 = sigma * sigma;
+  float A = 1.0 - 0.5 * (s2 / (s2 + 0.33));
+  float B = 0.45 * (s2 / (s2 + 0.09));
+  float thetaI = acos(clamp(ndotl, 0.0, 1.0));
+  float thetaR = acos(clamp(ndotv, 0.0, 1.0));
+  float alpha = max(thetaI, thetaR);
+  float beta = min(min(thetaI, thetaR), 1.46);
+  vec3 lPerp = l - n * ndotl;
+  vec3 vPerp = v - n * ndotv;
+  float lLen = length(lPerp);
+  float vLen = length(vPerp);
+  float cosPhi = (lLen > 1e-4 && vLen > 1e-4) ? dot(lPerp, vPerp) / (lLen * vLen) : 0.0;
+  float sinAlpha = sin(alpha);
+  float tanBeta = sin(beta) / max(cos(beta), 0.11);
+  return ndotl * (A + B * max(0.0, cosPhi) * sinAlpha * tanBeta);
+}
+
+vec3 applySubsolarYearBand(vec3 col, vec3 localDir) {
+  if (uSubsolarYearBand != 1) return col;
+  float sinLat = clamp(localDir.z, -1.0, 1.0);
+  float absLat = abs(degrees(asin(sinLat)));
+  // Exact physical subsolar dwell density d(phi) = 1 / sqrt(max(0.012, sin^2(eps) - sin^2(phi))) for |phi| <= 23.439 deg
+  const float sinEps = 0.397777;
+  float insideTropic = 1.0 - smoothstep(23.15, 24.15, absLat);
+  if (insideTropic <= 0.001) return col;
+  float rawDensity = 1.0 / sqrt(max(0.012, sinEps * sinEps - sinLat * sinLat));
+  float normDwell = clamp((rawDensity - 2.514) / (9.129 - 2.514), 0.0, 1.0);
+  // Subtle translucent golden heatmap (~0.11 at equator -> ~0.33 along Tropic solstice dwell peaks)
+  float bandAlpha = mix(0.11, 0.33, pow(normDwell, 0.85)) * insideTropic;
+  float tropicLine = exp(-pow((absLat - 23.44) / 0.36, 2.0));
+  float eqLine = exp(-pow(absLat / 0.24, 2.0)) * 0.06;
+  vec3 bandCol = mix(vec3(0.98, 0.72, 0.22), vec3(1.0, 0.88, 0.44), normDwell);
+  col = mix(col, mix(col * 1.18, bandCol, 0.56), bandAlpha);
+  col += vec3(1.0, 0.86, 0.40) * (tropicLine * 0.28 + eqLine);
+  return col;
+}
 
 vec3 applySubsolarSpotlight(vec3 col, float ndotl) {
   if (uSubsolarEnabled != 1) return col;
   float ang = acos(clamp(ndotl, -1.0, 1.0));
   float corePool = exp(-pow(ang / 0.11, 2.0));
-  float penumbra = smoothstep(0.18, 0.04, ang);
-  float innerRing = exp(-pow((ang - 0.022) / 0.0038, 2.0));
-  float outerRing = exp(-pow((ang - 0.095) / 0.0052, 2.0));
-  float zenithDot = exp(-pow(ang / 0.009, 2.0));
-  col *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
-  col += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
-  col += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+  float penumbra = smoothstep(0.19, 0.03, ang);
+  float innerRing = exp(-pow((ang - 0.022) / 0.0036, 2.0));
+  float outerRing = exp(-pow((ang - 0.092) / 0.0050, 2.0));
+  float zenithDot = exp(-pow(ang / 0.0085, 2.0));
+  col *= (1.0 + 0.28 * corePool + 0.10 * penumbra);
+  col += vec3(1.0, 0.85, 0.46) * (0.24 * corePool + 0.08 * penumbra);
+  col += vec3(1.0, 0.94, 0.70) * (0.58 * innerRing + 0.34 * outerRing + 0.46 * zenithDot);
   return col;
 }
 
@@ -1144,17 +1413,19 @@ void main() {
   vec4 texel = texture(uTileTex, vTexUv);
   vec3 n = normalize(vWorldNormal);
   vec3 v = normalize(-vWorldPosRtc);
+  vec3 localDir = normalize(vLocalDir);
   float ndotl = dot(n, uSunDir);
+  float ndotv = max(0.0, dot(n, v));
 
   if (uBodyMode == 0) {
     // Earth Dark Matter: crisp map legibility + subtle sunlit day glow & atmospheric limb
     float dayMix = smoothstep(-0.18, 0.25, ndotl);
     vec3 col = texel.rgb * (0.68 + 0.42 * dayMix);
-    // Warm sunlit horizon twilight band along terminator
-    float twilight = exp(-pow((ndotl - 0.02) * 7.0, 2.0));
-    col += vec3(0.04, 0.09, 0.16) * dayMix + vec3(0.12, 0.07, 0.04) * twilight * 0.45;
-    float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.5);
-    col += vec3(0.22, 0.62, 0.96) * fresnel * (0.28 + 0.45 * dayMix);
+    float twilight = exp(-pow((ndotl - 0.01) * 7.5, 2.0));
+    col += vec3(0.03, 0.07, 0.14) * dayMix + vec3(0.14, 0.07, 0.03) * twilight * 0.40;
+    float fresnel = pow(1.0 - ndotv, 3.6);
+    col += vec3(0.20, 0.56, 0.94) * fresnel * (0.06 + 0.46 * dayMix);
+    col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
@@ -1163,45 +1434,85 @@ void main() {
   if (uBodyMode == 1) {
     // Earth Light Positron: crisp bright map + gentle solar shading
     float dayMix = smoothstep(-0.22, 0.28, ndotl);
-    vec3 col = texel.rgb * (0.52 + 0.48 * dayMix);
-    float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.6);
-    col += vec3(0.28, 0.64, 0.98) * fresnel * 0.30;
+    vec3 col = texel.rgb * (0.54 + 0.46 * dayMix);
+    float fresnel = pow(1.0 - ndotv, 3.8);
+    col += vec3(0.24, 0.58, 0.96) * fresnel * (0.04 + 0.24 * dayMix);
+    col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
   }
 
   if (uBodyMode == 2) {
-    // Earth NASA GIBS Satellite True Color: true sunlit day/night solar terminator + twilight + Rayleigh limb
+    // Earth Satellite True Color: ISS/Himawari-9 photorealistic solar lighting, ocean sun glint, twilight & Rayleigh aerial perspective
     float diffuse = max(0.0, ndotl);
-    float term = smoothstep(-0.14, 0.16, ndotl);
-    float shade = 0.16 + 0.84 * (0.25 * term + 0.75 * pow(diffuse, 0.82));
-    vec3 col = texel.rgb * shade;
-    float twilight = exp(-pow((ndotl + 0.02) * 8.5, 2.0));
-    col += vec3(0.26, 0.12, 0.05) * twilight * 0.42;
-    float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.4);
-    col += vec3(0.24, 0.66, 1.0) * fresnel * (0.18 + 0.62 * term);
+    float dayFactor = smoothstep(-0.16, 0.16, ndotl);
+    float twilight = exp(-pow((ndotl + 0.015) / 0.105, 2.0));
+    float lum = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+
+    // Clean chrominance water mask (suppressed cleanly over bright clouds, desert & vegetation)
+    float blueOverRed = smoothstep(0.012, 0.085, texel.b - texel.r);
+    float blueOverGreen = smoothstep(-0.008, 0.055, texel.b - texel.g * 0.92);
+    float cloudSuppress = smoothstep(0.43, 0.28, lum);
+    float landSuppress = smoothstep(0.07, -0.015, texel.g - texel.b);
+    float oceanMask = clamp(blueOverRed * blueOverGreen * cloudSuppress * landSuppress, 0.0, 1.0);
+
+    // Sunlit surface + deep orbital moonlight/starlight night ambient (0.08) with gentle warm coastal/land legibility
+    vec3 nightBase = texel.rgb * vec3(0.072, 0.086, 0.116);
+    float nightMask = smoothstep(0.02, -0.22, ndotl);
+    vec3 coastalAccent = vec3(0.18, 0.12, 0.06) * nightMask * (1.0 - oceanMask) * smoothstep(0.08, 0.34, lum) * 0.14;
+    vec3 sunLit = texel.rgb * (0.12 * dayFactor + 0.96 * pow(diffuse, 0.78));
+    vec3 col = mix(nightBase + coastalAccent, sunLit, dayFactor);
+
+    // Rich warm amber-coral Mie sunset/sunrise glow right across the solar terminator
+    vec3 sunsetLight = vec3(1.0, 0.46, 0.16) * twilight * (0.14 + 0.28 * lum);
+    col += texel.rgb * sunsetLight + vec3(0.18, 0.07, 0.02) * twilight * 0.32;
+
+    // Silky Ocean Solar Specular Glint (dual-lobe GGX/Blinn-Phong sun glitter)
+    if (oceanMask > 0.01 && ndotl > -0.02) {
+      vec3 h = normalize(uSunDir + v);
+      float ndoth = max(0.0, dot(n, h));
+      float fresnelWater = 0.06 + 0.94 * pow(1.0 - ndotv, 4.0);
+      float broadSheen = pow(ndoth, 24.0) * 0.24;
+      float tightSparkle = pow(ndoth, 150.0) * 0.62;
+      float sunGate = smoothstep(-0.02, 0.20, ndotl);
+      vec3 glintTint = mix(vec3(1.0, 0.76, 0.48), vec3(1.0, 0.97, 0.90), smoothstep(0.04, 0.42, ndotl));
+      col += glintTint * oceanMask * sunGate * (broadSheen + tightSparkle) * (0.68 + 0.52 * fresnelWater);
+    }
+
+    // Subtle orbital aerial perspective (blue Rayleigh veil increasing smoothly toward sunlit limb, pitch-dark on night limb)
+    float limbAir = pow(1.0 - ndotv, 2.75);
+    float limbEdge = pow(1.0 - ndotv, 5.0);
+    vec3 rayleighVeil = mix(vec3(0.22, 0.54, 0.96), vec3(0.56, 0.80, 1.0), limbEdge);
+    vec3 atmoTint = mix(rayleighVeil, vec3(1.0, 0.52, 0.20), twilight * 0.62);
+    float veilStrength = clamp(limbAir * (0.48 * dayFactor + 0.16 * twilight), 0.0, 0.66);
+    col = mix(col, atmoTint * (0.40 + 0.50 * diffuse + 0.26 * twilight), veilStrength);
+
+    col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
   }
 
   if (uBodyMode == 3) {
-    // Moon NASA LRO WAC: realistic lunar phase terminator + gentle earthshine
-    float diffuse = max(0.0, ndotl);
-    float shade = 0.24 + 0.76 * pow(diffuse, 0.72);
-    vec3 col = texel.rgb * shade;
-    fragColor = vec4(col, 1.0);
+    // Moon NASA LRO WAC: Oren-Nayar rough regolith (sigma=0.85) + crisp crater shadow terminator + subtle blue-grey earthshine
+    float onDiff = orenNayarDiffuse(n, uSunDir, v, 0.85);
+    float crispTerm = smoothstep(-0.035, 0.045, ndotl);
+    vec3 litCol = texel.rgb * (1.20 * onDiff * crispTerm);
+    vec3 earthshine = texel.rgb * vec3(0.048, 0.055, 0.068);
+    fragColor = vec4(litCol + earthshine, 1.0);
     return;
   }
 
-  // Mars NASA Viking/MOLA: sunlit red terrain + thin dusty peach atmospheric rim
-  float diffuse = max(0.0, ndotl);
-  float term = smoothstep(-0.15, 0.20, ndotl);
-  float shade = 0.24 + 0.76 * (0.22 * term + 0.78 * pow(diffuse, 0.85));
-  vec3 col = texel.rgb * shade;
-  float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.6);
-  col += vec3(0.95, 0.56, 0.34) * fresnel * (0.14 + 0.48 * term);
+  // Mars NASA Viking/MOLA: Oren-Nayar dusty terrain (sigma=0.68) + warm butterscotch-peach Rayleigh horizon limb haze
+  float onDiff = orenNayarDiffuse(n, uSunDir, v, 0.68);
+  float dayMask = smoothstep(-0.16, 0.18, ndotl);
+  float dusk = exp(-pow((ndotl + 0.02) / 0.14, 2.0));
+  vec3 col = texel.rgb * (0.058 + 1.08 * onDiff) + texel.rgb * vec3(0.24, 0.12, 0.05) * dusk * 0.26;
+  float fresnel = pow(1.0 - ndotv, 3.1);
+  vec3 marsHaze = mix(vec3(0.92, 0.58, 0.36), vec3(0.98, 0.72, 0.48), pow(1.0 - ndotv, 5.0));
+  float hazeMix = clamp(fresnel * (0.40 * dayMask + 0.20 * dusk), 0.0, 0.56);
+  col = mix(col, marsHaze * (0.36 + 0.54 * dayMask + 0.20 * dusk), hazeMix);
   fragColor = vec4(col, 1.0);
 }`;
 
@@ -1225,17 +1536,74 @@ const ATMO_FS = `#version 300 es
 precision highp float;
 in vec3 vNormal;
 in vec3 vPosRtc;
+uniform vec3 uCenterRtc;
+uniform float uPlanetRadiusKm;
+uniform float uOuterRadiusKm;
 uniform vec3 uSunDir;
 uniform vec3 uAtmoColor;
 uniform float uIntensity;
+uniform int uAtmoMode; // 0=Earth Rayleigh+Mie, 1=Mars dusty peach, 2=Venus/Titan haze
 out vec4 fragColor;
 void main() {
-  vec3 n = normalize(vNormal);
-  vec3 v = normalize(-vPosRtc);
-  float rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.4);
-  float sunWrap = smoothstep(-0.32, 0.45, dot(n, uSunDir));
-  float alpha = rim * uIntensity * (0.24 + 0.76 * sunWrap);
-  fragColor = vec4(uAtmoColor * (0.65 + 0.55 * sunWrap), alpha);
+  // Analytic ray-sphere closest approach height h in [0..1] across outer atmosphere envelope:
+  // Maximum density right at planetary surface limb (h=0), fading smoothly to alpha=0.0 BEFORE h=1 (ZERO hard outer circle cutoff!)
+  vec3 rayDir = normalize(vPosRtc);
+  float tClosest = max(0.0, dot(uCenterRtc, rayDir));
+  vec3 closestFromCenter = rayDir * tClosest - uCenterRtc;
+  float rClosest = length(closestFromCenter);
+  float atmoThickness = max(1.0, uOuterRadiusKm - uPlanetRadiusKm);
+  float h = clamp((rClosest - uPlanetRadiusKm) / atmoThickness, 0.0, 1.0);
+
+  // Smooth zero-boundary window guarantees alpha reaches exact 0.0 well inside the geometric sphere silhouette
+  float outerFade = smoothstep(1.0, 0.72, h);
+  if (outerFade <= 0.001) discard;
+
+  vec3 limbDir = rClosest > 1e-3 ? closestFromCenter / rClosest : normalize(vNormal);
+  float ndotl = dot(limbDir, uSunDir);
+
+  // Multi-layer atmospheric optical depth (dense lower troposphere + tenuous upper Rayleigh stratosphere)
+  float lowDensity = exp(-h * 8.4);
+  float highDensity = exp(-h * 3.5);
+  float opticalDepth = (lowDensity * 0.68 + highDensity * 0.42) * outerFade;
+
+  if (uAtmoMode == 0) {
+    // Earth: deep cobalt-sapphire outer fade + pale sky-blue low horizon + warm amber-orange Mie twilight + pitch-dark night limb
+    float dayFactor = smoothstep(-0.22, 0.24, ndotl);
+    float twilight = exp(-pow((ndotl + 0.01) / 0.135, 2.0));
+    float miePhase = 0.58 + 0.42 * pow(max(0.0, dot(rayDir, uSunDir) * 0.5 + 0.5), 4.0);
+
+    vec3 lowSkyCol = vec3(0.56, 0.82, 1.0);
+    vec3 highRayleighCol = vec3(0.10, 0.34, 0.88);
+    vec3 dayRadiance = (lowSkyCol * lowDensity * 0.58 + highRayleighCol * highDensity * 0.48) * dayFactor * outerFade;
+
+    vec3 sunsetCol = mix(vec3(0.98, 0.38, 0.10), vec3(1.0, 0.68, 0.26), lowDensity);
+    vec3 twilightRadiance = sunsetCol * (lowDensity * 0.70 + highDensity * 0.16) * outerFade * twilight * miePhase * 0.82;
+
+    // Pitch-dark attenuation on true night side (ndotl < -0.22)
+    vec3 nightTrace = vec3(0.05, 0.10, 0.22) * lowDensity * outerFade * 0.04 * smoothstep(-0.50, -0.18, ndotl);
+    vec3 radiance = (dayRadiance + twilightRadiance + nightTrace) * uIntensity;
+    if (dot(radiance, radiance) <= 1e-6) discard;
+    fragColor = vec4(radiance, 1.0);
+    return;
+  }
+
+  if (uAtmoMode == 1) {
+    // Mars: delicate warm butterscotch-peach Rayleigh/dust horizon limb haze, stronger along Martian dusk
+    float dayFactor = smoothstep(-0.20, 0.24, ndotl);
+    float dusk = exp(-pow((ndotl + 0.01) / 0.14, 2.0));
+    vec3 lowPeach = vec3(0.96, 0.68, 0.46);
+    vec3 highDust = vec3(0.76, 0.38, 0.20);
+    vec3 marsRadiance = (lowPeach * lowDensity * 0.58 + highDust * highDensity * 0.42) * outerFade * (dayFactor * 0.84 + dusk * 0.52) * uIntensity;
+    if (dot(marsRadiance, marsRadiance) <= 1e-6) discard;
+    fragColor = vec4(marsRadiance, 1.0);
+    return;
+  }
+
+  // Venus / Titan golden-amber hazy limb
+  float dayFactor = smoothstep(-0.22, 0.28, ndotl);
+  vec3 radiance = uAtmoColor * opticalDepth * dayFactor * uIntensity;
+  if (dot(radiance, radiance) <= 1e-6) discard;
+  fragColor = vec4(radiance, 1.0);
 }`;
 
 const RING_VS = `#version 300 es
@@ -1312,14 +1680,25 @@ const CORONA_FS = `#version 300 es
 precision mediump float;
 in vec2 vUv;
 uniform float uPulse;
+uniform float uTime;
 out vec4 fragColor;
 void main() {
   float r = length(vUv);
   if (r > 1.0) discard;
-  float core = exp(-r * r * 14.0);
-  float glow = pow(max(0.0, 1.0 - r), 2.8) * (0.72 + 0.12 * uPulse);
-  vec3 col = mix(vec3(0.98, 0.46, 0.08), vec3(1.0, 0.97, 0.82), clamp(core * 1.4, 0.0, 1.0));
-  fragColor = vec4(col, clamp(core + glow * 0.72, 0.0, 1.0));
+  float ang = atan(vUv.y, vUv.x);
+  // Multi-layer volumetric solar corona + subtle animated radial coronal streamers
+  float innerCore = exp(-r * r * 20.0);
+  float midCorona = exp(-r * 4.4) * (0.68 + 0.08 * uPulse);
+  float outerHalo = pow(max(0.0, 1.0 - r), 3.6) * 0.46;
+  float ray1 = 0.5 + 0.5 * sin(ang * 5.0 + uTime * 0.16 + r * 2.2);
+  float ray2 = 0.5 + 0.5 * cos(ang * 8.0 - uTime * 0.11 - r * 1.5);
+  float equatorial = 0.62 + 0.38 * cos(ang * 2.0 + 0.35);
+  float streamers = (0.35 + 0.65 * ray1 * ray2) * equatorial * smoothstep(0.10, 0.32, r) * pow(max(0.0, 1.0 - r), 2.3) * 0.44;
+  float edgeZero = smoothstep(1.0, 0.84, r);
+  float intensity = (innerCore + midCorona * 0.72 + outerHalo + streamers) * edgeZero;
+  vec3 col = mix(vec3(0.96, 0.42, 0.08), vec3(1.0, 0.86, 0.52), clamp(midCorona + streamers, 0.0, 1.0));
+  col = mix(col, vec3(1.0, 0.98, 0.88), clamp(innerCore * 1.35, 0.0, 1.0));
+  fragColor = vec4(col, clamp(intensity, 0.0, 1.0));
 }`;
 
 const TERRAIN_PATCH_VS = `#version 300 es
@@ -1337,25 +1716,29 @@ uniform vec3 uEast90;
 uniform vec3 uPole;
 uniform vec4 uUvRect;
 out vec2 vTexUv;
+out vec3 vLocalDir;
 out vec3 vWorldNormal;
 out vec3 vRadialDir;
 out vec3 vWorldPosRtc;
 out vec2 vLonLatRad;
 void main() {
-  vec3 worldDir = normalize(uEast0 * aLocalDir.x + uEast90 * aLocalDir.y + uPole * aLocalDir.z);
+  vec3 localUnit = normalize(aLocalDir);
+  vec3 worldDir = normalize(uEast0 * localUnit.x + uEast90 * localUnit.y + uPole * localUnit.z);
   vec3 worldNorm = normalize(uEast0 * aLocalNormal.x + uEast90 * aLocalNormal.y + uPole * aLocalNormal.z);
   vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uPatchLiftKm + aElevKm);
   gl_Position = uViewProj * vec4(posRtc, 1.0);
   vTexUv = vec2(mix(uUvRect.x, uUvRect.z, aGridUv.x), mix(uUvRect.y, uUvRect.w, aGridUv.y));
+  vLocalDir = localUnit;
   vWorldNormal = worldNorm;
   vRadialDir = worldDir;
   vWorldPosRtc = posRtc;
-  vLonLatRad = vec2(atan(aLocalDir.y, aLocalDir.x), asin(clamp(aLocalDir.z, -1.0, 1.0)));
+  vLonLatRad = vec2(atan(localUnit.y, localUnit.x), asin(clamp(localUnit.z, -1.0, 1.0)));
 }`;
 
 const TERRAIN_PATCH_FS = `#version 300 es
 precision highp float;
 in vec2 vTexUv;
+in vec3 vLocalDir;
 in vec3 vWorldNormal;
 in vec3 vRadialDir;
 in vec3 vWorldPosRtc;
@@ -1364,22 +1747,41 @@ uniform sampler2D uTileTex;
 uniform vec3 uSunDir;
 uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 5=custom-raster-overlay
 uniform int uSubsolarEnabled;
+uniform int uSubsolarYearBand;
 uniform float uOpacity;
 uniform int uUseClip;
 uniform vec4 uClipBounds; // (westRad, southRad, eastRad, northRad)
 out vec4 fragColor;
 
+vec3 applyTerrainSubsolarYearBand(vec3 col, vec3 localDir) {
+  if (uSubsolarYearBand != 1) return col;
+  float sinLat = clamp(localDir.z, -1.0, 1.0);
+  float absLat = abs(degrees(asin(sinLat)));
+  const float sinEps = 0.397777;
+  float insideTropic = 1.0 - smoothstep(23.15, 24.15, absLat);
+  if (insideTropic <= 0.001) return col;
+  float rawDensity = 1.0 / sqrt(max(0.012, sinEps * sinEps - sinLat * sinLat));
+  float normDwell = clamp((rawDensity - 2.514) / (9.129 - 2.514), 0.0, 1.0);
+  float bandAlpha = mix(0.11, 0.33, pow(normDwell, 0.85)) * insideTropic;
+  float tropicLine = exp(-pow((absLat - 23.44) / 0.36, 2.0));
+  float eqLine = exp(-pow(absLat / 0.24, 2.0)) * 0.06;
+  vec3 bandCol = mix(vec3(0.98, 0.72, 0.22), vec3(1.0, 0.88, 0.44), normDwell);
+  col = mix(col, mix(col * 1.18, bandCol, 0.56), bandAlpha);
+  col += vec3(1.0, 0.86, 0.40) * (tropicLine * 0.28 + eqLine);
+  return col;
+}
+
 vec3 applyTerrainSubsolarSpotlight(vec3 col, float solarNdotl) {
   if (uSubsolarEnabled != 1) return col;
   float ang = acos(clamp(solarNdotl, -1.0, 1.0));
   float corePool = exp(-pow(ang / 0.11, 2.0));
-  float penumbra = smoothstep(0.18, 0.04, ang);
-  float innerRing = exp(-pow((ang - 0.022) / 0.0038, 2.0));
-  float outerRing = exp(-pow((ang - 0.095) / 0.0052, 2.0));
-  float zenithDot = exp(-pow(ang / 0.009, 2.0));
-  col *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
-  col += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
-  col += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+  float penumbra = smoothstep(0.19, 0.03, ang);
+  float innerRing = exp(-pow((ang - 0.022) / 0.0036, 2.0));
+  float outerRing = exp(-pow((ang - 0.092) / 0.0050, 2.0));
+  float zenithDot = exp(-pow(ang / 0.0085, 2.0));
+  col *= (1.0 + 0.28 * corePool + 0.10 * penumbra);
+  col += vec3(1.0, 0.85, 0.46) * (0.24 * corePool + 0.08 * penumbra);
+  col += vec3(1.0, 0.94, 0.70) * (0.58 * innerRing + 0.34 * outerRing + 0.46 * zenithDot);
   return col;
 }
 
@@ -1396,11 +1798,14 @@ void main() {
   }
   vec4 texel = texture(uTileTex, vTexUv);
   vec3 n = normalize(vWorldNormal);
+  vec3 radialN = normalize(vRadialDir);
   vec3 v = normalize(-vWorldPosRtc);
+  vec3 localDir = normalize(vLocalDir);
   // Blend real Sun direction with subtle overhead key light so DEM terrain relief reads crisply at any UTC hour
-  vec3 reliefLight = normalize(uSunDir * 0.72 + normalize(v + vec3(0.18, 0.24, 0.32)) * 0.28);
+  vec3 reliefLight = normalize(uSunDir * 0.76 + normalize(v + vec3(0.18, 0.24, 0.32)) * 0.24);
   float ndotl = dot(n, reliefLight);
-  float solarNdotl = dot(normalize(vRadialDir), uSunDir);
+  float solarNdotl = dot(radialN, uSunDir);
+  float ndotv = max(0.0, dot(radialN, v));
 
   if (uBodyMode == 5) {
     float alpha = texel.a * uOpacity;
@@ -1413,8 +1818,9 @@ void main() {
   if (uBodyMode == 0) {
     float dayMix = smoothstep(-0.22, 0.35, ndotl);
     vec3 col = texel.rgb * (0.58 + 0.52 * dayMix);
-    float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.5);
-    col += vec3(0.22, 0.62, 0.96) * fresnel * (0.24 + 0.40 * dayMix);
+    float fresnel = pow(1.0 - ndotv, 3.6);
+    col += vec3(0.20, 0.56, 0.94) * fresnel * (0.06 + 0.42 * dayMix);
+    col = applyTerrainSubsolarYearBand(col, localDir);
     col = applyTerrainSubsolarSpotlight(col, solarNdotl);
     fragColor = vec4(col, 1.0);
     return;
@@ -1423,14 +1829,43 @@ void main() {
   if (uBodyMode == 1) {
     float dayMix = smoothstep(-0.22, 0.35, ndotl);
     vec3 col = texel.rgb * (0.50 + 0.52 * dayMix);
+    col = applyTerrainSubsolarYearBand(col, localDir);
     col = applyTerrainSubsolarSpotlight(col, solarNdotl);
     fragColor = vec4(col, 1.0);
     return;
   }
 
+  // Earth Satellite with DEM terrain relief + ocean sun glint + Rayleigh aerial perspective + twilight
   float diffuse = max(0.0, ndotl);
-  float shade = 0.26 + 0.74 * pow(diffuse, 0.85);
-  vec3 col = applyTerrainSubsolarSpotlight(texel.rgb * shade, solarNdotl);
+  float dayFactor = smoothstep(-0.16, 0.16, solarNdotl);
+  float twilight = exp(-pow((solarNdotl + 0.015) / 0.105, 2.0));
+  float lum = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+
+  float blueOverRed = smoothstep(0.012, 0.085, texel.b - texel.r);
+  float blueOverGreen = smoothstep(-0.008, 0.055, texel.b - texel.g * 0.92);
+  float cloudSuppress = smoothstep(0.43, 0.28, lum);
+  float landSuppress = smoothstep(0.07, -0.015, texel.g - texel.b);
+  float oceanMask = clamp(blueOverRed * blueOverGreen * cloudSuppress * landSuppress, 0.0, 1.0);
+
+  vec3 nightBase = texel.rgb * vec3(0.072, 0.086, 0.116);
+  vec3 sunLit = texel.rgb * (0.14 * dayFactor + 0.94 * pow(diffuse, 0.80));
+  vec3 col = mix(nightBase, sunLit, dayFactor);
+  col += texel.rgb * vec3(1.0, 0.46, 0.16) * twilight * (0.14 + 0.26 * lum) + vec3(0.16, 0.06, 0.02) * twilight * 0.28;
+
+  if (oceanMask > 0.01 && solarNdotl > -0.02) {
+    vec3 h = normalize(uSunDir + v);
+    float ndoth = max(0.0, dot(radialN, h));
+    float fresnelWater = 0.06 + 0.94 * pow(1.0 - ndotv, 4.0);
+    float glint = (pow(ndoth, 24.0) * 0.24 + pow(ndoth, 150.0) * 0.62) * smoothstep(-0.02, 0.20, solarNdotl);
+    vec3 glintTint = mix(vec3(1.0, 0.76, 0.48), vec3(1.0, 0.97, 0.90), smoothstep(0.04, 0.42, solarNdotl));
+    col += glintTint * oceanMask * glint * (0.68 + 0.52 * fresnelWater);
+  }
+
+  float limbAir = pow(1.0 - ndotv, 2.75);
+  vec3 atmoTint = mix(vec3(0.24, 0.56, 0.96), vec3(1.0, 0.52, 0.20), twilight * 0.60);
+  col = mix(col, atmoTint * (0.40 + 0.50 * diffuse + 0.24 * twilight), clamp(limbAir * (0.46 * dayFactor + 0.15 * twilight), 0.0, 0.62));
+  col = applyTerrainSubsolarYearBand(col, localDir);
+  col = applyTerrainSubsolarSpotlight(col, solarNdotl);
   fragColor = vec4(col, 1.0);
 }`;
 
@@ -1466,18 +1901,25 @@ in float vAxialT;
 in vec3 vWorldNormal;
 in vec3 vWorldPosRtc;
 uniform float uOpacity;
+uniform float uEdgePower;
 uniform float uPulse;
+uniform vec3 uCoreColor;
+uniform vec3 uOuterColor;
 out vec4 fragColor;
 void main() {
   vec3 n = normalize(vWorldNormal);
   vec3 v = normalize(-vWorldPosRtc);
-  float edgeSoft = pow(abs(dot(n, v)), 1.25);
-  float baseBlend = smoothstep(0.0, 0.035, vAxialT);
-  float spaceFade = pow(max(0.0, 1.0 - vAxialT), 1.55);
-  float shimmer = 0.94 + 0.06 * sin(vAxialT * 10.0 - uPulse * 2.4);
-  float alpha = uOpacity * edgeSoft * baseBlend * spaceFade * shimmer;
-  if (alpha <= 0.002) discard;
-  vec3 col = mix(vec3(1.0, 0.94, 0.68), vec3(1.0, 0.72, 0.22), vAxialT);
+  // Smooth volumetric view-angle soft edge falloff: vanishes seamlessly to 0 at grazing cone silhouette (ZERO hard edges/fins!)
+  float edgeSoft = pow(abs(dot(n, v)), uEdgePower);
+  float baseBlend = smoothstep(0.0, 0.045, vAxialT);
+  float spaceFade = pow(max(0.0, 1.0 - vAxialT), 2.05);
+  // Warm Tyndall atmospheric scattering bloom right above Earth's atmosphere
+  float tyndall = exp(-vAxialT * 8.5) * smoothstep(0.0, 0.04, vAxialT);
+  float shimmer = 0.96 + 0.04 * sin(vAxialT * 11.0 - uPulse * 2.1);
+  float alpha = uOpacity * edgeSoft * baseBlend * (spaceFade + tyndall * 0.65) * shimmer;
+  if (alpha <= 0.0015) discard;
+  vec3 col = mix(uCoreColor, uOuterColor, smoothstep(0.0, 0.85, vAxialT));
+  col += vec3(1.0, 0.90, 0.62) * tyndall * 0.28;
   fragColor = vec4(col, alpha);
 }`;
 
@@ -1495,27 +1937,36 @@ uniform vec3 uEast90;
 uniform vec3 uPole;
 out float vEdge;
 out float vAlpha;
+out vec3 vWorldDir;
+out vec3 vPosRtc;
 void main() {
   vec3 worldDir = normalize(uEast0 * aLocalDir.x + uEast90 * aLocalDir.y + uPole * aLocalDir.z);
   vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uLiftKm);
   gl_Position = uViewProj * vec4(posRtc, 1.0);
   vEdge = aEdge;
   vAlpha = aAlpha;
+  vWorldDir = worldDir;
+  vPosRtc = posRtc;
 }`;
 
 const SUBSOLAR_TRAIL_FS = `#version 300 es
 precision highp float;
 in float vEdge;
 in float vAlpha;
+in vec3 vWorldDir;
+in vec3 vPosRtc;
 uniform float uBaseOpacity;
 out vec4 fragColor;
 void main() {
-  float across = max(0.0, 1.0 - abs(vEdge));
-  float soft = smoothstep(0.0, 0.72, across);
-  float core = smoothstep(0.45, 1.0, across);
-  float alpha = uBaseOpacity * vAlpha * soft;
-  if (alpha <= 0.003) discard;
-  vec3 col = mix(vec3(0.98, 0.68, 0.16), vec3(1.0, 0.90, 0.48), core * 0.65);
+  // Backface & horizon limb fade guarantees live trail NEVER protrudes past Earth's curved silhouette!
+  float limbFade = smoothstep(0.04, 0.18, dot(normalize(vWorldDir), normalize(-vPosRtc)));
+  if (limbFade <= 0.002) discard;
+  // Feathered Gaussian multi-layer golden glow (keeps satellite foliage sharp underneath)
+  float outerGlow = exp(-vEdge * vEdge * 3.4) * smoothstep(1.0, 0.72, abs(vEdge));
+  float innerCore = exp(-vEdge * vEdge * 14.0);
+  float alpha = uBaseOpacity * vAlpha * limbFade * (outerGlow * 0.72 + innerCore * 0.45);
+  if (alpha <= 0.002) discard;
+  vec3 col = mix(vec3(0.98, 0.66, 0.16), vec3(1.0, 0.92, 0.56), innerCore * 0.75);
   fragColor = vec4(col, alpha);
 }`;
 
@@ -1655,31 +2106,86 @@ function buildRingGeometry(segments: number): { readonly data: Float32Array; rea
   return { data, vertexCount: (segments + 1) * 2 };
 }
 
-function buildStarfieldData(count: number): Float32Array {
+function buildVolumetricConeGeometry(
+  radialSegs: number,
+  axialSegs: number,
+): { readonly data: Float32Array; readonly indices: Uint16Array; readonly indexCount: number } {
+  // Smooth multi-ring tapered 3D cone: (cos(a), sin(a), axialT) with denser rings near atmospheric base
+  const verts: number[] = [];
+  const indices: number[] = [];
+  for (let iy = 0; iy <= axialSegs; iy += 1) {
+    const tLin = iy / axialSegs;
+    const t = Math.pow(tLin, 1.45);
+    for (let ix = 0; ix <= radialSegs; ix += 1) {
+      const a = (ix / radialSegs) * Math.PI * 2;
+      verts.push(Math.cos(a), Math.sin(a), t);
+    }
+  }
+  const stride = radialSegs + 1;
+  for (let iy = 0; iy < axialSegs; iy += 1) {
+    for (let ix = 0; ix < radialSegs; ix += 1) {
+      const a = iy * stride + ix;
+      const b = a + 1;
+      const c = (iy + 1) * stride + ix;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  return { data: new Float32Array(verts), indices: new Uint16Array(indices), indexCount: indices.length };
+}
+
+function buildStarfieldData(count: number, galacticBasis: Basis3d): Float32Array {
   const rand = createMulberry32(0x50414354);
-  const spectral: readonly [number, number, number][] = [
-    [0.72, 0.85, 1.0],
-    [0.88, 0.93, 1.0],
-    [1.0, 0.98, 0.94],
-    [1.0, 0.91, 0.76],
-    [0.98, 0.79, 0.62],
-  ];
+  // Realistic Planck blackbody stellar color classes (O/B, A, F, G, K, M)
+  const pickBlackbodyColor = (u: number): readonly [number, number, number] => {
+    if (u < 0.06) return [0.64, 0.78, 1.0]; // O/B blue-white supergiant
+    if (u < 0.14) return [0.76, 0.86, 1.0]; // B/A pale blue-white
+    if (u < 0.36) return [0.94, 0.96, 1.0]; // A/F crisp white
+    if (u < 0.62) return [1.0, 0.95, 0.84]; // G solar warm white-gold
+    if (u < 0.85) return [1.0, 0.84, 0.63]; // K warm amber-gold
+    return [1.0, 0.68, 0.48]; // M soft orange-red
+  };
+
   const out = new Float32Array(count * 7);
   let off = 0;
   for (let i = 0; i < count; i += 1) {
-    const u = rand() * 2 - 1;
-    const theta = rand() * Math.PI * 2;
-    const s = Math.sqrt(Math.max(0, 1 - u * u));
-    const bright = rand();
-    const spec = spectral[Math.floor(rand() * spectral.length)] ?? spectral[2]!;
-    const lum = 0.35 + 0.65 * Math.pow(bright, 0.6);
-    out[off++] = s * Math.cos(theta);
-    out[off++] = s * Math.sin(theta);
-    out[off++] = u;
+    let dir: Vec3d;
+    if (i < Math.floor(count * 0.34)) {
+      // 34% concentrated organically along the real 60.2-deg tilted Milky Way galactic plane
+      const lon = rand() * Math.PI * 2;
+      // Box-Muller Gaussian galactic latitude around plane (sigma ~ 9.5 deg)
+      const g1 = Math.max(1e-6, rand());
+      const g2 = rand();
+      const gauss = Math.sqrt(-2 * Math.log(g1)) * Math.cos(2 * Math.PI * g2);
+      const galLat = Math.max(-1.45, Math.min(1.45, gauss * 0.165));
+      const cosB = Math.cos(galLat);
+      const localGal: Vec3d = {
+        x: cosB * Math.cos(lon),
+        y: cosB * Math.sin(lon),
+        z: Math.sin(galLat),
+      };
+      dir = vec3Normalize(localToWorldDirection(localGal, galacticBasis));
+    } else {
+      const u = rand() * 2 - 1;
+      const theta = rand() * Math.PI * 2;
+      const s = Math.sqrt(Math.max(0, 1 - u * u));
+      dir = { x: s * Math.cos(theta), y: s * Math.sin(theta), z: u };
+    }
+
+    // Power-law visual magnitude distribution: many delicate faint pinpoint stars, sparse bright 1st-mag stars
+    const magRoll = rand();
+    const power = Math.pow(magRoll, 3.2);
+    const spec = pickBlackbodyColor(rand());
+    const lum = 0.22 + 0.78 * Math.pow(magRoll, 1.35);
+    const ptSize = 0.95 + 2.25 * power;
+
+    out[off++] = dir.x;
+    out[off++] = dir.y;
+    out[off++] = dir.z;
     out[off++] = spec[0] * lum;
     out[off++] = spec[1] * lum;
     out[off++] = spec[2] * lum;
-    out[off++] = bright > 0.93 ? 2.6 : bright > 0.72 ? 1.7 : 1.1;
+    out[off++] = ptSize;
   }
   return out;
 }
@@ -1740,8 +2246,9 @@ export function createDigitalTwinRenderer(
   }
   const moonGraph = buildCelestialGraphData("moon");
   const marsGraph = buildCelestialGraphData("mars");
+  const galacticBasis = computeGalacticPlaneBasis();
   const asteroidSeeds = buildAsteroidSeeds(420);
-  const starData = buildStarfieldData(1_600);
+  const starData = buildStarfieldData(3_600, galacticBasis);
 
   let cssWidth = Math.max(320, hostContainer.clientWidth || window.innerWidth || 1280);
   let cssHeight = Math.max(200, hostContainer.clientHeight || window.innerHeight || 720);
@@ -2033,8 +2540,10 @@ export function createDigitalTwinRenderer(
 
   // --- WebGL2 Resources ---
   interface GpuResources {
+    milkyWayProg: WebGLProgram;
     starProg: WebGLProgram;
     lineProg: WebGLProgram;
+    arcProg: WebGLProgram;
     pointProg: WebGLProgram;
     planetProg: WebGLProgram;
     tileProg: WebGLProgram;
@@ -2062,10 +2571,16 @@ export function createDigitalTwinRenderer(
     ringVao: WebGLVertexArrayObject;
     ringVbo: WebGLBuffer;
     ringVertexCount: number;
+    coneVao: WebGLVertexArrayObject;
+    coneVbo: WebGLBuffer;
+    coneIbo: WebGLBuffer;
+    coneIndexCount: number;
     coronaVao: WebGLVertexArrayObject;
     coronaVbo: WebGLBuffer;
     dynLineVao: WebGLVertexArrayObject;
     dynLineVbo: WebGLBuffer;
+    dynArcVao: WebGLVertexArrayObject;
+    dynArcVbo: WebGLBuffer;
     dynPointVao: WebGLVertexArrayObject;
     dynPointVbo: WebGLBuffer;
     dynTrailVao: WebGLVertexArrayObject;
@@ -2089,8 +2604,10 @@ export function createDigitalTwinRenderer(
     gpu.customRasterManager.dispose();
     gl.deleteTexture(gpu.neutralTerrainTex);
     const progs = [
+      gpu.milkyWayProg,
       gpu.starProg,
       gpu.lineProg,
+      gpu.arcProg,
       gpu.pointProg,
       gpu.planetProg,
       gpu.tileProg,
@@ -2112,8 +2629,10 @@ export function createDigitalTwinRenderer(
       gpu.dynTerrainVao,
       gpu.dynMeshVao,
       gpu.ringVao,
+      gpu.coneVao,
       gpu.coronaVao,
       gpu.dynLineVao,
+      gpu.dynArcVao,
       gpu.dynPointVao,
       gpu.dynTrailVao,
     ];
@@ -2129,8 +2648,11 @@ export function createDigitalTwinRenderer(
       gpu.dynTerrainVbo,
       gpu.dynMeshVbo,
       gpu.ringVbo,
+      gpu.coneVbo,
+      gpu.coneIbo,
       gpu.coronaVbo,
       gpu.dynLineVbo,
+      gpu.dynArcVbo,
       gpu.dynPointVbo,
       gpu.dynTrailVbo,
     ];
@@ -2144,8 +2666,10 @@ export function createDigitalTwinRenderer(
     if (!gl || gl.isContextLost()) {
       return null;
     }
+    const milkyWayProg = linkProgram(gl, MILKY_WAY_VS, MILKY_WAY_FS);
     const starProg = linkProgram(gl, STAR_VS, STAR_FS);
     const lineProg = linkProgram(gl, LINE_VS, LINE_FS);
+    const arcProg = linkProgram(gl, ARC_VS, ARC_FS);
     const pointProg = linkProgram(gl, POINT_VS, POINT_FS);
     const planetProg = linkProgram(gl, PLANET_VS, PLANET_FS);
     const tileProg = linkProgram(gl, TILE_PATCH_VS, TILE_PATCH_FS);
@@ -2157,8 +2681,10 @@ export function createDigitalTwinRenderer(
     const subsolarBeamProg = linkProgram(gl, SUBSOLAR_BEAM_VS, SUBSOLAR_BEAM_FS);
     const subsolarTrailProg = linkProgram(gl, SUBSOLAR_TRAIL_VS, SUBSOLAR_TRAIL_FS);
     if (
+      !milkyWayProg ||
       !starProg ||
       !lineProg ||
+      !arcProg ||
       !pointProg ||
       !planetProg ||
       !tileProg ||
@@ -2184,8 +2710,8 @@ export function createDigitalTwinRenderer(
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
 
-    // 2. Unit UV Sphere VAO (36x56 smooth)
-    const sphereGeom = buildUvSphereGeometry(36, 56);
+    // 2. Unit UV Sphere VAO (48x72 silky smooth planetary & atmosphere silhouette)
+    const sphereGeom = buildUvSphereGeometry(48, 72);
     const sphereVao = gl.createVertexArray()!;
     const sphereVbo = gl.createBuffer()!;
     const sphereIbo = gl.createBuffer()!;
@@ -2222,7 +2748,22 @@ export function createDigitalTwinRenderer(
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 12, 8);
 
-    // 5. Corona Quad VAO
+    // 4b. Volumetric 3D Tapered Solar Spotlight Cone VAO (48 circumferential x 12 axial rings)
+    const coneGeom = buildVolumetricConeGeometry(48, 12);
+    const coneVao = gl.createVertexArray()!;
+    const coneVbo = gl.createBuffer()!;
+    const coneIbo = gl.createBuffer()!;
+    gl.bindVertexArray(coneVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, coneVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, coneGeom.data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 12, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 12, 8);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, coneIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, coneGeom.indices, gl.STATIC_DRAW);
+
+    // 5. Corona & Sky Dome Fullscreen Quad VAO
     const coronaVao = gl.createVertexArray()!;
     const coronaVbo = gl.createBuffer()!;
     gl.bindVertexArray(coronaVao);
@@ -2238,6 +2779,16 @@ export function createDigitalTwinRenderer(
     gl.bindBuffer(gl.ARRAY_BUFFER, dynLineVbo);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+
+    // 6b. Dynamic Smooth 96-Segment Geodesic Arc VAO (pos3 + arcT1 = 16 bytes)
+    const dynArcVao = gl.createVertexArray()!;
+    const dynArcVbo = gl.createBuffer()!;
+    gl.bindVertexArray(dynArcVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dynArcVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
 
     // 7. Dynamic Points VAO (pos3, color4, size1 = 8 floats = 32 bytes)
     const dynPointVao = gl.createVertexArray()!;
@@ -2321,8 +2872,10 @@ export function createDigitalTwinRenderer(
     tileManager.warmBaseTiles("earth", basemapMode, utcImageryDate);
 
     return {
+      milkyWayProg,
       starProg,
       lineProg,
+      arcProg,
       pointProg,
       planetProg,
       tileProg,
@@ -2350,10 +2903,16 @@ export function createDigitalTwinRenderer(
       ringVao,
       ringVbo,
       ringVertexCount: ringGeom.vertexCount,
+      coneVao,
+      coneVbo,
+      coneIbo,
+      coneIndexCount: coneGeom.indexCount,
       coronaVao,
       coronaVbo,
       dynLineVao,
       dynLineVbo,
+      dynArcVao,
+      dynArcVbo,
       dynPointVao,
       dynPointVbo,
       dynTrailVao,
@@ -2400,9 +2959,9 @@ export function createDigitalTwinRenderer(
     for (const meta of SOLAR_SYSTEM_BODIES) {
       if (meta.id === "sun") continue;
       if (meta.kind === "moon") {
-        moonLocalOrbitCache.set(meta.id, sampleMoonLocalOrbitPath(meta.id, atUtc, 64));
+        moonLocalOrbitCache.set(meta.id, sampleMoonLocalOrbitPath(meta.id, atUtc, 96));
       } else {
-        heliocentricOrbitCache.set(meta.id, sampleBodyOrbitPath(meta.id, atUtc, meta.kind === "spacecraft" ? 48 : 128));
+        heliocentricOrbitCache.set(meta.id, sampleBodyOrbitPath(meta.id, atUtc, meta.kind === "spacecraft" ? 96 : 192));
       }
     }
   }
@@ -2437,6 +2996,28 @@ export function createDigitalTwinRenderer(
     g.bindBuffer(gl!.ARRAY_BUFFER, res.dynLineVbo);
     g.bufferData(g.ARRAY_BUFFER, ptsRtc, g.DYNAMIC_DRAW);
     g.drawArrays(mode, 0, ptsRtc.length / 3);
+  }
+
+  function drawArcStripRtc(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    arcData: Float32Array,
+    color: readonly [number, number, number, number],
+    dashed: boolean,
+    refDistKm: number,
+  ): void {
+    if (arcData.length < 8) return;
+    g.useProgram(res.arcProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.arcProg, "uViewProj"), false, vp);
+    g.uniform4f(g.getUniformLocation(res.arcProg, "uColor"), color[0], color[1], color[2], color[3]);
+    g.uniform1i(g.getUniformLocation(res.arcProg, "uDashed"), dashed ? 1 : 0);
+    g.uniform1f(g.getUniformLocation(res.arcProg, "uPulse"), pulsePhase);
+    g.uniform1f(g.getUniformLocation(res.arcProg, "uRefDistKm"), refDistKm);
+    g.bindVertexArray(res.dynArcVao);
+    g.bindBuffer(g.ARRAY_BUFFER, res.dynArcVbo);
+    g.bufferData(g.ARRAY_BUFFER, arcData, g.DYNAMIC_DRAW);
+    g.drawArrays(g.LINE_STRIP, 0, arcData.length / 4);
   }
 
   function drawPointsRtc(
@@ -2480,6 +3061,10 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.planetProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
     g.uniform1i(g.getUniformLocation(res.planetProg, "uStyleId"), styleId);
     g.uniform1i(g.getUniformLocation(res.planetProg, "uSubsolarEnabled"), styleId === 2 && subsolarSpotlightEnabled ? 1 : 0);
+    g.uniform1i(
+      g.getUniformLocation(res.planetProg, "uSubsolarYearBand"),
+      styleId === 2 && subsolarPaintEnabled && subsolarTrailIsYearSweep ? 1 : 0,
+    );
     g.uniform1f(g.getUniformLocation(res.planetProg, "uTime"), pulsePhase);
 
     g.bindVertexArray(res.sphereVao);
@@ -2603,6 +3188,10 @@ export function createDigitalTwinRenderer(
       g.uniform3f(g.getUniformLocation(res.tileProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
       g.uniform1i(g.getUniformLocation(res.tileProg, "uBodyMode"), bodyMode);
       g.uniform1i(g.getUniformLocation(res.tileProg, "uSubsolarEnabled"), bodyId === "earth" && subsolarSpotlightEnabled ? 1 : 0);
+      g.uniform1i(
+        g.getUniformLocation(res.tileProg, "uSubsolarYearBand"),
+        bodyId === "earth" && subsolarPaintEnabled && subsolarTrailIsYearSweep ? 1 : 0,
+      );
       g.uniform1i(g.getUniformLocation(res.tileProg, "uTileTex"), 0);
 
       const uBoundsLoc = g.getUniformLocation(res.tileProg, "uBounds");
@@ -2639,6 +3228,10 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
     g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
     g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uSubsolarEnabled"), bodyId === "earth" && subsolarSpotlightEnabled ? 1 : 0);
+    g.uniform1i(
+      g.getUniformLocation(res.terrainPatchProg, "uSubsolarYearBand"),
+      bodyId === "earth" && subsolarPaintEnabled && subsolarTrailIsYearSweep ? 1 : 0,
+    );
     g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uTileTex"), 0);
 
     const uPatchLiftLoc = g.getUniformLocation(res.terrainPatchProg, "uPatchLiftKm");
@@ -3218,19 +3811,29 @@ export function createDigitalTwinRenderer(
     color: readonly [number, number, number],
     thicknessScale: number,
     intensity: number,
+    atmoMode: number,
   ): void {
     g.enable(g.BLEND);
-    g.blendFunc(g.SRC_ALPHA, g.ONE);
+    g.blendFunc(g.ONE, g.ONE);
     g.depthMask(false);
+    // Render back faces of outer atmosphere envelope so depth buffer cleanly clips over the solid planet disk
+    // while analytic ray-sphere optical depth fades softly to alpha=0 well inside the outer silhouette!
+    g.enable(g.CULL_FACE);
+    g.frontFace(g.CCW);
+    g.cullFace(g.FRONT);
     g.useProgram(res.atmoProg);
     g.uniformMatrix4fv(g.getUniformLocation(res.atmoProg, "uViewProj"), false, vp);
     g.uniform3f(g.getUniformLocation(res.atmoProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
+    g.uniform1f(g.getUniformLocation(res.atmoProg, "uPlanetRadiusKm"), radiusKm * 0.999);
     g.uniform1f(g.getUniformLocation(res.atmoProg, "uOuterRadiusKm"), radiusKm * thicknessScale);
     g.uniform3f(g.getUniformLocation(res.atmoProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
     g.uniform3f(g.getUniformLocation(res.atmoProg, "uAtmoColor"), color[0], color[1], color[2]);
     g.uniform1f(g.getUniformLocation(res.atmoProg, "uIntensity"), intensity);
+    g.uniform1i(g.getUniformLocation(res.atmoProg, "uAtmoMode"), atmoMode);
     g.bindVertexArray(res.sphereVao);
     g.drawElements(g.TRIANGLES, res.sphereIndexCount, g.UNSIGNED_SHORT, 0);
+    g.cullFace(g.BACK);
+    g.disable(g.CULL_FACE);
     g.depthMask(true);
     g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
   }
@@ -3274,15 +3877,16 @@ export function createDigitalTwinRenderer(
   ): void {
     const kpBoost = spaceWeather?.kpIndex ? Math.min(0.3, spaceWeather.kpIndex * 0.03) : 0.05;
     g.enable(g.BLEND);
-    g.blendFunc(g.SRC_ALPHA, g.ONE);
+    g.blendFunc(g.ONE, g.ONE);
     g.depthMask(false);
     g.useProgram(res.coronaProg);
     g.uniformMatrix4fv(g.getUniformLocation(res.coronaProg, "uViewProj"), false, vp);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uCenterRtc"), sunRtc.x, sunRtc.y, sunRtc.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uRight"), frame.right.x, frame.right.y, frame.right.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uUp"), frame.up.x, frame.up.y, frame.up.z);
-    g.uniform1f(g.getUniformLocation(res.coronaProg, "uSizeKm"), sunVisualRadiusKm * (4.6 + kpBoost));
+    g.uniform1f(g.getUniformLocation(res.coronaProg, "uSizeKm"), sunVisualRadiusKm * (4.8 + kpBoost));
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uPulse"), Math.sin(pulsePhase * 2.2));
+    g.uniform1f(g.getUniformLocation(res.coronaProg, "uTime"), pulsePhase);
     g.bindVertexArray(res.coronaVao);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
     g.depthMask(true);
@@ -3296,48 +3900,28 @@ export function createDigitalTwinRenderer(
       return;
     }
 
-    // Slerp-subdivide any angular step > ~3 deg so chords never dip below Earth's curved tiled surface
-    const maxAngleRad = 3.0 * DEG2RAD;
+    // Slerp-subdivide any angular step > 1.5 deg (<= 2 deg) so live trails follow Earth's curvature with zero chords
+    const maxAngleRad = 1.5 * DEG2RAD;
     const expanded: { readonly dir: Vec3d; readonly alpha: number }[] = [];
     const totalRaw = subsolarTrail.length;
-    const maxExpanded = 46_000;
+    const maxExpanded = 48_000;
 
     for (let i = 0; i < totalRaw; i += 1) {
       const curr = subsolarTrail[i]!;
-      const currAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.32 + 0.68 * (i / Math.max(1, totalRaw - 1));
+      const currAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.30 + 0.70 * (i / Math.max(1, totalRaw - 1));
       if (i === 0) {
         expanded.push({ dir: curr.localUnit, alpha: currAlpha });
         continue;
       }
       const prev = subsolarTrail[i - 1]!;
-      const prevAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.32 + 0.68 * ((i - 1) / Math.max(1, totalRaw - 1));
+      const prevAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.30 + 0.70 * ((i - 1) / Math.max(1, totalRaw - 1));
       const dot = Math.max(-1, Math.min(1, vec3Dot(prev.localUnit, curr.localUnit)));
       const angle = Math.acos(dot);
-      const subSteps = angle > maxAngleRad ? Math.min(14, Math.ceil(angle / maxAngleRad)) : 1;
+      const subSteps = angle > maxAngleRad ? Math.min(24, Math.ceil(angle / maxAngleRad)) : 1;
       for (let s = 1; s <= subSteps; s += 1) {
         if (expanded.length >= maxExpanded) break;
         const t = s / subSteps;
-        let dir: Vec3d;
-        if (subSteps === 1 || angle < 1e-5) {
-          dir = curr.localUnit;
-        } else {
-          const sinA = Math.sin(angle);
-          if (Math.abs(sinA) < 1e-6) {
-            dir = vec3Normalize({
-              x: prev.localUnit.x + (curr.localUnit.x - prev.localUnit.x) * t,
-              y: prev.localUnit.y + (curr.localUnit.y - prev.localUnit.y) * t,
-              z: prev.localUnit.z + (curr.localUnit.z - prev.localUnit.z) * t,
-            });
-          } else {
-            const w0 = Math.sin((1 - t) * angle) / sinA;
-            const w1 = Math.sin(t * angle) / sinA;
-            dir = vec3Normalize({
-              x: prev.localUnit.x * w0 + curr.localUnit.x * w1,
-              y: prev.localUnit.y * w0 + curr.localUnit.y * w1,
-              z: prev.localUnit.z * w0 + curr.localUnit.z * w1,
-            });
-          }
-        }
+        const dir = subSteps === 1 ? curr.localUnit : slerpUnitVec3(prev.localUnit, curr.localUnit, t);
         expanded.push({ dir, alpha: prevAlpha + (currAlpha - prevAlpha) * t });
       }
       if (expanded.length >= maxExpanded) break;
@@ -3348,7 +3932,7 @@ export function createDigitalTwinRenderer(
       return;
     }
 
-    const halfWidthRad = subsolarTrailIsYearSweep ? 0.0054 : 0.0078;
+    const halfWidthRad = 0.0086;
     const verts = new Float32Array(expanded.length * 2 * 5);
     let off = 0;
     for (let i = 0; i < expanded.length; i += 1) {
@@ -3393,7 +3977,9 @@ export function createDigitalTwinRenderer(
     basis: Basis3d,
     frame: TwinCameraFrame,
   ): void {
-    if (!subsolarPaintEnabled || subsolarTrail.length < 2) {
+    // 1-Yr annual exposure sweep is rendered per-pixel via exact analytical shader (uSubsolarYearBand)
+    // with zero geometric chords and zero limb overhang; only draw the 3D live/Time-Warp ribbon here.
+    if (!subsolarPaintEnabled || subsolarTrailIsYearSweep || subsolarTrail.length < 2) {
       return;
     }
     if (subsolarTrailDirty) {
@@ -3403,12 +3989,12 @@ export function createDigitalTwinRenderer(
       return;
     }
 
-    // Float cleanly at 0.0012 * R above Earth's curved surface (scaled smoothly down only at low altitude)
+    // Strictly flush at 0.0010 * R above Earth's curved surface (scaled smoothly down at low altitude)
     const adaptiveTileLiftKm = Math.min(radiusKm * 0.0006, Math.max(0.001, frame.altitudeKm * 0.0008));
     const liftKm =
       frame.altitudeKm < 500
-        ? Math.min(radiusKm * 0.0012, Math.max(adaptiveTileLiftKm + 0.08, frame.altitudeKm * 0.004))
-        : radiusKm * 0.0012;
+        ? Math.min(radiusKm * 0.001, Math.max(adaptiveTileLiftKm + 0.06, frame.altitudeKm * 0.0035))
+        : radiusKm * 0.001;
 
     g.enable(g.DEPTH_TEST);
     g.depthMask(false);
@@ -3424,11 +4010,8 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
     g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
     g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
-    // Translucent warm gold so satellite rainforests & deserts remain clearly visible underneath
-    g.uniform1f(
-      g.getUniformLocation(res.subsolarTrailProg, "uBaseOpacity"),
-      subsolarTrailIsYearSweep ? 0.14 : 0.46,
-    );
+    // Feathered translucent warm solar gold so satellite rainforests & deserts stay crisp underneath
+    g.uniform1f(g.getUniformLocation(res.subsolarTrailProg, "uBaseOpacity"), 0.44);
 
     g.bindVertexArray(res.dynTrailVao);
     g.drawArrays(g.TRIANGLE_STRIP, 0, subsolarTrailVertexCount);
@@ -3449,11 +4032,6 @@ export function createDigitalTwinRenderer(
     const tangentU = vec3Normalize(vec3Cross(refAxis, sunDir));
     const tangentV = vec3Normalize(vec3Cross(sunDir, tangentU));
 
-    // Recess cone base slightly (sagitta of ang=0.095 rad on R) so rim meets curved Earth seamlessly via depth test
-    const baseRecessKm = radiusKm * (1 - Math.cos(0.096)) + 2.0;
-    const baseOriginRtc = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - baseRecessKm));
-    const beamLengthKm = 4_200 + baseRecessKm;
-
     g.enable(g.DEPTH_TEST);
     g.depthMask(false);
     g.disable(g.CULL_FACE);
@@ -3462,29 +4040,59 @@ export function createDigitalTwinRenderer(
 
     g.useProgram(res.subsolarBeamProg);
     g.uniformMatrix4fv(g.getUniformLocation(res.subsolarBeamProg, "uViewProj"), false, vp);
-    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uBaseOriginRtc"), baseOriginRtc.x, baseOriginRtc.y, baseOriginRtc.z);
     g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
     g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uTangentU"), tangentU.x, tangentU.y, tangentU.z);
     g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uTangentV"), tangentV.x, tangentV.y, tangentV.z);
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uLengthKm"), beamLengthKm);
     g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uPulse"), pulsePhase);
 
-    g.bindVertexArray(res.ringVao);
+    const uBaseOriginLoc = g.getUniformLocation(res.subsolarBeamProg, "uBaseOriginRtc");
+    const uBaseRadiusLoc = g.getUniformLocation(res.subsolarBeamProg, "uBaseRadiusKm");
+    const uTopRadiusLoc = g.getUniformLocation(res.subsolarBeamProg, "uTopRadiusKm");
+    const uLengthLoc = g.getUniformLocation(res.subsolarBeamProg, "uLengthKm");
+    const uOpacityLoc = g.getUniformLocation(res.subsolarBeamProg, "uOpacity");
+    const uEdgePowerLoc = g.getUniformLocation(res.subsolarBeamProg, "uEdgePower");
+    const uCoreColLoc = g.getUniformLocation(res.subsolarBeamProg, "uCoreColor");
+    const uOuterColLoc = g.getUniformLocation(res.subsolarBeamProg, "uOuterColor");
 
-    // 1. Outer volumetric spotlight cone matching the ang=0.095 (~605 km) surface ring
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uBaseRadiusKm"), radiusKm * Math.sin(0.095));
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uTopRadiusKm"), radiusKm * 0.24);
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uOpacity"), 0.44);
-    g.drawArrays(g.TRIANGLE_STRIP, 0, res.ringVertexCount);
+    g.bindVertexArray(res.coneVao);
 
-    // 2. Luminous inner zenith shaft matching the ang=0.022 (~140 km) inner ring
-    const innerOriginRtc = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - 4.0));
-    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uBaseOriginRtc"), innerOriginRtc.x, innerOriginRtc.y, innerOriginRtc.z);
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uLengthKm"), 4_200 + 4.0);
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uBaseRadiusKm"), radiusKm * Math.sin(0.022));
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uTopRadiusKm"), radiusKm * 0.082);
-    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uOpacity"), 0.56);
-    g.drawArrays(g.TRIANGLE_STRIP, 0, res.ringVertexCount);
+    // 1. Outer soft volumetric penumbra envelope (warm Tyndall atmospheric scatter, ultra-soft edge falloff)
+    const outerRecessKm = radiusKm * (1 - Math.cos(0.118)) + 3.0;
+    const outerOrigin = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - outerRecessKm));
+    g.uniform3f(uBaseOriginLoc, outerOrigin.x, outerOrigin.y, outerOrigin.z);
+    g.uniform1f(uBaseRadiusLoc, radiusKm * Math.sin(0.114));
+    g.uniform1f(uTopRadiusLoc, radiusKm * 0.29);
+    g.uniform1f(uLengthLoc, 5_600 + outerRecessKm);
+    g.uniform1f(uOpacityLoc, 0.25);
+    g.uniform1f(uEdgePowerLoc, 2.15);
+    g.uniform3f(uCoreColLoc, 1.0, 0.86, 0.50);
+    g.uniform3f(uOuterColLoc, 1.0, 0.64, 0.18);
+    g.drawElements(g.TRIANGLES, res.coneIndexCount, g.UNSIGNED_SHORT, 0);
+
+    // 2. Main volumetric spotlight shaft matching the surface pool
+    const midRecessKm = radiusKm * (1 - Math.cos(0.082)) + 2.5;
+    const midOrigin = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - midRecessKm));
+    g.uniform3f(uBaseOriginLoc, midOrigin.x, midOrigin.y, midOrigin.z);
+    g.uniform1f(uBaseRadiusLoc, radiusKm * Math.sin(0.078));
+    g.uniform1f(uTopRadiusLoc, radiusKm * 0.19);
+    g.uniform1f(uLengthLoc, 4_900 + midRecessKm);
+    g.uniform1f(uOpacityLoc, 0.34);
+    g.uniform1f(uEdgePowerLoc, 1.85);
+    g.uniform3f(uCoreColLoc, 1.0, 0.93, 0.68);
+    g.uniform3f(uOuterColLoc, 1.0, 0.72, 0.24);
+    g.drawElements(g.TRIANGLES, res.coneIndexCount, g.UNSIGNED_SHORT, 0);
+
+    // 3. Luminous inner zenith core beam
+    const innerOrigin = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - 5.0));
+    g.uniform3f(uBaseOriginLoc, innerOrigin.x, innerOrigin.y, innerOrigin.z);
+    g.uniform1f(uBaseRadiusLoc, radiusKm * Math.sin(0.024));
+    g.uniform1f(uTopRadiusLoc, radiusKm * 0.072);
+    g.uniform1f(uLengthLoc, 4_200 + 5.0);
+    g.uniform1f(uOpacityLoc, 0.44);
+    g.uniform1f(uEdgePowerLoc, 1.8);
+    g.uniform3f(uCoreColLoc, 1.0, 0.97, 0.84);
+    g.uniform3f(uOuterColLoc, 1.0, 0.82, 0.42);
+    g.drawElements(g.TRIANGLES, res.coneIndexCount, g.UNSIGNED_SHORT, 0);
 
     g.bindVertexArray(null);
     g.depthMask(true);
@@ -3550,37 +4158,36 @@ export function createDigitalTwinRenderer(
         }
       }
 
-      // 3D lifted great-circle dependency arcs
+      // Silky 96-segment slerp 3D lifted great-circle dependency arcs with endpoint & depth alpha polish
       for (const edge of graphData.edges) {
         const a = posById.get(edge.from);
         const b = posById.get(edge.to);
         if (!a || !b) continue;
         const ua = localToWorldDirection(latLonToLocalUnit(a.lon, a.lat), basis);
         const ub = localToWorldDirection(latLonToLocalUnit(b.lon, b.lat), basis);
-        const steps = 20;
-        const arcVerts = new Float32Array((steps + 1) * 3);
+        const steps = 96;
+        const arcVerts = new Float32Array((steps + 1) * 4);
         const chordDist = vec3Length(vec3Sub(ub, ua));
         const maxLift = radiusKm * Math.min(0.14, 0.015 + chordDist * 0.065);
         for (let i = 0; i <= steps; i += 1) {
           const t = i / steps;
-          const interp = vec3Normalize({
-            x: ua.x + (ub.x - ua.x) * t,
-            y: ua.y + (ub.y - ua.y) * t,
-            z: ua.z + (ub.z - ua.z) * t,
-          });
+          const interp = slerpUnitVec3(ua, ub, t);
           const lift = Math.sin(Math.PI * t) * maxLift + radiusKm * 0.005;
           const w = vec3Add(bodyPosKm, vec3Scale(interp, radiusKm + lift));
           const rtc = vec3Sub(w, frame.eyeKm);
-          arcVerts[i * 3] = rtc.x;
-          arcVerts[i * 3 + 1] = rtc.y;
-          arcVerts[i * 3 + 2] = rtc.z;
+          arcVerts[i * 4] = rtc.x;
+          arcVerts[i * 4 + 1] = rtc.y;
+          arcVerts[i * 4 + 2] = rtc.z;
+          arcVerts[i * 4 + 3] = t;
         }
-        drawLineStripRtc(
+        drawArcStripRtc(
           g,
           res,
           vp,
           arcVerts,
-          edge.dashed ? [0.96, 0.62, 0.04, 0.72] : [0.22, 0.74, 0.97, 0.58],
+          edge.dashed ? [0.98, 0.68, 0.14, 0.76] : [0.28, 0.78, 0.98, 0.64],
+          Boolean(edge.dashed),
+          frame.distanceKm,
         );
       }
     }
@@ -4061,8 +4668,23 @@ export function createDigitalTwinRenderer(
       const farFarKm = 4.5e10; // ~300 AU
       const vpDeep = buildRtcViewProjectionMatrix(frame, farNearKm, farFarKm);
 
-      // 1a. Starfield sky dome
+      // 1a-0. Gossamer Deep-Space Milky Way Galactic Dust Band (60.2 deg inclination to ecliptic)
+      gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
+      gl.useProgram(res.milkyWayProg);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uForward"), frame.forward.x, frame.forward.y, frame.forward.z);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uRight"), frame.right.x, frame.right.y, frame.right.z);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uUp"), frame.up.x, frame.up.y, frame.up.z);
+      gl.uniform1f(gl.getUniformLocation(res.milkyWayProg, "uTanHalfY"), Math.tan(frame.fovYRad * 0.5));
+      gl.uniform1f(gl.getUniformLocation(res.milkyWayProg, "uAspect"), frame.aspect);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uGalCenter"), galacticBasis.east0.x, galacticBasis.east0.y, galacticBasis.east0.z);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uGalEast"), galacticBasis.east90.x, galacticBasis.east90.y, galacticBasis.east90.z);
+      gl.uniform3f(gl.getUniformLocation(res.milkyWayProg, "uGalNorth"), galacticBasis.pole.x, galacticBasis.pole.y, galacticBasis.pole.z);
+      gl.bindVertexArray(res.coronaVao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.enable(gl.DEPTH_TEST);
+
+      // 1a. Starfield sky dome (blackbody stellar color temperatures + power-law brightness)
       gl.useProgram(res.starProg);
       gl.uniformMatrix4fv(gl.getUniformLocation(res.starProg, "uViewProj"), false, vpDeep);
       gl.uniform1f(gl.getUniformLocation(res.starProg, "uDpr"), dpr);
@@ -4289,17 +4911,17 @@ export function createDigitalTwinRenderer(
             drawSubsolarPaintedTrail(gl, res, vpNear, rel, visR, basis, frame);
           }
 
-          // 2c. Atmospheric Rayleigh Rim Halo
+          // 2c. Physically-Based Rayleigh + Mie Atmospheric Limb Halo (zero hard outer cutoff, pitch-dark night limb)
           if (state.id === "earth") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.28, 0.72, 1.0], 1.032, 0.72);
-            // 2c-ii. 3D Translucent Golden Solar Spotlight Beam Cone extending ~3,500 km toward the Sun
+            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.24, 0.62, 1.0], 1.058, 0.92, 0);
+            // 2c-ii. Seamless 48-Segment Volumetric 3D Solar Spotlight Cone extending toward the Sun
             if (subsolarSpotlightEnabled) {
               drawSubsolarBeam(gl, res, vpNear, rel, visR, sunDir);
             }
           } else if (state.id === "mars") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.56, 0.34], 1.026, 0.52);
+            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.62, 0.38], 1.044, 0.64, 1);
           } else if (state.id === "venus" || state.id === "titan") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.82, 0.52], 1.028, 0.45);
+            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.82, 0.52], 1.045, 0.52, 2);
           }
 
           // 2d. 3D Sunlit Planetary Rings with analytic planet shadow (Saturn, Uranus)

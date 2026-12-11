@@ -1099,6 +1099,21 @@ export function formatLightTime(oneWayLightSeconds: number): string {
 }
 
 /**
+ * Computes Earth's J2000 heliocentric ecliptic Cartesian coordinates (AU) at the supplied UTC instant.
+ * Lightweight single-body Keplerian evaluation for high-frequency subsolar astronomy & annual sweeps.
+ */
+export function computeEarthHeliocentricAu(atUtc: Date = new Date()): OrbitPathPoint {
+  const jd = dateToJd(atUtc);
+  const tCenturies = (jd - J2000_JD) / DAYS_PER_CENTURY;
+  const earthElements = HELIOCENTRIC_KEPLER_ELEMENTS["earth"];
+  if (!earthElements) {
+    return { xAu: 1, yAu: 0, zAu: 0 };
+  }
+  const { pos } = evalKeplerianHeliocentric(earthElements, tCenturies);
+  return { xAu: pos.x, yAu: pos.y, zAu: pos.z };
+}
+
+/**
  * Computes live 3D J2000 heliocentric + parent-relative ephemeris states for all 25 Solar System bodies
  * (Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 deep-space spacecraft) at the supplied UTC instant.
  */

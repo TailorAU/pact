@@ -88,6 +88,7 @@ export type {
   PactGlobeInitialView,
   PublicFeedsConfig,
   QldPublicFeedsConfig,
+  SubsolarPointState,
   TerrainDemConfig,
   TerrainDemEncoding,
   Timeline4dConfig,
@@ -888,6 +889,11 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     },
     flyTo: handleFlyTo,
     setBasemap: handleSetBasemap,
+    setSubsolarSpotlight: (enabled) => twin.setSubsolarSpotlight(enabled),
+    getSubsolarPoint: () => twin.getSubsolarPoint(),
+    setSubsolarPaintEnabled: (enabled) => twin.setSubsolarPaintEnabled(enabled),
+    paintSubsolarYear: () => twin.paintSubsolarYear(),
+    clearSubsolarPaint: () => twin.clearSubsolarPaint(),
     dispose: () => {
       if (disposed) return;
       disposed = true;

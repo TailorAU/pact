@@ -2,6 +2,7 @@ export {
   AU_KM,
   AU_LIGHT_SECONDS,
   classifyPactAutonomyTier,
+  computeEarthHeliocentricAu,
   computeSolarSystemSnapshot,
   formatLightTime,
   getSolarBodyMetadata,

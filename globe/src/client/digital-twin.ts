@@ -29,6 +29,8 @@ import {
   clampTiltRad,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
+  computeSubsolarAtUtcMs,
+  computeSubsolarPoint,
   computeTwinCameraFrame,
   DEG2RAD,
   evaluateCameraFlight,
@@ -39,9 +41,12 @@ import {
   localToWorldDirection,
   projectWorldKmToScreen,
   raycastFocusSphereLatLon,
+  sampleSubsolarTrailSegment,
+  sampleSubsolarYearSweep,
   screenPixelToWorldRay,
   surfaceLatLonToWorldKm,
   vec3Add,
+  vec3Cross,
   vec3Dot,
   vec3Length,
   vec3Normalize,
@@ -50,6 +55,8 @@ import {
   worldToLocalDirection,
   wrapLonDeg,
   type Basis3d,
+  type SubsolarPointState,
+  type SubsolarTrailSample,
   type TwinCameraFrame,
   type TwinCameraState,
   type TwinFlightState,
@@ -640,6 +647,7 @@ export interface TwinPickedFeature {
     | "flight"
     | "event"
     | "energy"
+    | "subsolar"
     | "qld-transit"
     | "qld-air"
     | "qld-incident"
@@ -667,6 +675,12 @@ export interface DigitalTwinTelemetryState {
   readonly latDeg: number;
   readonly isNearSurfaceBody: TiledBodyId | null;
   readonly tilesLoadedTotal: number;
+  readonly subsolarPoint: SubsolarPointState | null;
+  readonly subsolarSpotlightEnabled: boolean;
+  readonly subsolarTracking: boolean;
+  readonly subsolarPaintEnabled: boolean;
+  readonly subsolarTrailCount: number;
+  readonly subsolarTrailIsYearSweep: boolean;
 }
 
 export interface DigitalTwinCallbacks {
@@ -718,6 +732,18 @@ export interface DigitalTwinController {
   setQldIncidents(items: readonly TwinQldIncidentItem[], visible: boolean): void;
   setQldEnergyMarkers(items: readonly TwinQldEnergyItem[], visible: boolean): void;
   setTeleopMarker(marker: { readonly lon: number; readonly lat: number; readonly visible: boolean }): void;
+  // Subsolar Point Spotlight & Surface Exposure Paint APIs
+  setSubsolarSpotlight(enabled: boolean): void;
+  isSubsolarSpotlightEnabled(): boolean;
+  getSubsolarPoint(): SubsolarPointState | null;
+  flyToSubsolar(durationMs?: number): void;
+  setSubsolarTracking(enabled: boolean): void;
+  isSubsolarTracking(): boolean;
+  setSubsolarPaintEnabled(enabled: boolean): void;
+  isSubsolarPaintEnabled(): boolean;
+  paintSubsolarYear(): void;
+  clearSubsolarPaint(): void;
+  getSubsolarTrailCount(): number;
   // Fabric Overlay Host & SDK APIs
   setTerrainDem(config: TerrainDemConfig | null): void;
   sampleElevationM(lat: number, lon: number): number | null;
@@ -984,6 +1010,7 @@ uniform vec3 uBaseColor;
 uniform vec3 uAccentColor;
 uniform vec3 uSunDir;
 uniform int uStyleId; // 0=generic, 1=sun, 2=earth-base, 3=mars-base, 4=jupiter, 5=saturn, 6=moon-base
+uniform int uSubsolarEnabled;
 uniform float uTime;
 out vec4 fragColor;
 void main() {
@@ -1041,8 +1068,21 @@ void main() {
   // Subtle limb glow
   float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.2);
   vec3 rim = uAccentColor * fresnel * (0.15 + 0.35 * max(0.0, ndotl + 0.25));
+  vec3 outCol = albedo * shade + rim;
 
-  fragColor = vec4(albedo * shade + rim, 1.0);
+  if (uStyleId == 2 && uSubsolarEnabled == 1) {
+    float ang = acos(clamp(ndotl, -1.0, 1.0));
+    float corePool = exp(-pow(ang / 0.11, 2.0));
+    float penumbra = smoothstep(0.18, 0.04, ang);
+    float innerRing = exp(-pow((ang - 0.022) / 0.0042, 2.0));
+    float outerRing = exp(-pow((ang - 0.095) / 0.0055, 2.0));
+    float zenithDot = exp(-pow(ang / 0.009, 2.0));
+    outCol *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
+    outCol += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
+    outCol += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+  }
+
+  fragColor = vec4(outCol, 1.0);
 }`;
 
 const TILE_PATCH_VS = `#version 300 es
@@ -1083,7 +1123,23 @@ in vec3 vWorldPosRtc;
 uniform sampler2D uTileTex;
 uniform vec3 uSunDir;
 uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 3=moon, 4=mars
+uniform int uSubsolarEnabled;
 out vec4 fragColor;
+
+vec3 applySubsolarSpotlight(vec3 col, float ndotl) {
+  if (uSubsolarEnabled != 1) return col;
+  float ang = acos(clamp(ndotl, -1.0, 1.0));
+  float corePool = exp(-pow(ang / 0.11, 2.0));
+  float penumbra = smoothstep(0.18, 0.04, ang);
+  float innerRing = exp(-pow((ang - 0.022) / 0.0038, 2.0));
+  float outerRing = exp(-pow((ang - 0.095) / 0.0052, 2.0));
+  float zenithDot = exp(-pow(ang / 0.009, 2.0));
+  col *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
+  col += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
+  col += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+  return col;
+}
+
 void main() {
   vec4 texel = texture(uTileTex, vTexUv);
   vec3 n = normalize(vWorldNormal);
@@ -1099,6 +1155,7 @@ void main() {
     col += vec3(0.04, 0.09, 0.16) * dayMix + vec3(0.12, 0.07, 0.04) * twilight * 0.45;
     float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.5);
     col += vec3(0.22, 0.62, 0.96) * fresnel * (0.28 + 0.45 * dayMix);
+    col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1109,6 +1166,7 @@ void main() {
     vec3 col = texel.rgb * (0.52 + 0.48 * dayMix);
     float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.6);
     col += vec3(0.28, 0.64, 0.98) * fresnel * 0.30;
+    col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1123,6 +1181,7 @@ void main() {
     col += vec3(0.26, 0.12, 0.05) * twilight * 0.42;
     float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.4);
     col += vec3(0.24, 0.66, 1.0) * fresnel * (0.18 + 0.62 * term);
+    col = applySubsolarSpotlight(col, ndotl);
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1279,6 +1338,7 @@ uniform vec3 uPole;
 uniform vec4 uUvRect;
 out vec2 vTexUv;
 out vec3 vWorldNormal;
+out vec3 vRadialDir;
 out vec3 vWorldPosRtc;
 out vec2 vLonLatRad;
 void main() {
@@ -1288,6 +1348,7 @@ void main() {
   gl_Position = uViewProj * vec4(posRtc, 1.0);
   vTexUv = vec2(mix(uUvRect.x, uUvRect.z, aGridUv.x), mix(uUvRect.y, uUvRect.w, aGridUv.y));
   vWorldNormal = worldNorm;
+  vRadialDir = worldDir;
   vWorldPosRtc = posRtc;
   vLonLatRad = vec2(atan(aLocalDir.y, aLocalDir.x), asin(clamp(aLocalDir.z, -1.0, 1.0)));
 }`;
@@ -1296,15 +1357,32 @@ const TERRAIN_PATCH_FS = `#version 300 es
 precision highp float;
 in vec2 vTexUv;
 in vec3 vWorldNormal;
+in vec3 vRadialDir;
 in vec3 vWorldPosRtc;
 in vec2 vLonLatRad;
 uniform sampler2D uTileTex;
 uniform vec3 uSunDir;
 uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 5=custom-raster-overlay
+uniform int uSubsolarEnabled;
 uniform float uOpacity;
 uniform int uUseClip;
 uniform vec4 uClipBounds; // (westRad, southRad, eastRad, northRad)
 out vec4 fragColor;
+
+vec3 applyTerrainSubsolarSpotlight(vec3 col, float solarNdotl) {
+  if (uSubsolarEnabled != 1) return col;
+  float ang = acos(clamp(solarNdotl, -1.0, 1.0));
+  float corePool = exp(-pow(ang / 0.11, 2.0));
+  float penumbra = smoothstep(0.18, 0.04, ang);
+  float innerRing = exp(-pow((ang - 0.022) / 0.0038, 2.0));
+  float outerRing = exp(-pow((ang - 0.095) / 0.0052, 2.0));
+  float zenithDot = exp(-pow(ang / 0.009, 2.0));
+  col *= (1.0 + 0.34 * corePool + 0.12 * penumbra);
+  col += vec3(1.0, 0.84, 0.42) * (0.28 * corePool + 0.10 * penumbra);
+  col += vec3(1.0, 0.94, 0.66) * (0.72 * innerRing + 0.44 * outerRing + 0.52 * zenithDot);
+  return col;
+}
+
 void main() {
   if (uUseClip == 1) {
     if (
@@ -1322,6 +1400,7 @@ void main() {
   // Blend real Sun direction with subtle overhead key light so DEM terrain relief reads crisply at any UTC hour
   vec3 reliefLight = normalize(uSunDir * 0.72 + normalize(v + vec3(0.18, 0.24, 0.32)) * 0.28);
   float ndotl = dot(n, reliefLight);
+  float solarNdotl = dot(normalize(vRadialDir), uSunDir);
 
   if (uBodyMode == 5) {
     float alpha = texel.a * uOpacity;
@@ -1336,6 +1415,7 @@ void main() {
     vec3 col = texel.rgb * (0.58 + 0.52 * dayMix);
     float fresnel = pow(1.0 - max(0.0, dot(n, v)), 3.5);
     col += vec3(0.22, 0.62, 0.96) * fresnel * (0.24 + 0.40 * dayMix);
+    col = applyTerrainSubsolarSpotlight(col, solarNdotl);
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1343,13 +1423,100 @@ void main() {
   if (uBodyMode == 1) {
     float dayMix = smoothstep(-0.22, 0.35, ndotl);
     vec3 col = texel.rgb * (0.50 + 0.52 * dayMix);
+    col = applyTerrainSubsolarSpotlight(col, solarNdotl);
     fragColor = vec4(col, 1.0);
     return;
   }
 
   float diffuse = max(0.0, ndotl);
   float shade = 0.26 + 0.74 * pow(diffuse, 0.85);
-  fragColor = vec4(texel.rgb * shade, 1.0);
+  vec3 col = applyTerrainSubsolarSpotlight(texel.rgb * shade, solarNdotl);
+  fragColor = vec4(col, 1.0);
+}`;
+
+const SUBSOLAR_BEAM_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aRingCoord;
+layout(location = 1) in float aAxialT;
+uniform mat4 uViewProj;
+uniform vec3 uBaseOriginRtc;
+uniform vec3 uSunDir;
+uniform vec3 uTangentU;
+uniform vec3 uTangentV;
+uniform float uBaseRadiusKm;
+uniform float uTopRadiusKm;
+uniform float uLengthKm;
+out float vAxialT;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+void main() {
+  float r = mix(uBaseRadiusKm, uTopRadiusKm, aAxialT);
+  vec3 radialDir = uTangentU * aRingCoord.x + uTangentV * aRingCoord.y;
+  vec3 posRtc = uBaseOriginRtc + uSunDir * (aAxialT * uLengthKm) + radialDir * r;
+  float slope = (uTopRadiusKm - uBaseRadiusKm) / max(1.0, uLengthKm);
+  vWorldNormal = normalize(radialDir - uSunDir * slope);
+  vWorldPosRtc = posRtc;
+  vAxialT = aAxialT;
+  gl_Position = uViewProj * vec4(posRtc, 1.0);
+}`;
+
+const SUBSOLAR_BEAM_FS = `#version 300 es
+precision highp float;
+in float vAxialT;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+uniform float uOpacity;
+uniform float uPulse;
+out vec4 fragColor;
+void main() {
+  vec3 n = normalize(vWorldNormal);
+  vec3 v = normalize(-vWorldPosRtc);
+  float edgeSoft = pow(abs(dot(n, v)), 1.25);
+  float baseBlend = smoothstep(0.0, 0.035, vAxialT);
+  float spaceFade = pow(max(0.0, 1.0 - vAxialT), 1.55);
+  float shimmer = 0.94 + 0.06 * sin(vAxialT * 10.0 - uPulse * 2.4);
+  float alpha = uOpacity * edgeSoft * baseBlend * spaceFade * shimmer;
+  if (alpha <= 0.002) discard;
+  vec3 col = mix(vec3(1.0, 0.94, 0.68), vec3(1.0, 0.72, 0.22), vAxialT);
+  fragColor = vec4(col, alpha);
+}`;
+
+const SUBSOLAR_TRAIL_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aLocalDir;
+layout(location = 1) in float aEdge;
+layout(location = 2) in float aAlpha;
+uniform mat4 uViewProj;
+uniform vec3 uCenterRtc;
+uniform float uRadiusKm;
+uniform float uLiftKm;
+uniform vec3 uEast0;
+uniform vec3 uEast90;
+uniform vec3 uPole;
+out float vEdge;
+out float vAlpha;
+void main() {
+  vec3 worldDir = normalize(uEast0 * aLocalDir.x + uEast90 * aLocalDir.y + uPole * aLocalDir.z);
+  vec3 posRtc = uCenterRtc + worldDir * (uRadiusKm + uLiftKm);
+  gl_Position = uViewProj * vec4(posRtc, 1.0);
+  vEdge = aEdge;
+  vAlpha = aAlpha;
+}`;
+
+const SUBSOLAR_TRAIL_FS = `#version 300 es
+precision highp float;
+in float vEdge;
+in float vAlpha;
+uniform float uBaseOpacity;
+out vec4 fragColor;
+void main() {
+  float across = max(0.0, 1.0 - abs(vEdge));
+  float soft = smoothstep(0.0, 0.72, across);
+  float core = smoothstep(0.45, 1.0, across);
+  float alpha = uBaseOpacity * vAlpha * soft;
+  if (alpha <= 0.003) discard;
+  vec3 col = mix(vec3(0.98, 0.68, 0.16), vec3(1.0, 0.90, 0.48), core * 0.65);
+  fragColor = vec4(col, alpha);
 }`;
 
 const FABRIC_MESH_VS = `#version 300 es
@@ -1619,6 +1786,18 @@ export function createDigitalTwinRenderer(
     visible: false,
   };
 
+  // --- Subsolar Point Spotlight & Translucent Surface Exposure Paint State (OFF by default on cold load) ---
+  const MAX_SUBSOLAR_TRAIL_POINTS = 4_000;
+  let subsolarSpotlightEnabled = false;
+  let subsolarTracking = false;
+  let subsolarPaintEnabled = false;
+  let subsolarTrailIsYearSweep = false;
+  let subsolarTrail: SubsolarTrailSample[] = [];
+  let lastSubsolarTrailSampleMs: number | null = null;
+  let subsolarTrailDirty = false;
+  let subsolarTrailVertexCount = 0;
+  let latestSubsolarPoint: SubsolarPointState | null = null;
+
   let camera: TwinCameraState = { ...initialCamera };
   let targetDistanceKm = initialCamera.distanceKm;
   let activeFlight: TwinFlightState | null = null;
@@ -1864,6 +2043,8 @@ export function createDigitalTwinRenderer(
     atmoProg: WebGLProgram;
     ringProg: WebGLProgram;
     coronaProg: WebGLProgram;
+    subsolarBeamProg: WebGLProgram;
+    subsolarTrailProg: WebGLProgram;
     starVao: WebGLVertexArrayObject;
     starVbo: WebGLBuffer;
     sphereVao: WebGLVertexArrayObject;
@@ -1887,6 +2068,8 @@ export function createDigitalTwinRenderer(
     dynLineVbo: WebGLBuffer;
     dynPointVao: WebGLVertexArrayObject;
     dynPointVbo: WebGLBuffer;
+    dynTrailVao: WebGLVertexArrayObject;
+    dynTrailVbo: WebGLBuffer;
     neutralTerrainTex: WebGLTexture;
     tileManager: PlanetaryTileManager;
     customRasterManager: CustomRasterTileManager;
@@ -1916,6 +2099,8 @@ export function createDigitalTwinRenderer(
       gpu.atmoProg,
       gpu.ringProg,
       gpu.coronaProg,
+      gpu.subsolarBeamProg,
+      gpu.subsolarTrailProg,
     ];
     for (const p of progs) {
       gl.deleteProgram(p);
@@ -1930,6 +2115,7 @@ export function createDigitalTwinRenderer(
       gpu.coronaVao,
       gpu.dynLineVao,
       gpu.dynPointVao,
+      gpu.dynTrailVao,
     ];
     for (const v of vaos) {
       gl.deleteVertexArray(v);
@@ -1946,6 +2132,7 @@ export function createDigitalTwinRenderer(
       gpu.coronaVbo,
       gpu.dynLineVbo,
       gpu.dynPointVbo,
+      gpu.dynTrailVbo,
     ];
     for (const b of vbos) {
       gl.deleteBuffer(b);
@@ -1967,6 +2154,8 @@ export function createDigitalTwinRenderer(
     const atmoProg = linkProgram(gl, ATMO_VS, ATMO_FS);
     const ringProg = linkProgram(gl, RING_VS, RING_FS);
     const coronaProg = linkProgram(gl, CORONA_VS, CORONA_FS);
+    const subsolarBeamProg = linkProgram(gl, SUBSOLAR_BEAM_VS, SUBSOLAR_BEAM_FS);
+    const subsolarTrailProg = linkProgram(gl, SUBSOLAR_TRAIL_VS, SUBSOLAR_TRAIL_FS);
     if (
       !starProg ||
       !lineProg ||
@@ -1977,7 +2166,9 @@ export function createDigitalTwinRenderer(
       !fabricMeshProg ||
       !atmoProg ||
       !ringProg ||
-      !coronaProg
+      !coronaProg ||
+      !subsolarBeamProg ||
+      !subsolarTrailProg
     ) {
       return null;
     }
@@ -2089,6 +2280,19 @@ export function createDigitalTwinRenderer(
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 32);
 
+    // 10. Dynamic Subsolar Painted Surface Ribbon VAO (localDir3, edge1, alpha1 = 5 floats = 20 bytes)
+    const dynTrailVao = gl.createVertexArray()!;
+    const dynTrailVbo = gl.createBuffer()!;
+    gl.bindVertexArray(dynTrailVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dynTrailVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 20, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 20, 16);
+    subsolarTrailDirty = true;
+
     gl.bindVertexArray(null);
 
     const tileManager = createPlanetaryTileManager(gl, () => {
@@ -2127,6 +2331,8 @@ export function createDigitalTwinRenderer(
       atmoProg,
       ringProg,
       coronaProg,
+      subsolarBeamProg,
+      subsolarTrailProg,
       starVao,
       starVbo,
       sphereVao,
@@ -2150,6 +2356,8 @@ export function createDigitalTwinRenderer(
       dynLineVbo,
       dynPointVao,
       dynPointVbo,
+      dynTrailVao,
+      dynTrailVbo,
       neutralTerrainTex,
       tileManager,
       customRasterManager,
@@ -2271,6 +2479,7 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.planetProg, "uAccentColor"), accRgb[0], accRgb[1], accRgb[2]);
     g.uniform3f(g.getUniformLocation(res.planetProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
     g.uniform1i(g.getUniformLocation(res.planetProg, "uStyleId"), styleId);
+    g.uniform1i(g.getUniformLocation(res.planetProg, "uSubsolarEnabled"), styleId === 2 && subsolarSpotlightEnabled ? 1 : 0);
     g.uniform1f(g.getUniformLocation(res.planetProg, "uTime"), pulsePhase);
 
     g.bindVertexArray(res.sphereVao);
@@ -2393,6 +2602,7 @@ export function createDigitalTwinRenderer(
       g.uniform3f(g.getUniformLocation(res.tileProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
       g.uniform3f(g.getUniformLocation(res.tileProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
       g.uniform1i(g.getUniformLocation(res.tileProg, "uBodyMode"), bodyMode);
+      g.uniform1i(g.getUniformLocation(res.tileProg, "uSubsolarEnabled"), bodyId === "earth" && subsolarSpotlightEnabled ? 1 : 0);
       g.uniform1i(g.getUniformLocation(res.tileProg, "uTileTex"), 0);
 
       const uBoundsLoc = g.getUniformLocation(res.tileProg, "uBounds");
@@ -2428,6 +2638,7 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
     g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
     g.uniform3f(g.getUniformLocation(res.terrainPatchProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+    g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uSubsolarEnabled"), bodyId === "earth" && subsolarSpotlightEnabled ? 1 : 0);
     g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uTileTex"), 0);
 
     const uPatchLiftLoc = g.getUniformLocation(res.terrainPatchProg, "uPatchLiftKm");
@@ -3078,6 +3289,208 @@ export function createDigitalTwinRenderer(
     g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
   }
 
+  function rebuildSubsolarTrailGpuBuffer(g: WebGL2RenderingContext, res: GpuResources): void {
+    subsolarTrailDirty = false;
+    if (subsolarTrail.length < 2) {
+      subsolarTrailVertexCount = 0;
+      return;
+    }
+
+    // Slerp-subdivide any angular step > ~3 deg so chords never dip below Earth's curved tiled surface
+    const maxAngleRad = 3.0 * DEG2RAD;
+    const expanded: { readonly dir: Vec3d; readonly alpha: number }[] = [];
+    const totalRaw = subsolarTrail.length;
+    const maxExpanded = 46_000;
+
+    for (let i = 0; i < totalRaw; i += 1) {
+      const curr = subsolarTrail[i]!;
+      const currAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.32 + 0.68 * (i / Math.max(1, totalRaw - 1));
+      if (i === 0) {
+        expanded.push({ dir: curr.localUnit, alpha: currAlpha });
+        continue;
+      }
+      const prev = subsolarTrail[i - 1]!;
+      const prevAlpha = subsolarTrailIsYearSweep ? 1.0 : 0.32 + 0.68 * ((i - 1) / Math.max(1, totalRaw - 1));
+      const dot = Math.max(-1, Math.min(1, vec3Dot(prev.localUnit, curr.localUnit)));
+      const angle = Math.acos(dot);
+      const subSteps = angle > maxAngleRad ? Math.min(14, Math.ceil(angle / maxAngleRad)) : 1;
+      for (let s = 1; s <= subSteps; s += 1) {
+        if (expanded.length >= maxExpanded) break;
+        const t = s / subSteps;
+        let dir: Vec3d;
+        if (subSteps === 1 || angle < 1e-5) {
+          dir = curr.localUnit;
+        } else {
+          const sinA = Math.sin(angle);
+          if (Math.abs(sinA) < 1e-6) {
+            dir = vec3Normalize({
+              x: prev.localUnit.x + (curr.localUnit.x - prev.localUnit.x) * t,
+              y: prev.localUnit.y + (curr.localUnit.y - prev.localUnit.y) * t,
+              z: prev.localUnit.z + (curr.localUnit.z - prev.localUnit.z) * t,
+            });
+          } else {
+            const w0 = Math.sin((1 - t) * angle) / sinA;
+            const w1 = Math.sin(t * angle) / sinA;
+            dir = vec3Normalize({
+              x: prev.localUnit.x * w0 + curr.localUnit.x * w1,
+              y: prev.localUnit.y * w0 + curr.localUnit.y * w1,
+              z: prev.localUnit.z * w0 + curr.localUnit.z * w1,
+            });
+          }
+        }
+        expanded.push({ dir, alpha: prevAlpha + (currAlpha - prevAlpha) * t });
+      }
+      if (expanded.length >= maxExpanded) break;
+    }
+
+    if (expanded.length < 2) {
+      subsolarTrailVertexCount = 0;
+      return;
+    }
+
+    const halfWidthRad = subsolarTrailIsYearSweep ? 0.0054 : 0.0078;
+    const verts = new Float32Array(expanded.length * 2 * 5);
+    let off = 0;
+    for (let i = 0; i < expanded.length; i += 1) {
+      const p = expanded[i]!.dir;
+      const a = expanded[i]!.alpha;
+      const pPrev = expanded[Math.max(0, i - 1)]!.dir;
+      const pNext = expanded[Math.min(expanded.length - 1, i + 1)]!.dir;
+      let tangent = vec3Sub(pNext, pPrev);
+      if (vec3Length(tangent) < 1e-8) {
+        tangent = Math.abs(p.z) < 0.9 ? { x: 0, y: 0, z: 1 } : { x: 1, y: 0, z: 0 };
+      } else {
+        tangent = vec3Normalize(tangent);
+      }
+      const side = vec3Normalize(vec3Cross(p, tangent));
+      const left = vec3Normalize(vec3Add(p, vec3Scale(side, halfWidthRad)));
+      const right = vec3Normalize(vec3Add(p, vec3Scale(side, -halfWidthRad)));
+
+      verts[off++] = left.x;
+      verts[off++] = left.y;
+      verts[off++] = left.z;
+      verts[off++] = -1.0;
+      verts[off++] = a;
+
+      verts[off++] = right.x;
+      verts[off++] = right.y;
+      verts[off++] = right.z;
+      verts[off++] = 1.0;
+      verts[off++] = a;
+    }
+
+    g.bindBuffer(g.ARRAY_BUFFER, res.dynTrailVbo);
+    g.bufferData(g.ARRAY_BUFFER, verts, g.DYNAMIC_DRAW);
+    subsolarTrailVertexCount = expanded.length * 2;
+  }
+
+  function drawSubsolarPaintedTrail(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    centerRtc: Vec3d,
+    radiusKm: number,
+    basis: Basis3d,
+    frame: TwinCameraFrame,
+  ): void {
+    if (!subsolarPaintEnabled || subsolarTrail.length < 2) {
+      return;
+    }
+    if (subsolarTrailDirty) {
+      rebuildSubsolarTrailGpuBuffer(g, res);
+    }
+    if (subsolarTrailVertexCount < 4) {
+      return;
+    }
+
+    // Float cleanly at 0.0012 * R above Earth's curved surface (scaled smoothly down only at low altitude)
+    const adaptiveTileLiftKm = Math.min(radiusKm * 0.0006, Math.max(0.001, frame.altitudeKm * 0.0008));
+    const liftKm =
+      frame.altitudeKm < 500
+        ? Math.min(radiusKm * 0.0012, Math.max(adaptiveTileLiftKm + 0.08, frame.altitudeKm * 0.004))
+        : radiusKm * 0.0012;
+
+    g.enable(g.DEPTH_TEST);
+    g.depthMask(false);
+    g.disable(g.CULL_FACE);
+    g.enable(g.BLEND);
+    g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+
+    g.useProgram(res.subsolarTrailProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.subsolarTrailProg, "uViewProj"), false, vp);
+    g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
+    g.uniform1f(g.getUniformLocation(res.subsolarTrailProg, "uRadiusKm"), radiusKm);
+    g.uniform1f(g.getUniformLocation(res.subsolarTrailProg, "uLiftKm"), liftKm);
+    g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
+    g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
+    g.uniform3f(g.getUniformLocation(res.subsolarTrailProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
+    // Translucent warm gold so satellite rainforests & deserts remain clearly visible underneath
+    g.uniform1f(
+      g.getUniformLocation(res.subsolarTrailProg, "uBaseOpacity"),
+      subsolarTrailIsYearSweep ? 0.14 : 0.46,
+    );
+
+    g.bindVertexArray(res.dynTrailVao);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, subsolarTrailVertexCount);
+    g.bindVertexArray(null);
+    g.depthMask(true);
+  }
+
+  function drawSubsolarBeam(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    centerRtc: Vec3d,
+    radiusKm: number,
+    sunDir: Vec3d,
+  ): void {
+    // Build orthonormal tangent basis perpendicular to sunDir
+    const refAxis: Vec3d = Math.abs(sunDir.z) < 0.9 ? { x: 0, y: 0, z: 1 } : { x: 1, y: 0, z: 0 };
+    const tangentU = vec3Normalize(vec3Cross(refAxis, sunDir));
+    const tangentV = vec3Normalize(vec3Cross(sunDir, tangentU));
+
+    // Recess cone base slightly (sagitta of ang=0.095 rad on R) so rim meets curved Earth seamlessly via depth test
+    const baseRecessKm = radiusKm * (1 - Math.cos(0.096)) + 2.0;
+    const baseOriginRtc = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - baseRecessKm));
+    const beamLengthKm = 4_200 + baseRecessKm;
+
+    g.enable(g.DEPTH_TEST);
+    g.depthMask(false);
+    g.disable(g.CULL_FACE);
+    g.enable(g.BLEND);
+    g.blendFunc(g.SRC_ALPHA, g.ONE);
+
+    g.useProgram(res.subsolarBeamProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.subsolarBeamProg, "uViewProj"), false, vp);
+    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uBaseOriginRtc"), baseOriginRtc.x, baseOriginRtc.y, baseOriginRtc.z);
+    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uTangentU"), tangentU.x, tangentU.y, tangentU.z);
+    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uTangentV"), tangentV.x, tangentV.y, tangentV.z);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uLengthKm"), beamLengthKm);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uPulse"), pulsePhase);
+
+    g.bindVertexArray(res.ringVao);
+
+    // 1. Outer volumetric spotlight cone matching the ang=0.095 (~605 km) surface ring
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uBaseRadiusKm"), radiusKm * Math.sin(0.095));
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uTopRadiusKm"), radiusKm * 0.24);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uOpacity"), 0.44);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, res.ringVertexCount);
+
+    // 2. Luminous inner zenith shaft matching the ang=0.022 (~140 km) inner ring
+    const innerOriginRtc = vec3Add(centerRtc, vec3Scale(sunDir, radiusKm - 4.0));
+    g.uniform3f(g.getUniformLocation(res.subsolarBeamProg, "uBaseOriginRtc"), innerOriginRtc.x, innerOriginRtc.y, innerOriginRtc.z);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uLengthKm"), 4_200 + 4.0);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uBaseRadiusKm"), radiusKm * Math.sin(0.022));
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uTopRadiusKm"), radiusKm * 0.082);
+    g.uniform1f(g.getUniformLocation(res.subsolarBeamProg, "uOpacity"), 0.56);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, res.ringVertexCount);
+
+    g.bindVertexArray(null);
+    g.depthMask(true);
+    g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+  }
+
   function renderPlanetaryDataLayers(
     g: WebGL2RenderingContext,
     res: GpuResources,
@@ -3287,6 +3700,48 @@ export function createDigitalTwinRenderer(
         const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, teleopMarker.lon, teleopMarker.lat, radiusKm * 0.006);
         const rtc = vec3Sub(worldPt, frame.eyeKm);
         pointVerts.push(rtc.x, rtc.y, rtc.z, 0.96, 0.25, 0.25, 1.0, 14.0);
+      }
+
+      if (subsolarSpotlightEnabled && latestSubsolarPoint) {
+        const sub = latestSubsolarPoint;
+        const subLiftKm = Math.max(radiusKm * 0.0025, Math.min(radiusKm * 0.006, altKm * 0.0018));
+        const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, sub.lonDeg, sub.latDeg, subLiftKm);
+        const rtc = vec3Sub(worldPt, frame.eyeKm);
+        const pulseSz = 14.0 + 1.6 * Math.sin(pulsePhase * 3.2);
+        pointVerts.push(rtc.x, rtc.y, rtc.z, 1.0, 0.88, 0.36, 0.98, pulseSz);
+
+        const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
+        const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
+        if (vec3Dot(dirFromBody, camFromBody) > 0.02) {
+          const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+          if (proj.visible) {
+            const latStr = `${Math.abs(sub.latDeg).toFixed(2)}° ${sub.latDeg >= 0 ? "N" : "S"}`;
+            const lonStr = `${Math.abs(sub.lonDeg).toFixed(2)}° ${sub.lonDeg >= 0 ? "E" : "W"}`;
+            const distMkm = (sub.surfaceDistanceToSunKm / 1_000_000).toFixed(2);
+            pickedOut.push({
+              screenX: proj.x,
+              screenY: proj.y,
+              radiusPx: 18,
+              feature: {
+                kind: "subsolar",
+                id: "subsolar-point",
+                title: "☀ Subsolar Point",
+                bodyId: "earth",
+                subtitle: `Closest point to Sun · ${latStr}, ${lonStr} · ${distMkm} Mkm · ${Math.round(sub.groundSpeedKmh).toLocaleString("en-US")} km/h`,
+                lon: sub.lonDeg,
+                lat: sub.latDeg,
+                properties: {
+                  summary: "Closest point to Sun",
+                  latDeg: sub.latDeg,
+                  lonDeg: sub.lonDeg,
+                  heliocentricAu: sub.heliocentricAu,
+                  surfaceDistanceToSunKm: sub.surfaceDistanceToSunKm,
+                  groundSpeedKmh: sub.groundSpeedKmh,
+                },
+              },
+            });
+          }
+        }
       }
 
       const qldSurfaceLiftKm = Math.min(radiusKm * 0.0014, Math.max(0.03, altKm * 0.0022));
@@ -3522,6 +3977,36 @@ export function createDigitalTwinRenderer(
       worldPosById.set(b.id, { x: b.xAu * AU_KM, y: b.yAu * AU_KM, z: b.zAu * AU_KM });
     }
     const earthPosKm = worldPosById.get("earth") ?? { x: AU_KM, y: 0, z: 0 };
+    latestSubsolarPoint = computeSubsolarPoint(simDate, earthPosKm);
+
+    // Record live subsolar surface exposure trail when Paint Path is active
+    if (subsolarPaintEnabled) {
+      if (lastSubsolarTrailSampleMs === null) {
+        subsolarTrail.push({
+          utcMs: simTimeMs,
+          latDeg: latestSubsolarPoint.latDeg,
+          lonDeg: latestSubsolarPoint.lonDeg,
+          localUnit: latestSubsolarPoint.localUnit,
+        });
+        lastSubsolarTrailSampleMs = simTimeMs;
+        subsolarTrailDirty = true;
+      } else {
+        const deltaMs = Math.abs(simTimeMs - lastSubsolarTrailSampleMs);
+        if (deltaMs >= 30_000) {
+          const segSamples = sampleSubsolarTrailSegment(lastSubsolarTrailSampleMs, simTimeMs, 600_000, 160);
+          if (segSamples.length > 0) {
+            for (const s of segSamples) {
+              subsolarTrail.push(s);
+            }
+            if (subsolarTrail.length > MAX_SUBSOLAR_TRAIL_POINTS) {
+              subsolarTrail = subsolarTrail.slice(subsolarTrail.length - MAX_SUBSOLAR_TRAIL_POINTS);
+            }
+            lastSubsolarTrailSampleMs = simTimeMs;
+            subsolarTrailDirty = true;
+          }
+        }
+      }
+    }
 
     // Evaluate smooth continuous 3D camera flight or exponential wheel zoom damping
     let overrideFocusPosKm: Vec3d | undefined;
@@ -3534,7 +4019,14 @@ export function createDigitalTwinRenderer(
       if (step.done) {
         activeFlight = null;
       }
-    } else if (Math.abs(targetDistanceKm - camera.distanceKm) > camera.distanceKm * 1e-4) {
+    } else if (subsolarTracking && subsolarSpotlightEnabled && camera.focusBodyId === "earth") {
+      camera = {
+        ...camera,
+        lonDeg: latestSubsolarPoint.lonDeg,
+        latDeg: clampLatDeg(latestSubsolarPoint.latDeg),
+      };
+    }
+    if (!activeFlight && Math.abs(targetDistanceKm - camera.distanceKm) > camera.distanceKm * 1e-4) {
       const lerp = dtSec > 0 ? 1 - Math.exp(-Math.min(0.12, dtSec) * 11) : 1;
       const logCur = Math.log(Math.max(1, camera.distanceKm));
       const logDst = Math.log(Math.max(1, targetDistanceKm));
@@ -3792,9 +4284,18 @@ export function createDigitalTwinRenderer(
             drawTiledPlanetarySurface(gl, res, vpNear, state.id, worldPos, rel, visR, basis, sunDir, frame);
           }
 
+          // 2b-ii. Translucent Golden Painted Subsolar Exposure Trail directly on Earth's curved surface
+          if (state.id === "earth" && subsolarPaintEnabled && subsolarTrail.length >= 2) {
+            drawSubsolarPaintedTrail(gl, res, vpNear, rel, visR, basis, frame);
+          }
+
           // 2c. Atmospheric Rayleigh Rim Halo
           if (state.id === "earth") {
             drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.28, 0.72, 1.0], 1.032, 0.72);
+            // 2c-ii. 3D Translucent Golden Solar Spotlight Beam Cone extending ~3,500 km toward the Sun
+            if (subsolarSpotlightEnabled) {
+              drawSubsolarBeam(gl, res, vpNear, rel, visR, sunDir);
+            }
           } else if (state.id === "mars") {
             drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.56, 0.34], 1.026, 0.52);
           } else if (state.id === "venus" || state.id === "titan") {
@@ -3837,6 +4338,8 @@ export function createDigitalTwinRenderer(
     hostContainer.dataset["focusBody"] = frame.focusBodyId;
     hostContainer.dataset["altitudeKm"] = frame.altitudeKm.toFixed(1);
     hostContainer.dataset["tilesLoaded"] = String(tileStats.loadedTotal);
+    hostContainer.dataset["subsolar"] = subsolarSpotlightEnabled ? "on" : "off";
+    hostContainer.dataset["subsolarPaint"] = subsolarPaintEnabled ? "on" : "off";
 
     const nowMs = performance.now();
     if (nowMs - lastUiTickMs >= 160 || dtSec === 0) {
@@ -3858,6 +4361,12 @@ export function createDigitalTwinRenderer(
           latDeg: camera.latDeg,
           isNearSurfaceBody,
           tilesLoadedTotal: tileStats.loadedTotal,
+          subsolarPoint: latestSubsolarPoint,
+          subsolarSpotlightEnabled,
+          subsolarTracking,
+          subsolarPaintEnabled,
+          subsolarTrailCount: subsolarTrail.length,
+          subsolarTrailIsYearSweep,
         },
         latestSnapshot,
       );
@@ -3884,6 +4393,32 @@ export function createDigitalTwinRenderer(
     const sorted = [...bodies].sort((a, b) => priority(a) - priority(b));
     const placed: { x1: number; y1: number; x2: number; y2: number }[] = [];
     let labelIdx = 0;
+
+    // 0. Live Subsolar Point marker label ("☀ Subsolar") when spotlight is enabled on Earth
+    if (
+      subsolarSpotlightEnabled &&
+      latestSubsolarPoint &&
+      frame.focusBodyId === "earth" &&
+      frame.distanceKm < frame.focusRadiusKm * 20
+    ) {
+      const subDir = vec3Normalize(vec3Sub(latestSubsolarPoint.worldPosKm, earthPosKm));
+      const camFromEarth = vec3Normalize(vec3Sub(frame.eyeKm, earthPosKm));
+      if (vec3Dot(subDir, camFromEarth) > 0.04) {
+        const subProj = projectWorldKmToScreen(latestSubsolarPoint.worldPosKm, frame, cssWidth, cssHeight);
+        if (subProj.visible) {
+          const lx = subProj.x + 14;
+          const ly = subProj.y - 12;
+          if (lx > 12 && lx + 82 < cssWidth - 12 && ly > 62 && ly < cssHeight - 76) {
+            const node = getLabelNode(labelIdx++);
+            node.className = "pg-3d-label pg-3d-label-subsolar";
+            node.textContent = "☀ Subsolar";
+            node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
+            node.hidden = false;
+            placed.push({ x1: lx - 4, y1: ly - 11, x2: lx + 84, y2: ly + 11 });
+          }
+        }
+      }
+    }
 
     // 1. Midpoint light-time (c) pill when viewing another body from space
     const focusBody = bodies.find((b) => b.body.id === frame.focusBodyId);
@@ -4000,6 +4535,7 @@ export function createDigitalTwinRenderer(
   const onPointerDown = (ev: PointerEvent): void => {
     if (ev.button !== 0 && ev.button !== 2 && ev.pointerType === "mouse") return;
     activeFlight = null;
+    subsolarTracking = false;
     try {
       canvas.setPointerCapture(ev.pointerId);
     } catch {
@@ -4656,9 +5192,14 @@ export function createDigitalTwinRenderer(
       readonly durationMs?: number;
       readonly instant?: boolean;
     },
+    preserveSubsolarTracking = false,
+    notifyUserInitiated = true,
   ): void {
     const found = latestSnapshot.find((b) => b.id === bodyId);
     if (!found) return;
+    if (!preserveSubsolarTracking) {
+      subsolarTracking = false;
+    }
     const defaults = defaultLonLatForBody(bodyId);
     const nextState: TwinCameraState = {
       focusBodyId: bodyId,
@@ -4695,7 +5236,7 @@ export function createDigitalTwinRenderer(
         toFocusPosKm: toPos,
       };
     }
-    callbacks.onSelectBody(found, metaById.get(found.id) ?? getSolarBodyMetadata(found.id), true);
+    callbacks.onSelectBody(found, metaById.get(found.id) ?? getSolarBodyMetadata(found.id), notifyUserInitiated);
   }
 
   function flyToLatLon(
@@ -4717,7 +5258,98 @@ export function createDigitalTwinRenderer(
   }
 
   function flyToOverview(instant = false): void {
+    subsolarTracking = false;
     flyToBody("sun", { distanceKm: 20 * AU_KM, lonDeg: -45, latDeg: 34, tiltRad: 0, instant });
+  }
+
+  function getSubsolarPoint(): SubsolarPointState | null {
+    if (latestSubsolarPoint) {
+      return latestSubsolarPoint;
+    }
+    return computeSubsolarAtUtcMs(simTimeMs);
+  }
+
+  function setSubsolarSpotlight(enabled: boolean): void {
+    const next = Boolean(enabled);
+    subsolarSpotlightEnabled = next;
+    if (!next) {
+      subsolarTracking = false;
+    } else if (!latestSubsolarPoint) {
+      latestSubsolarPoint = computeSubsolarAtUtcMs(simTimeMs);
+    }
+    hostContainer.dataset["subsolar"] = subsolarSpotlightEnabled ? "on" : "off";
+  }
+
+  function flyToSubsolar(durationMs = 950): void {
+    const sub = computeSubsolarAtUtcMs(simTimeMs);
+    latestSubsolarPoint = sub;
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    // Frame from a slight oblique orbital offset so both the surface spotlight pool AND 3D sunbeam cone read unmistakably!
+    flyToBody(
+      "earth",
+      {
+        lonDeg: wrapLonDeg(sub.lonDeg - 18),
+        latDeg: clampLatDeg(sub.latDeg + 7),
+        distanceKm: earthR * 2.95,
+        tiltRad: 0.22,
+        durationMs,
+      },
+      subsolarTracking,
+      false,
+    );
+  }
+
+  function setSubsolarTracking(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (next && !subsolarSpotlightEnabled) {
+      subsolarSpotlightEnabled = true;
+      hostContainer.dataset["subsolar"] = "on";
+    }
+    subsolarTracking = next;
+    if (next) {
+      flyToSubsolar(750);
+    }
+  }
+
+  function setSubsolarPaintEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    subsolarPaintEnabled = next;
+    hostContainer.dataset["subsolarPaint"] = subsolarPaintEnabled ? "on" : "off";
+    if (next && subsolarTrail.length === 0) {
+      const pt = computeSubsolarAtUtcMs(simTimeMs);
+      latestSubsolarPoint = pt;
+      subsolarTrail = [
+        {
+          utcMs: simTimeMs,
+          latDeg: pt.latDeg,
+          lonDeg: pt.lonDeg,
+          localUnit: pt.localUnit,
+        },
+      ];
+      lastSubsolarTrailSampleMs = simTimeMs;
+      subsolarTrailIsYearSweep = false;
+      subsolarTrailDirty = true;
+    }
+  }
+
+  function paintSubsolarYear(): void {
+    const sweep = sampleSubsolarYearSweep(new Date(simTimeMs), 3_650);
+    subsolarTrail = [...sweep];
+    lastSubsolarTrailSampleMs = simTimeMs;
+    subsolarTrailIsYearSweep = true;
+    subsolarPaintEnabled = true;
+    subsolarTrailDirty = true;
+    hostContainer.dataset["subsolarPaint"] = "on";
+  }
+
+  function clearSubsolarPaint(): void {
+    subsolarTrail = [];
+    lastSubsolarTrailSampleMs = null;
+    subsolarTrailIsYearSweep = false;
+    subsolarTrailVertexCount = 0;
+    subsolarTrailDirty = true;
+    subsolarPaintEnabled = false;
+    hostContainer.dataset["subsolarPaint"] = "off";
   }
 
   return {
@@ -4803,6 +5435,17 @@ export function createDigitalTwinRenderer(
     setTeleopMarker: (marker) => {
       teleopMarker = marker;
     },
+    setSubsolarSpotlight,
+    isSubsolarSpotlightEnabled: () => subsolarSpotlightEnabled,
+    getSubsolarPoint,
+    flyToSubsolar,
+    setSubsolarTracking,
+    isSubsolarTracking: () => subsolarTracking,
+    setSubsolarPaintEnabled,
+    isSubsolarPaintEnabled: () => subsolarPaintEnabled,
+    paintSubsolarYear,
+    clearSubsolarPaint,
+    getSubsolarTrailCount: () => subsolarTrail.length,
     setTerrainDem,
     sampleElevationM,
     sampleElevationAsync,

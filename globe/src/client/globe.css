@@ -108,6 +108,18 @@ body {
   border-color: rgba(56, 189, 248, 0.6);
 }
 
+.pg-3d-label-subsolar {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #fef3c7;
+  background: rgba(38, 22, 4, 0.88);
+  border-color: rgba(251, 191, 36, 0.78);
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.36);
+}
+
 .pg-scale-pill {
   display: inline-flex;
   align-items: center;
@@ -337,6 +349,35 @@ body {
   border-color: #fbbf24;
   color: #fffbeb;
   box-shadow: 0 0 10px rgba(245, 158, 11, 0.28);
+}
+
+.pg-subsolar-pill-btn {
+  border-color: rgba(251, 191, 36, 0.42);
+  color: #fef3c7;
+}
+
+.pg-subsolar-pill-btn:hover:not(:disabled) {
+  background: rgba(120, 53, 15, 0.55);
+  border-color: #fbbf24;
+  color: #fffbeb;
+}
+
+.pg-subsolar-pill-btn[aria-pressed="true"],
+.pg-subsolar-pill-btn.pg-btn-active {
+  background: linear-gradient(135deg, rgba(180, 83, 9, 0.78), rgba(217, 119, 6, 0.62));
+  border-color: #fcd34d;
+  color: #fffbeb;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.38);
+}
+
+.pg-subsolar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pg-subsolar-actions > .pg-btn {
+  flex: 1 1 auto;
 }
 
 .pg-pill-divider {
@@ -1062,6 +1103,7 @@ body {
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--pg-border);
+  flex-shrink: 0;
 }
 
 .pg-drawer-title {
@@ -1076,6 +1118,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.pg-drawer-body > * {
+  flex-shrink: 0;
 }
 
 .pg-card {

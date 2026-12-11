@@ -7,6 +7,8 @@ import {
   computeBodyOrientationBasis,
   computeGmstRad,
   computeMarsRotationRad,
+  computeSubsolarAtUtcMs,
+  computeSubsolarPoint,
   computeTwinCameraFrame,
   evaluateCameraFlight,
   formatContinuousScaleReadout,
@@ -16,6 +18,8 @@ import {
   latLonToLocalUnit,
   projectWorldKmToScreen,
   raycastFocusSphereLatLon,
+  sampleSubsolarTrailSegment,
+  sampleSubsolarYearSweep,
   surfaceLatLonToWorldKm,
   vec3Dot,
   vec3Length,
@@ -243,4 +247,76 @@ test("WebGL2 Spherical Quadtree Tile Engine: verified tile URLs, Mercator bounds
   const lowZ = computeTargetTileZoom(earthR + 25, earthR, 900, 15);
   const highZ = computeTargetTileZoom(earthR + 15_000, earthR, 900, 15);
   assert.ok(lowZ > highZ, `Expected higher tile zoom at 25 km alt (${lowZ}) than 15,000 km alt (${highZ})`);
+});
+
+test("Subsolar Point Astronomy: exact solstices, March equinox, Dec 11 Coral Sea/QLD meridian, and 1-year solstice dwell sweep", () => {
+  const evalSubsolar = (iso: string) => {
+    const dt = new Date(iso);
+    const snap = computeSolarSystemSnapshot(dt);
+    const earth = snap.find((b) => b.id === "earth")!;
+    const earthPosKm = { x: earth.xAu * AU_KM, y: earth.yAu * AU_KM, z: earth.zAu * AU_KM };
+    return { pt: computeSubsolarPoint(dt, earthPosKm), earthPosKm };
+  };
+
+  // 1. June Solstice (~2026-06-21T08:24Z): Sun over Tropic of Cancer (+23.44 deg), near aphelion (> 151 Mkm)
+  const june = evalSubsolar("2026-06-21T08:24:00Z");
+  assert.ok(Math.abs(june.pt.latDeg - 23.44) < 0.15, `Expected June solstice lat ~+23.44 deg, got ${june.pt.latDeg}`);
+  assert.ok(june.pt.surfaceDistanceToSunKm > 151_000_000 && june.pt.surfaceDistanceToSunKm < 153_000_000);
+  assert.ok(Math.abs(june.pt.heliocentricKm - june.pt.surfaceDistanceToSunKm - 6_371) < 1e-6);
+  assert.ok(Math.abs(vec3Length(june.pt.localUnit) - 1) < 1e-9);
+  const juneSurfDist = vec3Length(vec3Sub(june.pt.worldPosKm, june.earthPosKm));
+  assert.ok(Math.abs(juneSurfDist - 6_371) < 1e-4, `Expected subsolar worldPosKm on Earth radius 6371 km, got ${juneSurfDist}`);
+
+  // 2. December Solstice (~2026-12-21T20:50Z): Sun over Tropic of Capricorn (-23.44 deg), near perihelion (< 148 Mkm)
+  const decSol = evalSubsolar("2026-12-21T20:50:00Z");
+  assert.ok(Math.abs(decSol.pt.latDeg + 23.44) < 0.15, `Expected Dec solstice lat ~-23.44 deg, got ${decSol.pt.latDeg}`);
+  assert.ok(decSol.pt.surfaceDistanceToSunKm > 146_000_000 && decSol.pt.surfaceDistanceToSunKm < 148_000_000);
+
+  // 3. March Equinox (~2026-03-20T14:46Z): Sun crossing Equator (~0 deg), max equatorial ground speed (~1668 km/h)
+  const marEq = evalSubsolar("2026-03-20T14:46:00Z");
+  assert.ok(Math.abs(marEq.pt.latDeg) < 0.25, `Expected March equinox lat ~0 deg, got ${marEq.pt.latDeg}`);
+  assert.ok(marEq.pt.groundSpeedKmh > 1_665 && marEq.pt.groundSpeedKmh < 1_670);
+
+  // 4. Dec 11 00:45 UTC: lat ~ -23.0 deg, lon in Coral Sea / Western Pacific meridian east of QLD, speed ~ 1535 km/h
+  const dec11 = evalSubsolar("2026-12-11T00:45:00Z");
+  assert.ok(Math.abs(dec11.pt.latDeg + 23.0) < 0.35, `Expected Dec 11 00:45 UTC lat ~-23.0 deg, got ${dec11.pt.latDeg}`);
+  assert.ok(dec11.pt.lonDeg > 155 && dec11.pt.lonDeg < 175, `Expected Coral Sea / East QLD meridian, got ${dec11.pt.lonDeg}`);
+  assert.ok(dec11.pt.groundSpeedKmh > 1_515 && dec11.pt.groundSpeedKmh < 1_560, `Expected ~1535 km/h, got ${dec11.pt.groundSpeedKmh}`);
+
+  // Fast single-body helper matches full snapshot computation identically
+  const fastPt = computeSubsolarAtUtcMs(Date.parse("2026-12-11T00:45:00Z"));
+  assert.ok(Math.abs(fastPt.latDeg - dec11.pt.latDeg) < 1e-6);
+  assert.ok(Math.abs(fastPt.lonDeg - dec11.pt.lonDeg) < 1e-6);
+
+  // 5. Smooth Time Warp trail subdivision produces bounded angular steps (< 5 deg) across a 6-hour jump
+  const tStart = Date.parse("2026-12-11T00:45:00Z");
+  const tEnd = tStart + 6 * 3_600_000;
+  const seg = sampleSubsolarTrailSegment(tStart, tEnd, 600_000, 160);
+  assert.ok(seg.length >= 36, `Expected >= 36 subdivided points across 6h, got ${seg.length}`);
+  for (let i = 1; i < seg.length; i += 1) {
+    const dot = Math.max(-1, Math.min(1, vec3Dot(seg[i - 1]!.localUnit, seg[i]!.localUnit)));
+    const angDeg = Math.acos(dot) * (180 / Math.PI);
+    assert.ok(angDeg < 3.5, `Expected smooth subsolar trail step < 3.5 deg, got ${angDeg}`);
+  }
+
+  // 6. 1-Year 3,650-step subsolar exposure sweep spans +/-23.44 deg with denser dwell along the Tropics than the Equator
+  const yearSweep = sampleSubsolarYearSweep(new Date("2026-12-11T00:45:00Z"), 3_650);
+  assert.equal(yearSweep.length, 3_650);
+  let minLat = 90;
+  let maxLat = -90;
+  let tropicBandCount = 0;
+  let equatorBandCount = 0;
+  for (const s of yearSweep) {
+    if (s.latDeg < minLat) minLat = s.latDeg;
+    if (s.latDeg > maxLat) maxLat = s.latDeg;
+    if (Math.abs(s.latDeg) >= 20.0) tropicBandCount += 1;
+    if (Math.abs(s.latDeg) <= 3.44) equatorBandCount += 1;
+  }
+  assert.ok(minLat < -23.3 && minLat > -23.6, `Expected minLat ~ -23.44, got ${minLat}`);
+  assert.ok(maxLat > 23.3 && maxLat < 23.6, `Expected maxLat ~ +23.44, got ${maxLat}`);
+  // Two 3.44-deg solstice dwell bands (total 6.88 deg) hold FAR more samples than the 6.88-deg equatorial band!
+  assert.ok(
+    tropicBandCount > equatorBandCount * 2.5,
+    `Expected dense solstice dwell bands (${tropicBandCount}) >> equatorial crossings (${equatorBandCount})`,
+  );
 });

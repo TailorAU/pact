@@ -199,6 +199,7 @@ export function mapHeliocentricAuToScene(
 const ORRERY_SATELLITE_RADIUS_MAP: Readonly<Record<string, number>> = {
   moon: 12.0,
   jwst: 16.5,
+  roman: 19.8,
   phobos: 6.2,
   deimos: 9.2,
   io: 13.0,
@@ -221,7 +222,7 @@ export function resolveVisualParentId(body: Pick<SolarBodyStateLike, "id" | "par
   if (typeof body.parentId === "string" && body.parentId.length > 0 && body.parentId !== "sun") {
     return body.parentId;
   }
-  if (body.id === "moon" || body.id === "jwst") {
+  if (body.id === "moon" || body.id === "jwst" || body.id === "roman") {
     return "earth";
   }
   if (body.id === "phobos" || body.id === "deimos") {

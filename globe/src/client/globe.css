@@ -120,6 +120,30 @@ body {
   box-shadow: 0 0 12px rgba(245, 158, 11, 0.36);
 }
 
+.pg-3d-label-sat {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: #cffafe;
+  background: rgba(8, 20, 38, 0.84);
+  border-color: rgba(56, 189, 248, 0.48);
+}
+
+.pg-3d-label-deepsky {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--pg-font);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #f5d0fe;
+  background: rgba(28, 12, 46, 0.78);
+  border-color: rgba(232, 121, 249, 0.52);
+  box-shadow: 0 0 10px rgba(192, 132, 252, 0.24);
+}
+
 .pg-scale-pill {
   display: inline-flex;
   align-items: center;
@@ -274,13 +298,21 @@ body {
   left: 50%;
   transform: translateX(-50%);
   height: 40px;
-  max-width: calc(100vw - 492px);
-  padding: 2px 6px;
+  max-width: calc(100vw - 456px);
+  padding: 2px 5px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.pg-mode-pill .pg-btn-compact {
+  padding: 0 7px;
+}
+
+.pg-mode-pill .pg-solar-select {
+  max-width: 112px;
 }
 
 .pg-mode-pill::-webkit-scrollbar {
@@ -368,6 +400,38 @@ body {
   border-color: #fcd34d;
   color: #fffbeb;
   box-shadow: 0 0 12px rgba(251, 191, 36, 0.38);
+}
+
+.pg-radar-pill-btn {
+  border-color: rgba(34, 211, 238, 0.38);
+  color: #cffafe;
+}
+
+.pg-radar-pill-btn[aria-pressed="true"],
+.pg-radar-pill-btn.pg-btn-active {
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.72), rgba(13, 148, 136, 0.58));
+  border-color: #22d3ee;
+  color: #ecfeff;
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.32);
+}
+
+.pg-deepsky-pill-btn {
+  border-color: rgba(232, 121, 249, 0.42);
+  color: #f5d0fe;
+}
+
+.pg-deepsky-pill-btn[aria-pressed="true"],
+.pg-deepsky-pill-btn.pg-btn-active {
+  background: linear-gradient(135deg, rgba(112, 26, 117, 0.68), rgba(88, 28, 135, 0.62));
+  border-color: #e879f9;
+  color: #fae8ff;
+  box-shadow: 0 0 10px rgba(232, 121, 249, 0.3);
+}
+
+.pg-badge-deepsky {
+  border-color: rgba(232, 121, 249, 0.65);
+  background: rgba(74, 4, 78, 0.55);
+  color: #f5d0fe;
 }
 
 .pg-subsolar-actions {

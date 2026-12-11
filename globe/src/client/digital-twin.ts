@@ -111,6 +111,15 @@ import {
   resolveVisualParentId,
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
+import {
+  FALLBACK_ROMAN_FIRST_LIGHT_TARGETS,
+  formatGroundLatLon,
+  getSatelliteVisualStyle,
+  type DeepSkyTargetItem,
+  type TwinSatelliteItem,
+  type TwinSatelliteTrackPoint,
+} from "./space-overlays.js";
+export type { DeepSkyTargetItem, TwinSatelliteItem, TwinSatelliteTrackPoint };
 import { TerrainDemSampler } from "./terrain-dem.js";
 import {
   BLACK_MARBLE_MAX_ZOOM,
@@ -824,20 +833,14 @@ export interface TwinEnergyMarker {
   readonly rrpText: string;
 }
 
-export interface TwinSatelliteItem {
-  readonly name: string;
-  readonly lon: number;
-  readonly lat: number;
-  readonly altitudeKm: number;
-  readonly track: readonly { readonly lon: number; readonly lat: number }[];
-}
-
 export interface TwinPickedFeature {
   readonly kind:
     | "epistemic"
     | "flight"
     | "event"
     | "energy"
+    | "satellite"
+    | "deep-sky"
     | "subsolar"
     | "qld-transit"
     | "qld-air"
@@ -845,7 +848,7 @@ export interface TwinPickedFeature {
     | "qld-energy";
   readonly id: string;
   readonly title: string;
-  readonly bodyId: TiledBodyId;
+  readonly bodyId: TiledBodyId | "sun";
   readonly node?: ProjectedNode4D;
   readonly meta?: GraphMetaEntry;
   readonly subtitle?: string;
@@ -905,6 +908,10 @@ export interface DigitalTwinController {
   setUtcImageryDate(dateStr: string): void;
   setShowOrbits(visible: boolean): void;
   getShowOrbits(): boolean;
+  setShowDeepSky(visible: boolean): void;
+  getShowDeepSky(): boolean;
+  setDeepSkyTargets(targets: readonly DeepSkyTargetItem[], visible?: boolean): void;
+  lookAtDeepSkyTarget(targetId: string, durationMs?: number): void;
   setPlaying(playing: boolean): void;
   isPlaying(): boolean;
   setTimeWarpMultiplier(multiplier: number): void;
@@ -2721,6 +2728,8 @@ export function createDigitalTwinRenderer(
   let playing = true;
   let timeWarpMultiplier = 1;
   let showOrbits = true;
+  let showDeepSky = true;
+  let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let basemapMode: BasemapMode = "satellite";
   let utcImageryDate = "";
   let spaceWeather: SolarSpaceWeatherSummaryLike | null = null;
@@ -2767,6 +2776,8 @@ export function createDigitalTwinRenderer(
   let latestFrame: TwinCameraFrame = computeTwinCameraFrame(camera, latestSnapshot, new Date(simTimeMs), cssWidth, cssHeight);
   let latestPickedBodies: readonly ProjectedBodyPick[] = [];
   let latestPickedFeatures: readonly ProjectedMarkerPick[] = [];
+  let latestSatLabels: { readonly name: string; readonly screenX: number; readonly screenY: number; readonly priority: number }[] = [];
+  let latestDeepSkyLabels: { readonly id: string; readonly shortLabel: string; readonly screenX: number; readonly screenY: number }[] = [];
 
   // --- Fabric Overlay Host State (DEM, Custom Rasters, GeoJSON Overlays, 3D Right-Handed GLB Models) ---
   let demVersion = 0;
@@ -4860,23 +4871,125 @@ export function createDigitalTwinRenderer(
       }
 
       if (satellitesVisible && satellites.length > 0) {
-        for (const sat of satellites) {
-          const satAlt = Math.max(400, sat.altitudeKm);
+        const earthCenterFromEye = vec3Sub(bodyPosKm, frame.eyeKm);
+        const earthDistSq = vec3Dot(earthCenterFromEye, earthCenterFromEye);
+        const occludeR = radiusKm * 0.992;
+        const occludeRSq = occludeR * occludeR;
+
+        for (let satIdx = 0; satIdx < satellites.length; satIdx += 1) {
+          const sat = satellites[satIdx]!;
+          const satAlt = Math.max(120, sat.altitudeKm);
+          const style = getSatelliteVisualStyle(sat);
           const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, sat.lon, sat.lat, satAlt);
           const rtc = vec3Sub(worldPt, frame.eyeKm);
-          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.75, 0.52, 0.99, 0.96, 10.5);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, style.rgb[0], style.rgb[1], style.rgb[2], 0.98, style.sizePx);
+
+          // Render smooth 3D orbital trajectory arc at true 3D altitude
           if (sat.track.length >= 2) {
-            const smoothUnits = buildSatelliteOrbitalRingUnits(sat.lon, sat.lat, sat.track, 128);
             const rtcPts: Vec3d[] = [];
-            const satRadiusKm = radiusKm + satAlt;
-            for (const u of smoothUnits) {
-              const dirWorld = localToWorldDirection(u, basis);
-              const w = vec3Add(bodyPosKm, vec3Scale(dirWorld, satRadiusKm));
-              rtcPts.push(vec3Sub(w, frame.eyeKm));
+            if (sat.track.length >= 6) {
+              // Slerp-subdivide consecutive SGP4 propagated track points at their true altitudes
+              for (let ti = 0; ti < sat.track.length; ti += 1) {
+                const aPt = sat.track[ti]!;
+                const aUnit = latLonToLocalUnit(aPt.lon, aPt.lat);
+                const aAlt = Math.max(120, aPt.altKm ?? satAlt);
+                if (ti === 0) {
+                  const dirW = localToWorldDirection(aUnit, basis);
+                  rtcPts.push(vec3Sub(vec3Add(bodyPosKm, vec3Scale(dirW, radiusKm + aAlt)), frame.eyeKm));
+                  continue;
+                }
+                const prevPt = sat.track[ti - 1]!;
+                const prevUnit = latLonToLocalUnit(prevPt.lon, prevPt.lat);
+                const prevAlt = Math.max(120, prevPt.altKm ?? satAlt);
+                const dot = Math.max(-1, Math.min(1, vec3Dot(prevUnit, aUnit)));
+                const angRad = Math.acos(dot);
+                const subSteps = Math.max(1, Math.min(12, Math.ceil(angRad / (4 * DEG2RAD))));
+                for (let s = 1; s <= subSteps; s += 1) {
+                  const frac = s / subSteps;
+                  const u = subSteps === 1 ? aUnit : slerpUnitVec3(prevUnit, aUnit, frac);
+                  const altInterp = prevAlt + (aAlt - prevAlt) * frac;
+                  const dirW = localToWorldDirection(u, basis);
+                  rtcPts.push(vec3Sub(vec3Add(bodyPosKm, vec3Scale(dirW, radiusKm + altInterp)), frame.eyeKm));
+                }
+              }
+            } else {
+              const smoothUnits = buildSatelliteOrbitalRingUnits(sat.lon, sat.lat, sat.track, 128);
+              const satRadiusKm = radiusKm + satAlt;
+              for (const u of smoothUnits) {
+                const dirWorld = localToWorldDirection(u, basis);
+                const w = vec3Add(bodyPosKm, vec3Scale(dirWorld, satRadiusKm));
+                rtcPts.push(vec3Sub(w, frame.eyeKm));
+              }
             }
             const clipped = clipPolylineToNearPlaneRtc(rtcPts, frame.forward, nearKm);
             if (clipped.length >= 6) {
-              drawLineStripRtc(g, res, vp, clipped, [0.65, 0.55, 0.98, 0.48], g.LINES);
+              drawLineStripRtc(g, res, vp, clipped, style.trackRgba, g.LINES);
+            }
+          }
+
+          // Exact sphere-ray horizon occlusion test so hidden far-side satellites are neither clickable nor labeled
+          const satDist = vec3Length(rtc);
+          let occludedByEarth = false;
+          if (satDist > 1e-3) {
+            const rayDir = vec3Scale(rtc, 1 / satDist);
+            const projAlong = vec3Dot(earthCenterFromEye, rayDir);
+            if (projAlong > 0 && projAlong < satDist) {
+              const perpSq = Math.max(0, earthDistSq - projAlong * projAlong);
+              if (perpSq < occludeRSq) {
+                occludedByEarth = true;
+              }
+            }
+          }
+
+          if (!occludedByEarth) {
+            const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+            if (proj.visible) {
+              const altText = `${satAlt >= 1000 ? Math.round(satAlt).toLocaleString("en-US") : satAlt.toFixed(1)} km`;
+              const velText =
+                typeof sat.velocityKms === "number" && Number.isFinite(sat.velocityKms)
+                  ? ` · ${sat.velocityKms.toFixed(2)} km/s`
+                  : "";
+              const incText =
+                typeof sat.inclinationDeg === "number" && Number.isFinite(sat.inclinationDeg)
+                  ? ` · ${sat.inclinationDeg.toFixed(1)}° inc`
+                  : "";
+              pickedOut.push({
+                screenX: proj.x,
+                screenY: proj.y,
+                radiusPx: 15,
+                feature: {
+                  kind: "satellite",
+                  id: sat.id ?? `sat-${satIdx + 1}`,
+                  title: sat.name,
+                  bodyId: "earth",
+                  subtitle: `Alt ${altText}${velText}${incText} · ${formatGroundLatLon(sat.lat, sat.lon)}`,
+                  lon: sat.lon,
+                  lat: sat.lat,
+                  properties: {
+                    id: sat.id ?? `sat-${satIdx + 1}`,
+                    noradId: sat.noradId ?? null,
+                    name: sat.name,
+                    category: sat.category ?? style.tier,
+                    orbitRegime: sat.orbitRegime ?? null,
+                    altitudeKm: satAlt,
+                    velocityKms: sat.velocityKms ?? null,
+                    inclinationDeg: sat.inclinationDeg ?? null,
+                    periodMinutes: sat.periodMinutes ?? null,
+                    epochIso: sat.epochIso ?? null,
+                    mode: sat.mode ?? "reference",
+                    lat: sat.lat,
+                    lon: sat.lon,
+                  },
+                },
+              });
+              if (style.priority <= 4) {
+                latestSatLabels.push({
+                  name: sat.name,
+                  screenX: proj.x,
+                  screenY: proj.y,
+                  priority: style.priority,
+                });
+              }
             }
           }
         }
@@ -5228,6 +5341,8 @@ export function createDigitalTwinRenderer(
     const pickedBodies: ProjectedBodyPick[] = [];
     const pickedFeatures: ProjectedMarkerPick[] = [];
     const fabricPicks: FabricPickCandidate[] = [];
+    latestSatLabels = [];
+    latestDeepSkyLabels = [];
 
     if (gl && gpu && !gl.isContextLost()) {
       const res = gpu;
@@ -5431,7 +5546,10 @@ export function createDigitalTwinRenderer(
         }
 
         if (state.kind === "spacecraft") {
-          if (frame.distanceKm >= 0.015 * AU_KM || state.id === frame.focusBodyId) {
+          const isL2Sibling =
+            (state.id === "jwst" || state.id === "roman") &&
+            (frame.focusBodyId === "jwst" || frame.focusBodyId === "roman");
+          if (frame.distanceKm >= 0.015 * AU_KM || state.id === frame.focusBodyId || isL2Sibling) {
             const rgb = hexToRgbFloat(meta?.color ?? "#57d9ff");
             spacecraftPoints.push(rel.x, rel.y, rel.z, rgb[0], rgb[1], rgb[2], 0.96, 10.5);
           }
@@ -5487,6 +5605,102 @@ export function createDigitalTwinRenderer(
 
       if (spacecraftPoints.length > 0) {
         drawPointsRtc(gl, res, vpDeep, new Float32Array(spacecraftPoints), 0);
+      }
+
+      // 1f. Dec 7, 2026 Nancy Grace Roman First-Light Deep-Sky Targets on the 3D celestial sphere
+      const deepSkyVisibleNow =
+        showDeepSky &&
+        deepSkyTargets.length > 0 &&
+        (frame.distanceKm >= 0.015 * AU_KM || frame.focusBodyId === "roman" || frame.focusBodyId === "jwst");
+      if (deepSkyVisibleNow) {
+        const SKY_RADIUS_KM = 2.0e10;
+        const reticleSegs: number[] = [];
+        const deepSkyGlints: number[] = [];
+        const tanHalfY = Math.tan(frame.fovYRad * 0.5);
+        const worldPerPx = (2 * SKY_RADIUS_KM * tanHalfY) / Math.max(240, cssHeight);
+        const pulseScale = 1 + 0.08 * Math.sin(pulsePhase * 2.2);
+        const diamondR = worldPerPx * 11.0 * pulseScale;
+        const tickIn = worldPerPx * 14.0;
+        const tickOut = worldPerPx * 21.0;
+
+        for (const target of deepSkyTargets) {
+          const dir = target.unitDirEcliptic;
+          const rtc = vec3Scale(dir, SKY_RADIUS_KM);
+          const worldPt = vec3Add(frame.eyeKm, rtc);
+          const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
+          if (!proj.visible) {
+            continue;
+          }
+
+          // Screen-aligned luminous astronomical diamond + 4 reticle ticks on the celestial sphere
+          const rightV = vec3Scale(frame.right, diamondR);
+          const upV = vec3Scale(frame.up, diamondR);
+          const top = vec3Add(rtc, upV);
+          const right = vec3Add(rtc, rightV);
+          const bottom = vec3Sub(rtc, upV);
+          const left = vec3Sub(rtc, rightV);
+          reticleSegs.push(
+            top.x, top.y, top.z, right.x, right.y, right.z,
+            right.x, right.y, right.z, bottom.x, bottom.y, bottom.z,
+            bottom.x, bottom.y, bottom.z, left.x, left.y, left.z,
+            left.x, left.y, left.z, top.x, top.y, top.z,
+          );
+          const tickDirs: readonly Vec3d[] = [
+            frame.up,
+            vec3Scale(frame.up, -1),
+            frame.right,
+            vec3Scale(frame.right, -1),
+          ];
+          for (const td of tickDirs) {
+            const p0 = vec3Add(rtc, vec3Scale(td, tickIn));
+            const p1 = vec3Add(rtc, vec3Scale(td, tickOut));
+            reticleSegs.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+          }
+          deepSkyGlints.push(rtc.x, rtc.y, rtc.z, 0.98, 0.78, 1.0, 0.96, 9.0);
+
+          if (proj.x >= 8 && proj.x <= cssWidth - 8 && proj.y >= 48 && proj.y <= cssHeight - 54) {
+            pickedFeatures.push({
+              screenX: proj.x,
+              screenY: proj.y,
+              radiusPx: 22,
+              feature: {
+                kind: "deep-sky",
+                id: target.id,
+                title: target.name,
+                bodyId: "sun",
+                subtitle: `${target.constellation} · ${target.distanceLabel} · Roman First Light (${target.releaseDate})`,
+                properties: {
+                  id: target.id,
+                  name: target.name,
+                  shortLabel: target.shortLabel,
+                  raDeg: target.raDeg,
+                  decDeg: target.decDeg,
+                  constellation: target.constellation,
+                  distanceLabel: target.distanceLabel,
+                  releaseDate: target.releaseDate,
+                  summary: target.summary,
+                  nasaGalleryUrl: target.nasaGalleryUrl,
+                  unitDirEcliptic: target.unitDirEcliptic,
+                },
+              },
+            });
+            latestDeepSkyLabels.push({
+              id: target.id,
+              shortLabel: target.shortLabel,
+              screenX: proj.x,
+              screenY: proj.y,
+            });
+          }
+        }
+
+        if (reticleSegs.length > 0) {
+          gl.disable(gl.DEPTH_TEST);
+          gl.depthMask(false);
+          drawLineStripRtc(gl, res, vpDeep, new Float32Array(reticleSegs), [0.95, 0.72, 1.0, 0.9], gl.LINES);
+          drawPointsRtc(gl, res, vpDeep, new Float32Array(deepSkyGlints), 1);
+          gl.depthMask(true);
+          gl.enable(gl.DEPTH_TEST);
+        }
       }
 
       // === PASS 2: NEAR HIGH-PRECISION STAGE (Clear Depth Only — SAME WebGL2 Frame!) ===
@@ -5602,6 +5816,8 @@ export function createDigitalTwinRenderer(
     hostContainer.dataset["tilesLoaded"] = String(tileStats.loadedTotal);
     hostContainer.dataset["subsolar"] = subsolarSpotlightEnabled ? "on" : "off";
     hostContainer.dataset["subsolarPaint"] = subsolarPaintEnabled ? "on" : "off";
+    hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";
+    hostContainer.dataset["satellitesCount"] = String(satellitesVisible ? satellites.length : 0);
 
     const nowMs = performance.now();
     if (nowMs - lastUiTickMs >= 160 || dtSec === 0) {
@@ -5776,6 +5992,58 @@ export function createDigitalTwinRenderer(
       node.textContent = item.body.name;
       node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
       node.hidden = false;
+    }
+
+    // 3. Priority live Earth orbital satellite labels (ISS, Tiangong, Hubble, NOAA-20/21, Himawari-9)
+    if (satellitesVisible && latestSatLabels.length > 0 && frame.focusBodyId === "earth") {
+      const sortedSats = [...latestSatLabels].sort((a, b) => a.priority - b.priority);
+      let satLabelsPlaced = 0;
+      for (const sat of sortedSats) {
+        if (satLabelsPlaced >= 6 || labelIdx >= 24) break;
+        const lx = sat.screenX + 12;
+        const ly = sat.screenY;
+        const w = sat.name.length * 6.5 + 14;
+        const h = 18;
+        if (lx < 12 || lx + w > cssWidth - 12 || ly < 60 || ly > cssHeight - 74) {
+          continue;
+        }
+        const box = { x1: lx - 2, y1: ly - h * 0.5, x2: lx + w, y2: ly + h * 0.5 };
+        if (placed.some((p) => !(box.x2 < p.x1 || box.x1 > p.x2 || box.y2 < p.y1 || box.y1 > p.y2))) {
+          continue;
+        }
+        placed.push(box);
+        const node = getLabelNode(labelIdx++);
+        node.className = "pg-3d-label pg-3d-label-sat";
+        node.textContent = sat.name;
+        node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
+        node.hidden = false;
+        satLabelsPlaced += 1;
+      }
+    }
+
+    // 4. Dec 7, 2026 Roman First-Light Deep-Sky Target celestial sphere labels
+    if (showDeepSky && latestDeepSkyLabels.length > 0) {
+      for (const ds of latestDeepSkyLabels) {
+        if (labelIdx >= 26) break;
+        const text = `✦ ${ds.shortLabel}`;
+        const lx = ds.screenX + 14;
+        const ly = ds.screenY;
+        const w = text.length * 6.4 + 14;
+        const h = 18;
+        if (lx < 12 || lx + w > cssWidth - 12 || ly < 60 || ly > cssHeight - 74) {
+          continue;
+        }
+        const box = { x1: lx - 2, y1: ly - h * 0.5, x2: lx + w, y2: ly + h * 0.5 };
+        if (placed.some((p) => !(box.x2 < p.x1 || box.x1 > p.x2 || box.y2 < p.y1 || box.y1 > p.y2))) {
+          continue;
+        }
+        placed.push(box);
+        const node = getLabelNode(labelIdx++);
+        node.className = "pg-3d-label pg-3d-label-deepsky";
+        node.textContent = text;
+        node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
+        node.hidden = false;
+      }
     }
 
     for (let i = labelIdx; i < labelPool.length; i += 1) {
@@ -6535,6 +6803,34 @@ export function createDigitalTwinRenderer(
     flyToBody("sun", { distanceKm: 20 * AU_KM, lonDeg: -45, latDeg: 34, tiltRad: 0, instant });
   }
 
+  function lookAtDeepSkyTarget(targetId: string, durationMs = 900): void {
+    const target = deepSkyTargets.find((t) => t.id === targetId);
+    if (!target) {
+      return;
+    }
+    showDeepSky = true;
+    hostContainer.dataset["deepSky"] = "on";
+    // Compute Sun-centered ecliptic camera opposite unitDirEcliptic with a gentle 14-deg offset
+    // so the luminous deep-sky reticle frames cleanly in open deep space beside the Solar System!
+    const u = target.unitDirEcliptic;
+    const radToDeg = 180 / Math.PI;
+    const latDeg = clampLatDeg(Math.asin(Math.max(-1, Math.min(1, -u.z))) * radToDeg - 8);
+    const lonDeg = wrapLonDeg(Math.atan2(-u.y, -u.x) * radToDeg + 14);
+    flyToBody(
+      "sun",
+      {
+        lonDeg,
+        latDeg,
+        distanceKm: 16 * AU_KM,
+        tiltRad: 0,
+        bearingRad: 0,
+        durationMs,
+      },
+      false,
+      false,
+    );
+  }
+
   function getSubsolarPoint(): SubsolarPointState | null {
     if (latestSubsolarPoint) {
       return latestSubsolarPoint;
@@ -6651,6 +6947,21 @@ export function createDigitalTwinRenderer(
       showOrbits = visible;
     },
     getShowOrbits: () => showOrbits,
+    setShowDeepSky: (visible) => {
+      showDeepSky = visible;
+      hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";
+    },
+    getShowDeepSky: () => showDeepSky,
+    setDeepSkyTargets: (targets, visible) => {
+      if (targets.length > 0) {
+        deepSkyTargets = targets;
+      }
+      if (typeof visible === "boolean") {
+        showDeepSky = visible;
+        hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";
+      }
+    },
+    lookAtDeepSkyTarget,
     setPlaying: (nextPlaying) => {
       playing = nextPlaying;
     },

@@ -81,6 +81,22 @@ import {
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
 import {
+  extractDeepSkyTargetsFromSolarEnvelope,
+  FALLBACK_ROMAN_FIRST_LIGHT_TARGETS,
+  formatDeclination,
+  formatGroundLatLon,
+  formatRightAscension,
+  parseSatellitesEnvelope,
+  parseWeatherRadarEnvelope,
+  RADAR_DEFAULT_OPACITY,
+  RADAR_MAX_ZOOM,
+  RADAR_RASTER_LAYER_ID,
+  RADAR_REFRESH_MS,
+  SATELLITES_LIVE_REFRESH_MS,
+  type DeepSkyTargetItem,
+  type ParsedWeatherRadarFrame,
+} from "./space-overlays.js";
+import {
   applyInboundTeleopState,
   applyMandateLimitEdit,
   applyTeleopConnecting,
@@ -301,7 +317,18 @@ function bootGlobeApp(): void {
   );
 
   let solarInspectorOpen = false;
-  let solarInspectorMode: "body" | "weather" | "subsolar" = "body";
+  let solarInspectorMode: "body" | "weather" | "subsolar" | "deepsky" = "body";
+  let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
+  let deepSkyVisible = true;
+  let selectedDeepSkyId: string | null = null;
+  let lastSatellitesList: readonly TwinSatelliteItem[] = [];
+  let activeSatelliteDetailId: string | null = null;
+  let satellitesRefreshTimer: number | null = null;
+  let radarEnabled = false;
+  let radarAbort: AbortController | null = null;
+  let radarSeq = 0;
+  let radarRefreshTimer: number | null = null;
+  let lastRadarFrame: ParsedWeatherRadarFrame | null = null;
   let subsolarSpotlightOn = false;
   let subsolarTrackingOn = false;
   let subsolarPaintOn = false;
@@ -533,7 +560,16 @@ function bootGlobeApp(): void {
   btnEarth.setAttribute("aria-label", "Toggle NASA EONET and USGS Earth events");
   const btnOrbits = createTextElement("button", "pg-btn pg-btn-compact", "Sats");
   btnOrbits.type = "button";
+  btnOrbits.id = "pg-sats-btn";
   btnOrbits.setAttribute("aria-label", "Toggle live Earth orbital satellites");
+
+  // Live RainViewer precipitation radar overlay toggle (OFF by default on cold load)
+  const btnRadar = createTextElement("button", "pg-btn pg-btn-compact pg-radar-pill-btn", "Radar");
+  btnRadar.id = "pg-radar-btn";
+  btnRadar.type = "button";
+  btnRadar.setAttribute("aria-pressed", "false");
+  btnRadar.setAttribute("aria-label", "Toggle live RainViewer global precipitation radar overlay");
+  btnRadar.title = "Toggle live RainViewer precipitation radar over Earth";
 
   // Subsolar Point Spotlight toggle (OFF by default on cold load)
   const btnSubsolar = createTextElement("button", "pg-btn pg-btn-compact pg-subsolar-pill-btn", "Sun Spot");
@@ -543,11 +579,18 @@ function bootGlobeApp(): void {
   btnSubsolar.setAttribute("aria-label", "Toggle live Subsolar Point spotlight and surface exposure paint");
   btnSubsolar.title = "Toggle live Subsolar Point spotlight (closest point on Earth to Sun)";
 
-  // Solar orbits toggle
+  // Solar orbits & Roman Deep-Sky First-Light toggles
   const btnSolarOrbits = createTextElement("button", "pg-btn pg-btn-compact pg-btn-active", "Orbits");
   btnSolarOrbits.id = "pg-solar-orbits-btn";
   btnSolarOrbits.type = "button";
   btnSolarOrbits.setAttribute("aria-pressed", "true");
+
+  const btnDeepSky = createTextElement("button", "pg-btn pg-btn-compact pg-deepsky-pill-btn pg-btn-active", "Deep Sky");
+  btnDeepSky.id = "pg-deepsky-btn";
+  btnDeepSky.type = "button";
+  btnDeepSky.setAttribute("aria-pressed", "true");
+  btnDeepSky.setAttribute("aria-label", "Toggle Nancy Grace Roman Dec 7, 2026 First-Light deep-sky targets");
+  btnDeepSky.title = "Toggle Roman Space Telescope Dec 7, 2026 First-Light deep-sky targets on celestial sphere";
 
   const btnSearch = createTextElement("button", "pg-btn pg-btn-compact", "Search /");
   btnSearch.type = "button";
@@ -575,6 +618,7 @@ function bootGlobeApp(): void {
     btnEnergy,
     btnEarth,
     btnOrbits,
+    btnRadar,
   ];
 
   modePill.append(
@@ -591,7 +635,9 @@ function bootGlobeApp(): void {
     btnEnergy,
     btnEarth,
     btnOrbits,
+    btnRadar,
     btnSolarOrbits,
+    btnDeepSky,
     btnSearch,
   );
 
@@ -1397,6 +1443,12 @@ function bootGlobeApp(): void {
       ctrl.hidden = !isNearEarth;
     }
     btnSolarOrbits.hidden = isNearEarth;
+    btnDeepSky.hidden = isNearEarth;
+    btnRadar.setAttribute("aria-pressed", String(radarEnabled));
+    btnRadar.classList.toggle("pg-btn-active", radarEnabled);
+    btnDeepSky.setAttribute("aria-pressed", String(deepSkyVisible));
+    btnDeepSky.classList.toggle("pg-btn-active", deepSkyVisible);
+    document.body.dataset["radar"] = radarEnabled ? "on" : "off";
 
     modeBadge.textContent = lastModeBadgeText;
     modeBadge.className = lastModeBadgeClass;
@@ -1903,6 +1955,19 @@ function bootGlobeApp(): void {
       renderSubsolarInspector(true);
       return;
     }
+    if (feature.kind === "deep-sky") {
+      const target = deepSkyTargets.find((t) => t.id === feature.id);
+      if (target) {
+        renderDeepSkyInspector(target, true);
+        return;
+      }
+    }
+    if (feature.kind === "satellite") {
+      activeSatelliteDetailId = feature.id;
+      showSatelliteDetailCard(feature);
+      return;
+    }
+    activeSatelliteDetailId = null;
     detailBody.replaceChildren();
     detailTitle.textContent = feature.title;
     const card = createTextElement("div", "pg-card");
@@ -1996,6 +2061,156 @@ function bootGlobeApp(): void {
     detailOpen = true;
     detailMode = "entity";
     syncPanels();
+  }
+
+  function showSatelliteDetailCard(feature: TwinPickedFeature): void {
+    detailBody.replaceChildren();
+    detailTitle.textContent = feature.title;
+    const props = feature.properties ?? {};
+    const satMode = props["mode"] === "live" || props["mode"] === "degraded" ? String(props["mode"]) : "reference";
+    const card = createTextElement("div", "pg-card");
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    badgeRow.append(
+      createTextElement(
+        "span",
+        satMode === "live" ? "pg-badge pg-badge-live" : satMode === "degraded" ? "pg-badge pg-badge-degraded" : "pg-badge pg-badge-reference",
+        satMode === "live" ? "LIVE SGP4" : satMode.toUpperCase(),
+      ),
+      createTextElement("span", "pg-badge", String(props["category"] ?? "ORBITAL").toUpperCase()),
+    );
+    if (typeof props["orbitRegime"] === "string" && props["orbitRegime"]) {
+      badgeRow.append(createTextElement("span", "pg-badge", props["orbitRegime"].toUpperCase()));
+    }
+    if (typeof props["noradId"] === "number" && Number.isFinite(props["noradId"])) {
+      badgeRow.append(createTextElement("span", "pg-badge", `NORAD #${Math.round(props["noradId"])}`));
+    }
+    card.append(badgeRow);
+
+    const altKm = typeof props["altitudeKm"] === "number" && Number.isFinite(props["altitudeKm"]) ? props["altitudeKm"] : null;
+    const velKms = typeof props["velocityKms"] === "number" && Number.isFinite(props["velocityKms"]) ? props["velocityKms"] : null;
+    const incDeg = typeof props["inclinationDeg"] === "number" && Number.isFinite(props["inclinationDeg"]) ? props["inclinationDeg"] : null;
+    const periodMin = typeof props["periodMinutes"] === "number" && Number.isFinite(props["periodMinutes"]) ? props["periodMinutes"] : null;
+    const lat = typeof feature.lat === "number" && Number.isFinite(feature.lat) ? feature.lat : null;
+    const lon = typeof feature.lon === "number" && Number.isFinite(feature.lon) ? feature.lon : null;
+
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const satRows: readonly [string, string][] = [
+      ["Altitude", altKm !== null ? `${altKm >= 1000 ? Math.round(altKm).toLocaleString("en-US") : altKm.toFixed(1)} km` : "—"],
+      ["Orbital Speed", velKms !== null ? `${velKms.toFixed(2)} km/s` : "—"],
+      ["Inclination", incDeg !== null ? `${incDeg.toFixed(2)}°` : "—"],
+      ["Orbital Period", periodMin !== null ? `${periodMin.toFixed(1)} min` : "—"],
+      ["Ground Track", lat !== null && lon !== null ? formatGroundLatLon(lat, lon) : "—"],
+      ["Refresh", "Live · 10 s SGP4"],
+    ];
+    for (const [lbl, val] of satRows) {
+      const c = createTextElement("div", "pg-telemetry-cell");
+      c.append(createTextElement("span", "pg-telemetry-label", lbl), createTextElement("span", "pg-telemetry-value", val));
+      grid.append(c);
+    }
+    card.append(grid);
+
+    if (lat !== null && lon !== null) {
+      const btnCenterSat = createTextElement("button", "pg-btn pg-btn-compact", "Center on Ground Track");
+      btnCenterSat.type = "button";
+      btnCenterSat.addEventListener("click", () => {
+        const viewAlt = altKm !== null && altKm > 5_000 ? 18_000 : 4_800;
+        twinController?.flyToLatLon("earth", lon, lat, viewAlt, 850);
+      });
+      card.append(btnCenterSat);
+    }
+
+    detailBody.append(card);
+    axiomsOpen = false;
+    datePopoverOpen = false;
+    detailOpen = true;
+    detailMode = "entity";
+    syncPanels();
+  }
+
+  function renderDeepSkyInspector(target: DeepSkyTargetItem, openPanel: boolean): void {
+    solarInspectorMode = "deepsky";
+    selectedDeepSkyId = target.id;
+    inspectorRenderedBodyId = null;
+    clearSubsolarInspectorRefs();
+    solarInspectorSwatch.style.background = "#e879f9";
+    solarInspectorTitle.textContent = target.name;
+    solarInspectorBody.replaceChildren();
+
+    const headerCard = createTextElement("div", "pg-card");
+    const badgeRow = createTextElement("div", "pg-meta-row");
+    badgeRow.append(
+      createTextElement("span", "pg-badge pg-badge-deepsky", "ROMAN FIRST LIGHT"),
+      createTextElement("span", "pg-badge pg-badge-system", target.releaseDate),
+      createTextElement("span", "pg-badge", "AGU 2026"),
+    );
+    headerCard.append(badgeRow, createTextElement("div", "pg-meta-row", target.summary));
+
+    const grid = createTextElement("div", "pg-telemetry-grid");
+    const rows: readonly [string, string][] = [
+      ["J2000 RA", formatRightAscension(target.raDeg)],
+      ["J2000 Dec", formatDeclination(target.decDeg)],
+      ["Constellation", target.constellation],
+      ["Distance", target.distanceLabel],
+    ];
+    for (const [lbl, val] of rows) {
+      const cell = createTextElement("div", "pg-telemetry-cell");
+      cell.append(createTextElement("span", "pg-telemetry-label", lbl), createTextElement("span", "pg-telemetry-value", val));
+      grid.append(cell);
+    }
+
+    const actionsCard = createTextElement("div", "pg-card");
+    const actionRow = createTextElement("div", "pg-subsolar-actions");
+    const btnCenterSky = createTextElement("button", "pg-btn pg-btn-compact", "Center Sky Direction");
+    btnCenterSky.type = "button";
+    btnCenterSky.addEventListener("click", () => {
+      twinController?.lookAtDeepSkyTarget(target.id);
+    });
+    const btnFlyRoman = createTextElement("button", "pg-btn pg-btn-compact", "Fly to Roman (L2)");
+    btnFlyRoman.type = "button";
+    btnFlyRoman.addEventListener("click", () => {
+      if (getSolarBodyMetadata("roman")) {
+        twinController?.flyToBody("roman");
+      } else {
+        twinController?.flyToBody("jwst");
+      }
+    });
+    actionRow.append(btnCenterSky, btnFlyRoman);
+    actionsCard.append(actionRow);
+
+    if (target.nasaGalleryUrl && validateExternalEntityUrl(target.nasaGalleryUrl)) {
+      const link = document.createElement("a");
+      link.className = "pg-link";
+      link.href = target.nasaGalleryUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open NASA Roman First-Light Gallery ->";
+      actionsCard.append(link);
+    }
+
+    const targetsCard = createTextElement("div", "pg-card");
+    targetsCard.append(createTextElement("span", "pg-telemetry-label", "Dec 7, 2026 First-Light Targets (4)"));
+    const chipRow = createTextElement("div", "pg-chip-row");
+    for (const item of deepSkyTargets) {
+      const chip = createTextElement(
+        "button",
+        item.id === target.id ? "pg-btn pg-btn-compact pg-btn-active" : "pg-btn pg-btn-compact",
+        item.shortLabel,
+      );
+      chip.type = "button";
+      chip.addEventListener("click", () => {
+        twinController?.lookAtDeepSkyTarget(item.id);
+        renderDeepSkyInspector(item, true);
+      });
+      chipRow.append(chip);
+    }
+    targetsCard.append(chipRow);
+
+    solarInspectorBody.append(headerCard, grid, actionsCard, targetsCard);
+    if (openPanel) {
+      solarInspectorOpen = true;
+      datePopoverOpen = false;
+      syncPanels();
+    }
   }
 
   function showGeoJsonFeatureDetail(event: FeatureSelectEvent): void {
@@ -2473,6 +2688,25 @@ function bootGlobeApp(): void {
       solarInspectorBody.append(navCard);
     }
 
+    if (body.id === "roman" && deepSkyTargets.length > 0) {
+      const firstLightCard = createTextElement("div", "pg-card");
+      firstLightCard.append(
+        createTextElement("span", "pg-telemetry-label", "Dec 7, 2026 AGU First-Light Deep-Sky Targets"),
+      );
+      const dsChipRow = createTextElement("div", "pg-chip-row");
+      for (const target of deepSkyTargets) {
+        const chip = createTextElement("button", "pg-btn pg-btn-compact", `✦ ${target.shortLabel}`);
+        chip.type = "button";
+        chip.addEventListener("click", () => {
+          twinController?.lookAtDeepSkyTarget(target.id);
+          renderDeepSkyInspector(target, true);
+        });
+        dsChipRow.append(chip);
+      }
+      firstLightCard.append(dsChipRow);
+      solarInspectorBody.append(firstLightCard);
+    }
+
     if (openPanel) {
       solarInspectorOpen = true;
       datePopoverOpen = false;
@@ -2812,12 +3046,117 @@ function bootGlobeApp(): void {
     twinController?.flyToLatLon("earth", preset.lon, preset.lat, preset.altitudeKm, 950);
   }
 
+  function stopSatellitesRefreshTimer(): void {
+    if (satellitesRefreshTimer !== null) {
+      window.clearInterval(satellitesRefreshTimer);
+      satellitesRefreshTimer = null;
+    }
+  }
+
+  function syncSatellitesRefreshTimer(): void {
+    const shouldRun = activeLayers.has("orbits") && nearSurfaceBody === "earth";
+    if (!shouldRun) {
+      stopSatellitesRefreshTimer();
+      return;
+    }
+    if (satellitesRefreshTimer === null) {
+      satellitesRefreshTimer = window.setInterval(() => {
+        if (!document.hidden && activeLayers.has("orbits") && nearSurfaceBody === "earth") {
+          void fetchTelemetryLayer("orbits", false);
+        }
+      }, SATELLITES_LIVE_REFRESH_MS);
+    }
+  }
+
+  function stopRadarTimer(): void {
+    if (radarRefreshTimer !== null) {
+      window.clearInterval(radarRefreshTimer);
+      radarRefreshTimer = null;
+    }
+  }
+
+  function syncRadarRefreshTimer(): void {
+    const shouldRun = radarEnabled && nearSurfaceBody === "earth";
+    if (!shouldRun) {
+      stopRadarTimer();
+      return;
+    }
+    if (radarRefreshTimer === null) {
+      radarRefreshTimer = window.setInterval(() => {
+        if (!document.hidden && radarEnabled && nearSurfaceBody === "earth") {
+          void fetchAndApplyRadarOverlay();
+        }
+      }, RADAR_REFRESH_MS);
+    }
+  }
+
+  async function fetchAndApplyRadarOverlay(): Promise<void> {
+    if (!radarEnabled) {
+      return;
+    }
+    radarAbort?.abort();
+    const ac = new AbortController();
+    radarAbort = ac;
+    const mySeq = ++radarSeq;
+    try {
+      const res = await fetch("/api/globe/weather", { signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || mySeq !== radarSeq || !radarEnabled) {
+        return;
+      }
+      const payload: unknown = await res.json();
+      if (ac.signal.aborted || mySeq !== radarSeq || !radarEnabled) {
+        return;
+      }
+      const frame = parseWeatherRadarEnvelope(payload);
+      if (!frame) {
+        return;
+      }
+      lastRadarFrame = frame;
+      twinController?.setRasterLayer({
+        id: RADAR_RASTER_LAYER_ID,
+        urlTemplate: frame.urlTemplate,
+        minZoom: 0,
+        maxZoom: RADAR_MAX_ZOOM,
+        tileSize: 256,
+        opacity: RADAR_DEFAULT_OPACITY,
+        visible: true,
+        zIndex: 40,
+        attribution: "RainViewer Global Precipitation Radar",
+      });
+      btnRadar.title = `RainViewer Live Precipitation Radar (${frame.kind} · ${frame.timestamp.slice(11, 16)} UTC)`;
+    } catch {
+      // Offline or aborted.
+    }
+  }
+
+  function toggleRadarLayer(): void {
+    radarEnabled = !radarEnabled;
+    if (!radarEnabled) {
+      radarAbort?.abort();
+      radarAbort = null;
+      radarSeq += 1;
+      lastRadarFrame = null;
+      stopRadarTimer();
+      twinController?.removeRasterLayer(RADAR_RASTER_LAYER_ID);
+      btnRadar.title = "Toggle live RainViewer precipitation radar over Earth";
+    } else {
+      void fetchAndApplyRadarOverlay();
+      syncRadarRefreshTimer();
+    }
+    syncContextualHud();
+  }
+
   function abortEarthTelemetryFetches(): void {
     for (const key of ["flights", "energy", "earth", "orbits"] as const) {
       layerAbort[key]?.abort();
       layerAbort[key] = null;
       layerSeq[key] += 1;
     }
+    stopSatellitesRefreshTimer();
+    radarAbort?.abort();
+    radarAbort = null;
+    radarSeq += 1;
+    stopRadarTimer();
     abortAllQldFetches(true);
   }
 
@@ -2910,32 +3249,40 @@ function bootGlobeApp(): void {
       if (layerKey === "orbits") {
         const res = await fetch("/api/globe/satellites", { signal: ac.signal });
         if (!res.ok || ac.signal.aborted || mySeq !== layerSeq.orbits || !activeLayers.has("orbits")) return;
-        const payload = (await res.json()) as TelemetryResponse;
+        const payload: unknown = await res.json();
         if (ac.signal.aborted || mySeq !== layerSeq.orbits) return;
-        const items: TwinSatelliteItem[] = [];
-        for (const sat of payload.items) {
-          if (typeof sat["lon"] !== "number" || !Number.isFinite(sat["lon"]) || typeof sat["lat"] !== "number" || !Number.isFinite(sat["lat"])) {
-            continue;
+        const parsed = parseSatellitesEnvelope(payload);
+        if (!parsed) return;
+        lastSatellitesList = parsed.items;
+        twinController?.setSatellites(parsed.items, true);
+        if (detailOpen && detailMode === "entity" && activeSatelliteDetailId) {
+          const updatedSat = parsed.items.find((s) => s.id === activeSatelliteDetailId);
+          if (updatedSat) {
+            showSatelliteDetailCard({
+              kind: "satellite",
+              id: updatedSat.id ?? activeSatelliteDetailId,
+              title: updatedSat.name,
+              bodyId: "earth",
+              lon: updatedSat.lon,
+              lat: updatedSat.lat,
+              properties: {
+                id: updatedSat.id ?? activeSatelliteDetailId,
+                noradId: updatedSat.noradId ?? null,
+                name: updatedSat.name,
+                category: updatedSat.category ?? "orbital",
+                orbitRegime: updatedSat.orbitRegime ?? null,
+                altitudeKm: updatedSat.altitudeKm,
+                velocityKms: updatedSat.velocityKms ?? null,
+                inclinationDeg: updatedSat.inclinationDeg ?? null,
+                periodMinutes: updatedSat.periodMinutes ?? null,
+                epochIso: updatedSat.epochIso ?? null,
+                mode: updatedSat.mode ?? parsed.mode,
+                lat: updatedSat.lat,
+                lon: updatedSat.lon,
+              },
+            });
           }
-          const track: { readonly lon: number; readonly lat: number }[] = [];
-          if (Array.isArray(sat["track"])) {
-            for (const rawPt of sat["track"]) {
-              if (!rawPt || typeof rawPt !== "object" || Array.isArray(rawPt)) continue;
-              const pt = rawPt as Record<string, unknown>;
-              if (typeof pt["lat"] === "number" && Number.isFinite(pt["lat"]) && typeof pt["lon"] === "number" && Number.isFinite(pt["lon"])) {
-                track.push({ lon: pt["lon"], lat: pt["lat"] });
-              }
-            }
-          }
-          items.push({
-            name: String(sat["name"] ?? "Satellite"),
-            lon: sat["lon"],
-            lat: sat["lat"],
-            altitudeKm: typeof sat["altKm"] === "number" && Number.isFinite(sat["altKm"]) ? sat["altKm"] : 420,
-            track,
-          });
         }
-        twinController?.setSatellites(items, true);
         return;
       }
 
@@ -2981,7 +3328,12 @@ function bootGlobeApp(): void {
       layerSeq[layerKey] += 1;
       if (layerKey === "flights") twinController?.setFlights([], false);
       if (layerKey === "earth") twinController?.setEarthEvents([], false);
-      if (layerKey === "orbits") twinController?.setSatellites([], false);
+      if (layerKey === "orbits") {
+        lastSatellitesList = [];
+        activeSatelliteDetailId = null;
+        stopSatellitesRefreshTimer();
+        twinController?.setSatellites([], false);
+      }
       if (layerKey === "energy") {
         twinController?.setEnergyMarkers([], false);
         if (detailMode === "energy") {
@@ -2992,6 +3344,7 @@ function bootGlobeApp(): void {
       }
     }
     syncLayerButtons();
+    syncSatellitesRefreshTimer();
     syncUrlHash();
     if (turningOn) {
       void fetchTelemetryLayer(layerKey, layerKey === "energy");
@@ -3019,6 +3372,15 @@ function bootGlobeApp(): void {
       const weather = extractSpaceWeatherFromSolarEnvelope(payload);
       solarWeather = weather;
       twinController?.setSpaceWeather(weather);
+      const nextDeepSky = extractDeepSkyTargetsFromSolarEnvelope(payload);
+      deepSkyTargets = nextDeepSky;
+      twinController?.setDeepSkyTargets(nextDeepSky);
+      if (solarInspectorOpen && solarInspectorMode === "deepsky" && selectedDeepSkyId) {
+        const refreshedTarget = deepSkyTargets.find((t) => t.id === selectedDeepSkyId);
+        if (refreshedTarget) {
+          renderDeepSkyInspector(refreshedTarget, false);
+        }
+      }
       const safeMode = Object.hasOwn(MODE_BADGE_CLASS_MAP, payload.mode) ? payload.mode : "reference";
       lastModeBadgeText = safeMode === "live" ? "LIVE 4D" : safeMode.toUpperCase();
       lastModeBadgeClass =
@@ -3084,6 +3446,15 @@ function bootGlobeApp(): void {
           earthTelemetryLoadedOnce = true;
           refreshActiveEarthLayers();
         }
+        if (nearSurfaceBody === "earth") {
+          syncSatellitesRefreshTimer();
+          if (radarEnabled) {
+            if (!lastRadarFrame) {
+              void fetchAndApplyRadarOverlay();
+            }
+            syncRadarRefreshTimer();
+          }
+        }
         syncContextualHud();
       }
 
@@ -3139,6 +3510,97 @@ function bootGlobeApp(): void {
         twinController?.flyToBody(body.id);
       });
       searchResults.append(btn);
+    }
+
+    const deepSkyMatches = deepSkyTargets.filter((target) => {
+      if (!q) return false;
+      return (
+        target.id.toLowerCase().includes(q) ||
+        target.name.toLowerCase().includes(q) ||
+        target.constellation.toLowerCase().includes(q) ||
+        target.summary.toLowerCase().includes(q) ||
+        "roman".includes(q) ||
+        "first light".includes(q) ||
+        "deep sky".includes(q)
+      );
+    });
+    for (const target of deepSkyMatches.slice(0, 4)) {
+      const btn = createTextElement("button", "pg-card-btn");
+      btn.type = "button";
+      btn.append(
+        createTextElement("strong", undefined, `✦ ${target.name}`),
+        createTextElement(
+          "span",
+          "pg-meta-row",
+          `ROMAN FIRST LIGHT · ${target.constellation} · ${target.distanceLabel}`,
+        ),
+      );
+      btn.addEventListener("click", () => {
+        searchOpen = false;
+        deepSkyVisible = true;
+        twinController?.setShowDeepSky(true);
+        syncPanels();
+        twinController?.lookAtDeepSkyTarget(target.id);
+        renderDeepSkyInspector(target, true);
+        syncContextualHud();
+      });
+      searchResults.append(btn);
+    }
+
+    if (lastSatellitesList.length > 0 && q) {
+      const satMatches = lastSatellitesList.filter((sat) => {
+        const noradStr = sat.noradId ? String(sat.noradId) : "";
+        return (
+          sat.name.toLowerCase().includes(q) ||
+          (sat.category?.toLowerCase().includes(q) ?? false) ||
+          noradStr.includes(q) ||
+          "satellite".includes(q)
+        );
+      });
+      for (const sat of satMatches.slice(0, 4)) {
+        const btn = createTextElement("button", "pg-card-btn");
+        btn.type = "button";
+        btn.append(
+          createTextElement("strong", undefined, sat.name),
+          createTextElement(
+            "span",
+            "pg-meta-row",
+            `LIVE SGP4 · Alt ${Math.round(sat.altitudeKm).toLocaleString("en-US")} km · ${formatGroundLatLon(sat.lat, sat.lon)}`,
+          ),
+        );
+        btn.addEventListener("click", () => {
+          searchOpen = false;
+          syncPanels();
+          const viewAlt = sat.altitudeKm > 5_000 ? 18_000 : 4_800;
+          twinController?.flyToLatLon("earth", sat.lon, sat.lat, viewAlt, 850);
+          const satId = sat.id ?? sat.name;
+          activeSatelliteDetailId = satId;
+          showSatelliteDetailCard({
+            kind: "satellite",
+            id: satId,
+            title: sat.name,
+            bodyId: "earth",
+            lon: sat.lon,
+            lat: sat.lat,
+            properties: {
+              id: satId,
+              noradId: sat.noradId ?? null,
+              name: sat.name,
+              category: sat.category ?? "orbital",
+              orbitRegime: sat.orbitRegime ?? null,
+              altitudeKm: sat.altitudeKm,
+              velocityKms: sat.velocityKms ?? null,
+              inclinationDeg: sat.inclinationDeg ?? null,
+              periodMinutes: sat.periodMinutes ?? null,
+              epochIso: sat.epochIso ?? null,
+              mode: sat.mode ?? "reference",
+              lat: sat.lat,
+              lon: sat.lon,
+            },
+          });
+        });
+        searchResults.append(btn);
+      }
     }
 
     const graphs: readonly { readonly bodyId: TiledBodyId; readonly data: GlobeGraphApiResponse }[] = [
@@ -3299,6 +3761,19 @@ function bootGlobeApp(): void {
     btnSolarOrbits.classList.toggle("pg-btn-active", next);
   });
 
+  btnDeepSky.addEventListener("click", () => {
+    if (!twinController) return;
+    const next = !twinController.getShowDeepSky();
+    deepSkyVisible = next;
+    twinController.setShowDeepSky(next);
+    btnDeepSky.setAttribute("aria-pressed", String(next));
+    btnDeepSky.classList.toggle("pg-btn-active", next);
+    if (!next && solarInspectorOpen && solarInspectorMode === "deepsky") {
+      solarInspectorOpen = false;
+      syncPanels();
+    }
+  });
+
   btnSolarOverview.addEventListener("click", () => {
     solarInspectorOpen = false;
     twinController?.flyToOverview();
@@ -3338,6 +3813,7 @@ function bootGlobeApp(): void {
   btnEnergy.addEventListener("click", () => toggleTelemetryLayer("energy"));
   btnEarth.addEventListener("click", () => toggleTelemetryLayer("earth"));
   btnOrbits.addEventListener("click", () => toggleTelemetryLayer("orbits"));
+  btnRadar.addEventListener("click", () => toggleRadarLayer());
 
   btnSubsolar.addEventListener("click", () => {
     const next = !subsolarSpotlightOn;
@@ -3446,6 +3922,7 @@ function bootGlobeApp(): void {
   btnCloseDetail.addEventListener("click", () => {
     detailOpen = false;
     detailMode = "none";
+    activeSatelliteDetailId = null;
     syncPanels();
   });
 
@@ -3881,6 +4358,7 @@ function bootGlobeApp(): void {
   if (nearSurfaceBody === "earth") {
     earthTelemetryLoadedOnce = true;
     refreshActiveEarthLayers();
+    syncSatellitesRefreshTimer();
   }
 
   solarWeatherPollTimer = window.setInterval(() => {
@@ -3890,7 +4368,14 @@ function bootGlobeApp(): void {
   }, 300_000);
 
   earthRefreshTimer = window.setInterval(() => {
-    refreshActiveEarthLayers();
+    if (document.hidden || nearSurfaceBody !== "earth") {
+      return;
+    }
+    for (const key of activeLayers) {
+      // Satellites have their own dedicated 10 s live SGP4 refresh timer
+      if (key === "orbits") continue;
+      void fetchTelemetryLayer(key, false);
+    }
   }, 45_000);
 }
 

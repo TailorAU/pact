@@ -6,6 +6,7 @@ export interface TelemetryEnvelope<T> {
   readonly fetchedAt: string;
   readonly staleReason?: string | null;
   readonly items: readonly T[];
+  readonly deepSkyTargets?: readonly unknown[];
 }
 
 export interface PublicTelemetryAdapter<T, TQuery = Record<string, never>> {

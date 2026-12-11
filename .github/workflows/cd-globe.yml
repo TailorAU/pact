@@ -1,0 +1,154 @@
+name: CD PACT Globe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "globe/**"
+      - "spec/v2.3/schemas/**"
+      - ".github/workflows/cd-globe.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-globe-prod
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify PACT Globe (Typecheck, Lint, Tests, Gates, Bridge)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: pip install "pyyaml>=6.0,<7.0"
+
+      - name: Install, typecheck, lint, test, gates, and acceptance report
+        run: |
+          npm --prefix globe ci
+          npm --prefix globe run typecheck
+          npm --prefix globe run lint
+          npm --prefix globe test
+          npm --prefix globe run gates
+          npm --prefix globe run acceptance:report
+
+      - name: Syntax-check and unit-test loopback Python bridge
+        run: |
+          python3 -B -m py_compile globe/bridge/__init__.py globe/bridge/policy.py globe/bridge/server.py globe/bridge/test_policy.py
+          python3 -B -m unittest discover -s globe/bridge -p "test_*.py" -v
+
+  deploy:
+    name: Build & Deploy Container (OIDC)
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: prod
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check deployment environment variables
+        id: cfg
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+          HAS_OIDC: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SUBSCRIPTION_ID != '' }}
+        run: |
+          if [ -n "$AZURE_RESOURCE_GROUP" ] && [ -n "$AZURE_ACR_NAME" ] && [ -n "$AZURE_CONTAINER_APP" ] && [ "$HAS_OIDC" = "true" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Deployment target variables or OIDC secrets not configured; skipping container rollout."
+          fi
+
+      - name: Checkout repository
+        if: steps.cfg.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Azure OIDC login
+        if: steps.cfg.outputs.configured == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push immutable container image in ACR
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="cd-${GITHUB_SHA:0:7}"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+          az acr build \
+            --registry "$AZURE_ACR_NAME" \
+            --image "${AZURE_CONTAINER_APP}:${IMAGE_TAG}" \
+            --file globe/Dockerfile \
+            .
+
+      - name: Update Container App revision preserving existing env vars
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+          PACT_EMBED_FRAME_ANCESTORS: ${{ vars.PACT_EMBED_FRAME_ANCESTORS }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="${AZURE_ACR_NAME}.azurecr.io/${AZURE_CONTAINER_APP}:${IMAGE_TAG}"
+          if [ -n "$PACT_EMBED_FRAME_ANCESTORS" ]; then
+            az containerapp update \
+              --name "$AZURE_CONTAINER_APP" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --image "$IMAGE_REF" \
+              --set-env-vars "PACT_EMBED_FRAME_ANCESTORS=${PACT_EMBED_FRAME_ANCESTORS}"
+          else
+            az containerapp update \
+              --name "$AZURE_CONTAINER_APP" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --image "$IMAGE_REF"
+          fi
+
+      - name: Smoke-test deployed /healthz and telemetry endpoints
+        if: steps.cfg.outputs.configured == 'true'
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+        run: |
+          set -euo pipefail
+          APP_FQDN=$(az containerapp show \
+            --name "$AZURE_CONTAINER_APP" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "properties.configuration.ingress.fqdn" \
+            -o tsv)
+          test -n "$APP_FQDN"
+          ready=0
+          for _ in $(seq 1 15); do
+            health=$(curl -fsS --max-time 10 "https://${APP_FQDN}/healthz" || true)
+            if grep -q '"status":"ok"' <<< "$health" && grep -q '"done":40' <<< "$health"; then
+              ready=1
+              break
+            fi
+            sleep 4
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Smoke test failed for /healthz" >&2
+            exit 1
+          fi
+          curl -fsS --max-time 10 "https://${APP_FQDN}/api/globe/satellites" | grep -q '"items"'
+          curl -fsS --max-time 10 "https://${APP_FQDN}/api/globe/solar" | grep -q '"deepSkyTargets"'
+          echo "CD smoke test passed for revision ${IMAGE_TAG}."

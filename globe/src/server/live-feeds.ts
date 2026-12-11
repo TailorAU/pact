@@ -5,13 +5,19 @@ import {
   decodeMaritimeFramesSynchronously,
   extractBoundedPkzipCsv,
   invokeTelemetryAdapter,
+  MAX_LIVE_SATELLITES,
   MAX_SPATIAL_QUERY_TIMEOUT_MS,
+  parseCelesTrakOmmJson,
   parseEnergyDispatchNer393,
-  propagateOrbitTrack,
+  parseTleApiJson,
+  propagateSatelliteWithTrack,
   quantizeSpatialCacheKey,
   queryPublicSpatialTruth,
   raceAviationUpstreams,
   readBoundedBytes,
+  REFERENCE_GP_SATELLITES,
+  selectCuratedSatellites,
+  type GpOrbitalElements,
   type MaritimeRawFrame,
   type MaritimeSocketLike,
 } from "../slices/feeds/index.js";
@@ -36,7 +42,11 @@ import {
   type QldSummaryItem,
 } from "../slices/feeds/qld-live.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
-import { computeSolarSystemSnapshot, type SolarSpaceWeatherSummary } from "../slices/solar/index.js";
+import {
+  computeSolarSystemSnapshot,
+  ROMAN_FIRST_LIGHT_TARGETS,
+  type SolarSpaceWeatherSummary,
+} from "../slices/solar/index.js";
 import type { GlobeTelemetryFeedName, QldTelemetryFeedName } from "./app.js";
 
 export type FetchLike = (
@@ -61,24 +71,30 @@ export interface LiveTelemetryOptions {
 
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 const AVIATION_RACE_TIMEOUT_MS = 2_000;
+const SATELLITES_TIMEOUT_MS = 2_500;
+const RADAR_TILE_TIMEOUT_MS = 2_500;
 const SOLAR_WEATHER_TIMEOUT_MS = 2_500;
 const QLD_TRANSIT_TIMEOUT_MS = 2_500;
 const QLD_FEED_TIMEOUT_MS = 6_000;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
+const MAX_RADAR_TILE_BYTES = 256 * 1024;
 const MAX_AIRCRAFT_ITEMS = 250;
 const MAX_EARTH_EVENTS = 80;
 const MAX_EONET_ITEMS = 40;
 const MAX_USGS_ITEMS = 40;
 const MAX_WEATHER_FRAMES = 16;
 const MAX_SPATIAL_QUERY_LEN = 64;
-const ORBIT_STEP_MINUTES = 3;
 const DIST_BUCKETS_NM = [25, 50, 100, 150, 200, 250] as const;
 const FLIGHT_CELL_STEP_DEG = 0.5;
 const NEMWEB_DIR_URL = "https://nemweb.com.au/Reports/Current/DispatchIS_Reports/";
 const EONET_OPEN_URL = "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=40";
 const USGS_QUAKES_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson";
 const RAINVIEWER_MAPS_URL = "https://api.rainviewer.com/public/weather-maps.json";
+const CELESTRAK_STATIONS_URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json";
+const CELESTRAK_WEATHER_URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=json";
+const TLE_API_POPULAR_URL = "https://tle.ivanstanojevic.me/api/tle/?page-size=50&sort=popularity";
+const TLE_API_HIMAWARI9_URL = "https://tle.ivanstanojevic.me/api/tle/41836";
 const NOAA_SWPC_KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
 const NOAA_SWPC_PLASMA_URL = "https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind-1-hour.json";
 const NOAA_SWPC_XRAYS_URL = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json";
@@ -97,14 +113,6 @@ const MAX_QLD_SUMMARY_TRANSIT_HIGHLIGHTS = 40;
 const NEMWEB_ZIP_RE = /PUBLIC_DISPATCHIS_(\d{12})_(\d{14,18})\.zip/g;
 const FLIGHT_ICAO_RE = /^[0-9a-f]{6}$/i;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
-
-// Sun-synchronous ground-track latitude envelope is 180 - inclination (e.g. 98.2 deg -> 81.8 deg max lat).
-const CURATED_ORBITAL_SATELLITES = [
-  { id: "norad-25544", name: "ISS (ZARYA)", noradId: 25544, inclinationDeg: 51.64, periodMinutes: 92.9, altKm: 420, phaseOffsetSteps: 0 },
-  { id: "norad-49260", name: "LANDSAT 9", noradId: 49260, inclinationDeg: 81.8, periodMinutes: 98.9, altKm: 705, phaseOffsetSteps: 6 },
-  { id: "norad-40697", name: "SENTINEL-2A", noradId: 40697, inclinationDeg: 81.4, periodMinutes: 100.6, altKm: 786, phaseOffsetSteps: 14 },
-  { id: "norad-43013", name: "NOAA-20", noradId: 43013, inclinationDeg: 81.3, periodMinutes: 101.4, altKm: 824, phaseOffsetSteps: 21 },
-] as const;
 
 const CURATED_SPATIAL_STATIONS = [
   { id: "AU-NEM-NSW1", name: "Sydney Regional Reference Node (NSW1)", kind: "energy-node", jurisdiction: "AU-NSW", lat: -33.8688, lon: 151.2093 },
@@ -564,12 +572,14 @@ function parseRainViewerFrames(payload: unknown): Record<string, unknown>[] {
     if (!timestamp) {
       continue;
     }
+    const safeTilePath = tilePath.slice(0, 128);
     out.push({
       id: `rainviewer:${entry.kind}:${Math.floor(tsSec)}`,
       kind: entry.kind,
       timestamp,
-      tilePath: tilePath.slice(0, 128),
+      tilePath: safeTilePath,
       host,
+      tileUrlTemplate: `/api/globe/weather/tile/{z}/{x}/{y}.png?path=${encodeURIComponent(safeTilePath)}`,
     });
     if (out.length >= MAX_WEATHER_FRAMES) {
       break;
@@ -830,7 +840,9 @@ export type LiveTelemetryHandlers = Record<
   Record<
     QldTelemetryFeedName,
     (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>
-  >;
+  > & {
+    readonly weatherTile: (upstreamUrl: string, signal?: AbortSignal) => Promise<Uint8Array | null>;
+  };
 
 async function runQldWithClientAbort<T>(
   signal: AbortSignal | undefined,
@@ -872,6 +884,8 @@ export function createLiveTelemetryHandlers(
       ? Math.max(1, Math.min(15_000, Math.floor(options.timeoutMs)))
       : DEFAULT_FETCH_TIMEOUT_MS;
   const aviationTimeoutMs = Math.min(timeoutMs, AVIATION_RACE_TIMEOUT_MS);
+  const satellitesTimeoutMs = Math.min(timeoutMs, SATELLITES_TIMEOUT_MS);
+  const radarTileTimeoutMs = Math.min(timeoutMs, RADAR_TILE_TIMEOUT_MS);
   const solarTimeoutMs = Math.min(timeoutMs, SOLAR_WEATHER_TIMEOUT_MS);
   const qldTransitTimeoutMs = Math.min(timeoutMs, QLD_TRANSIT_TIMEOUT_MS);
   const qldFeedTimeoutMs = Math.min(timeoutMs, QLD_FEED_TIMEOUT_MS);
@@ -895,6 +909,14 @@ export function createLiveTelemetryHandlers(
   );
   const weatherCache = createStaleGraceCache(
     { namespace: "weather", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const radarTileCache = createStaleGraceCache(
+    { namespace: "weather-tile", maxEntries: 256, maxBytes: 8 * 1024 * 1024, ttlMs: 300_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const satellitesCache = createStaleGraceCache(
+    { namespace: "satellites", maxEntries: 4, maxBytes: 2 * 1024 * 1024, ttlMs: 30 * 60_000, staleGraceMs: 6 * 3_600_000 },
     safeNowMs,
   );
   const solarWeatherCache = createStaleGraceCache(
@@ -1608,31 +1630,101 @@ export function createLiveTelemetryHandlers(
       );
     },
 
-    satellites: async () => {
-      const nowMs = safeNowMs();
-      const stepIndexBase = Math.floor(nowMs / (ORBIT_STEP_MINUTES * 60_000));
-      const items = CURATED_ORBITAL_SATELLITES.map((sat) => {
-        const track = propagateOrbitTrack(ORBIT_STEP_MINUTES, sat.periodMinutes, sat.inclinationDeg);
-        const len = track.length;
-        const idx = len > 0 ? (((stepIndexBase + sat.phaseOffsetSteps) % len) + len) % len : 0;
-        const pos = track[idx] ?? { lat: 0, lon: 0 };
-        return {
-          id: sat.id,
-          name: sat.name,
-          noradId: sat.noradId,
-          lat: pos.lat,
-          lon: pos.lon,
-          altKm: sat.altKm,
-          track,
-        };
-      });
-      return {
-        mode: "reference",
-        source: "pact-globe-orbital-reference",
-        fetchedAt: safeIsoTimestamp(nowMs),
-        staleReason: null,
-        items,
-      };
+    satellites: async (_url, reqSignal) => {
+      const fallbackController = new AbortController();
+      const effectiveSignal = reqSignal ?? fallbackController.signal;
+      return invokeTelemetryAdapter(
+        {
+          adapterId: "pact-globe:satellites",
+          fetch: async () => {
+            const nowMs = safeNowMs();
+            const nowDate = new Date(nowMs);
+            try {
+              const cached = await satellitesCache.getOrLoad("gp-curated", async () => {
+                const sharedController = new AbortController();
+                const gpHeaders = { Accept: "application/json", "User-Agent": QLD_HTTP_USER_AGENT };
+                const [stationsRes, weatherRes, popularRes, himawariRes] = await Promise.allSettled([
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    CELESTRAK_STATIONS_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    satellitesTimeoutMs,
+                    sharedController.signal,
+                    gpHeaders,
+                  ).then((b) => parseCelesTrakOmmJson(JSON.parse(Buffer.from(b).toString("utf8")), "station")),
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    CELESTRAK_WEATHER_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    satellitesTimeoutMs,
+                    sharedController.signal,
+                    gpHeaders,
+                  ).then((b) => parseCelesTrakOmmJson(JSON.parse(Buffer.from(b).toString("utf8")), "weather")),
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    TLE_API_POPULAR_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    satellitesTimeoutMs,
+                    sharedController.signal,
+                    gpHeaders,
+                  ).then((b) => parseTleApiJson(JSON.parse(Buffer.from(b).toString("utf8")))),
+                  fetchBoundedBuffer(
+                    fetchImpl,
+                    TLE_API_HIMAWARI9_URL,
+                    MAX_JSON_STREAM_BYTES,
+                    satellitesTimeoutMs,
+                    sharedController.signal,
+                    gpHeaders,
+                  ).then((b) => parseTleApiJson(JSON.parse(Buffer.from(b).toString("utf8")))),
+                ]);
+
+                const celesTrakElements: GpOrbitalElements[] = [
+                  ...(stationsRes.status === "fulfilled" ? stationsRes.value : []),
+                  ...(weatherRes.status === "fulfilled" ? weatherRes.value : []),
+                ];
+                const tleApiElements: GpOrbitalElements[] = [
+                  ...(popularRes.status === "fulfilled" ? popularRes.value : []),
+                  ...(himawariRes.status === "fulfilled" ? himawariRes.value : []),
+                ];
+
+                const curated = selectCuratedSatellites(
+                  [...celesTrakElements, ...tleApiElements],
+                  MAX_LIVE_SATELLITES,
+                );
+                if (curated.length === 0) {
+                  throw new Error("CelesTrak and TLE-API orbital element feeds unavailable");
+                }
+                const source = celesTrakElements.length > 0 ? "celestrak-gp" : "tle-api-gp";
+                return {
+                  source,
+                  elements: curated,
+                  fetchedAtMs: safeNowMs(),
+                };
+              });
+
+              const items = cached.value.elements.map((el) => propagateSatelliteWithTrack(el, nowDate));
+              return {
+                mode: cached.mode,
+                source: cached.value.source,
+                fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+                staleReason: cached.mode === "degraded" ? (cached.staleReason ?? "stale_cache") : null,
+                items,
+              };
+            } catch {
+              const items = REFERENCE_GP_SATELLITES.map((el) => propagateSatelliteWithTrack(el, nowDate));
+              return {
+                mode: "reference",
+                source: "pact-globe-orbital-reference",
+                fetchedAt: safeIsoTimestamp(nowMs),
+                staleReason: "satellites_upstream_unavailable",
+                items,
+              };
+            }
+          },
+        },
+        {},
+        effectiveSignal,
+      );
     },
 
     maritime: async (_url, reqSignal) => {
@@ -1801,7 +1893,7 @@ export function createLiveTelemetryHandlers(
     solar: async (_url, reqSignal) => {
       const fallbackController = new AbortController();
       const effectiveSignal = reqSignal ?? fallbackController.signal;
-      return invokeTelemetryAdapter(
+      const envelope = await invokeTelemetryAdapter(
         {
           adapterId: "pact-globe:solar",
           fetch: async () => {
@@ -1915,6 +2007,43 @@ export function createLiveTelemetryHandlers(
         {},
         effectiveSignal,
       );
+      return {
+        ...envelope,
+        deepSkyTargets: ROMAN_FIRST_LIGHT_TARGETS,
+      };
+    },
+
+    weatherTile: async (upstreamUrl, reqSignal) => {
+      if (reqSignal?.aborted) {
+        return null;
+      }
+      try {
+        const cached = await radarTileCache.getOrLoad(upstreamUrl, async () => {
+          const sharedController = new AbortController();
+          const bytes = await fetchBoundedBuffer(
+            fetchImpl,
+            upstreamUrl,
+            MAX_RADAR_TILE_BYTES,
+            radarTileTimeoutMs,
+            sharedController.signal,
+            { Accept: "image/png, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+          );
+          // Validate PNG magic signature (89 50 4E 47 0D 0A 1A 0A)
+          if (
+            bytes.byteLength < 8 ||
+            bytes[0] !== 0x89 ||
+            bytes[1] !== 0x50 ||
+            bytes[2] !== 0x4e ||
+            bytes[3] !== 0x47
+          ) {
+            throw new Error("Radar tile payload is not a valid PNG image");
+          }
+          return bytes;
+        });
+        return cached.value;
+      } catch {
+        return null;
+      }
     },
 
     qld: handleQldSummary,

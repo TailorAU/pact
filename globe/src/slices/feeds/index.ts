@@ -40,3 +40,23 @@ export {
   decodeXmlSinglePassAndPropagateOrbit,
   propagateOrbitTrack,
 } from "./xml-and-orbit-guards.js";
+export {
+  classifyOrbitRegime,
+  classifySatelliteCategory,
+  computeGmstRad,
+  DEFAULT_TRACK_POINTS,
+  MAX_LIVE_SATELLITES,
+  parseCelesTrakOmmJson,
+  parseTleApiJson,
+  parseTleRecord,
+  propagateGpStateAt,
+  propagateSatelliteWithTrack,
+  REFERENCE_GP_SATELLITES,
+  selectCuratedSatellites,
+  type GpOrbitalElements,
+  type InstantaneousOrbitalState,
+  type OrbitRegime,
+  type PropagatedSatellite,
+  type SatelliteCategory,
+  type SatelliteTrackPoint,
+} from "./satellites-sgp4.js";

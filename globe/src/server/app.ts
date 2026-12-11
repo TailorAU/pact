@@ -25,10 +25,11 @@ import {
   queryPublicTruthEndpoint,
   verifySeamManifestEndpoint,
 } from "../slices/pact/index.js";
-import { buildRouteSecurityHeaders } from "../slices/security/index.js";
+import { buildRouteSecurityHeaders, validateRadarHostUrl } from "../slices/security/index.js";
 import {
   buildLeanProofSuiteManifest,
   LEAN_PROOF_DOMAINS,
+  ROMAN_FIRST_LIGHT_TARGETS,
   type LeanProofDomain,
 } from "../slices/solar/index.js";
 import {
@@ -94,7 +95,9 @@ const GLOBE_FEED_ALIASES: ReadonlyMap<string, GlobeTelemetryFeedName> = new Map(
 
 export type GlobeTelemetryHandlersMap = Partial<
   Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>> &
-    Record<QldTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>>
+    Record<QldTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>> & {
+      readonly weatherTile: (upstreamUrl: string, signal?: AbortSignal) => Promise<Uint8Array | null>;
+    }
 >;
 
 export interface GlobeServerOptions {
@@ -110,6 +113,14 @@ const STRICT_RFC3339_RE =
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const CITATION_PREFIX = "/api/v1/pact/citations/";
 const GLOBE_FEED_PREFIX = "/api/globe/";
+const WEATHER_TILE_PATH_RE = /^\/api\/globe\/weather\/tile\/([0-7])\/(\d{1,3})\/(\d{1,3})\.png$/;
+const RADAR_FRAME_PATH_RE = /^\/v2\/radar\/[0-9a-zA-Z_-]{1,64}$/;
+const RADAR_COLOR_RE = /^[0-8]$/;
+const RADAR_OPTIONS_RE = /^[01]_[01]$/;
+const TRANSPARENT_1X1_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=",
+  "base64",
+);
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
 const QLD_FEED_SET: ReadonlySet<string> = new Set(QLD_TELEMETRY_FEEDS);
 const LEAN_PROOF_DOMAIN_SET: ReadonlySet<string> = new Set(LEAN_PROOF_DOMAINS);
@@ -243,11 +254,12 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         path: "/api/globe/solar",
         method: "GET",
         group: "global-live",
-        description: "Live J2000 solar system ephemerides and NOAA SWPC space weather indices.",
+        description:
+          "Live J2000 solar system ephemerides (26 bodies including JWST & Nancy Grace Roman at L2), Roman Dec 7 2026 first-light deep-sky targets, and NOAA SWPC space weather indices.",
         queryParams: [],
         ttlSeconds: 120,
-        attribution: "NOAA Space Weather Prediction Center & J2000 Ephemeris",
-        license: "Public Domain (NOAA SWPC)",
+        attribution: "NOAA Space Weather Prediction Center, NASA Roman First-Light & J2000 Ephemeris",
+        license: "Public Domain (NOAA SWPC / NASA)",
         cors: "*",
       },
       {
@@ -255,11 +267,12 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         path: "/api/globe/satellites",
         method: "GET",
         group: "global-live",
-        description: "Curated public orbital reference ground tracks.",
+        description:
+          "Live SGP4/J2 orbital propagation for ISS, Tiangong, Hubble, NOAA-20/21, Himawari-9, and curated public satellites (30-min GP/TLE cache).",
         queryParams: [],
-        ttlSeconds: 180,
-        attribution: "PACT Globe Orbital Reference",
-        license: "MIT",
+        ttlSeconds: 1800,
+        attribution: "CelesTrak GP / Public TLE Orbital Elements & PACT Globe SGP4 Propagator",
+        license: "Public Domain / MIT",
         cors: "*",
       },
       {
@@ -869,6 +882,12 @@ function sanitizeTelemetryEnvelope(
         ? obj.staleReason.trim().slice(0, 256)
         : null;
   }
+  if (feed === "solar") {
+    const deepSkyTargets = Array.isArray(obj.deepSkyTargets)
+      ? obj.deepSkyTargets
+      : ROMAN_FIRST_LIGHT_TARGETS;
+    return { mode, source, fetchedAt, staleReason, items, deepSkyTargets };
+  }
   return { mode, source, fetchedAt, staleReason, items };
 }
 
@@ -1335,6 +1354,87 @@ async function handleRequest(
     return;
   }
 
+  const weatherTileMatch = WEATHER_TILE_PATH_RE.exec(url.pathname);
+  if (weatherTileMatch) {
+    if (!requireGetOrHead(method, "/api/globe/weather/tile", req, res, secHeaders)) {
+      return;
+    }
+    const tileHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "weather.invalid_query", "Duplicate query parameters are not permitted", tileHeaders);
+      return;
+    }
+    const z = Number.parseInt(weatherTileMatch[1]!, 10);
+    const x = Number.parseInt(weatherTileMatch[2]!, 10);
+    const y = Number.parseInt(weatherTileMatch[3]!, 10);
+    const maxCoord = (1 << z) - 1;
+    if (x < 0 || x > maxCoord || y < 0 || y > maxCoord) {
+      sendPactError(req, res, 400, "weather.invalid_tile", "Radar tile coordinates out of range for zoom", tileHeaders);
+      return;
+    }
+    const rawPath = url.searchParams.get("path") ?? "";
+    if (!RADAR_FRAME_PATH_RE.test(rawPath)) {
+      sendPactError(req, res, 400, "weather.invalid_path", "Invalid radar frame path parameter", tileHeaders);
+      return;
+    }
+    const rawColor = url.searchParams.get("color") ?? "2";
+    const rawOptions = url.searchParams.get("options") ?? "1_1";
+    if (!RADAR_COLOR_RE.test(rawColor) || !RADAR_OPTIONS_RE.test(rawOptions)) {
+      sendPactError(req, res, 400, "weather.invalid_options", "Invalid radar tile style parameters", tileHeaders);
+      return;
+    }
+    const allowedHost = options.securityConfig.radarAllowedHosts
+      .map((h) => h.trim().toLowerCase())
+      .find((h) => h.length > 0);
+    const upstreamUrl = allowedHost
+      ? `https://${allowedHost}${rawPath}/256/${z}/${x}/${y}/${rawColor}/${rawOptions}.png`
+      : "";
+    if (!upstreamUrl || !validateRadarHostUrl(upstreamUrl, options.securityConfig.radarAllowedHosts)) {
+      sendPactError(req, res, 403, "weather.disallowed_host", "Radar tile host is not allow-listed", tileHeaders);
+      return;
+    }
+    const tileHandler = options.telemetryHandlers?.weatherTile;
+    if (!tileHandler) {
+      sendBody(req, res, 200, "image/png", TRANSPARENT_1X1_PNG, {
+        ...tileHeaders,
+        "Cache-Control": "no-store",
+      });
+      return;
+    }
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    try {
+      const tileBytes = await tileHandler(upstreamUrl, reqAbort.signal);
+      if (tileBytes && tileBytes.byteLength > 0) {
+        sendBody(req, res, 200, "image/png", Buffer.from(tileBytes), {
+          ...tileHeaders,
+          "Cache-Control": "public, max-age=300",
+        });
+      } else {
+        sendBody(req, res, 200, "image/png", TRANSPARENT_1X1_PNG, {
+          ...tileHeaders,
+          "Cache-Control": "no-store",
+        });
+      }
+    } catch {
+      sendBody(req, res, 200, "image/png", TRANSPARENT_1X1_PNG, {
+        ...tileHeaders,
+        "Cache-Control": "no-store",
+      });
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
+
   if (url.pathname.startsWith(GLOBE_FEED_PREFIX)) {
     const rawFeed = url.pathname.slice(GLOBE_FEED_PREFIX.length);
     const resolvedFeed = GLOBE_FEED_ALIASES.get(rawFeed) ?? rawFeed;
@@ -1384,6 +1484,7 @@ async function handleRequest(
           fetchedAt: new Date().toISOString(),
           staleReason: null,
           items: [],
+          ...(feedName === "solar" ? { deepSkyTargets: ROMAN_FIRST_LIGHT_TARGETS } : {}),
         });
       }
       sendBody(req, res, 200, "application/json; charset=utf-8", serializedEnvelope, {

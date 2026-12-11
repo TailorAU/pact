@@ -28,6 +28,10 @@
     "items": {
       "type": "array",
       "items": {}
+    },
+    "deepSkyTargets": {
+      "type": "array",
+      "items": {}
     }
   },
   "allOf": [

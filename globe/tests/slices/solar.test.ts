@@ -7,16 +7,19 @@ import {
   AU_LIGHT_SECONDS,
   classifyPactAutonomyTier,
   computeSolarSystemSnapshot,
+  equatorialJ2000ToEclipticUnit,
   formatLightTime,
   getSolarBodyMetadata,
+  J2000_OBLIQUITY_DEG,
+  ROMAN_FIRST_LIGHT_TARGETS,
   sampleBodyOrbitPath,
   sampleMoonLocalOrbitPath,
   SOLAR_SYSTEM_BODIES,
 } from "../../src/slices/solar/index.js";
 import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
-test("SOLAR_SYSTEM_BODIES includes Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 spacecraft with valid metadata", () => {
-  assert.equal(SOLAR_SYSTEM_BODIES.length, 25);
+test("SOLAR_SYSTEM_BODIES includes Sun, 8 planets, Ceres, Pluto, 9 moons, and 6 spacecraft (incl. JWST & Roman at L2) with valid metadata", () => {
+  assert.equal(SOLAR_SYSTEM_BODIES.length, 26);
   const ids = new Set(SOLAR_SYSTEM_BODIES.map((b) => b.id));
   assert.equal(ids.size, SOLAR_SYSTEM_BODIES.length, "All solar body IDs must be unique");
 
@@ -42,6 +45,7 @@ test("SOLAR_SYSTEM_BODIES includes Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 
     "neptune",
     "pluto",
     "jwst",
+    "roman",
     "parker",
     "new-horizons",
     "voyager-2",
@@ -73,7 +77,7 @@ test("SOLAR_SYSTEM_BODIES includes Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 
 test("J2000 ephemeris computes accurate heliocentric & parent-relative distances, speeds, light-time, and PACT autonomy tiers", () => {
   const at2026 = new Date("2026-12-07T11:00:00Z");
   const snapshot = computeSolarSystemSnapshot(at2026);
-  assert.equal(snapshot.length, 25);
+  assert.equal(snapshot.length, 26);
   const byId = new Map(snapshot.map((b) => [b.id, b]));
 
   const sun = byId.get("sun")!;
@@ -163,6 +167,14 @@ test("J2000 ephemeris computes accurate heliocentric & parent-relative distances
   assert.ok(jwst.earthDistanceKm >= 1_200_000 && jwst.earthDistanceKm <= 2_100_000);
   assert.equal(jwst.pactAutonomyTier, "cislunar");
 
+  const roman = byId.get("roman")!;
+  assert.equal(roman.kind, "spacecraft");
+  assert.ok(roman.heliocentricAu >= 0.99 && roman.heliocentricAu <= 1.035, `Roman ~1.01 AU, got ${roman.heliocentricAu}`);
+  assert.ok(roman.earthDistanceKm >= 1_200_000 && roman.earthDistanceKm <= 2_100_000);
+  assert.equal(roman.pactAutonomyTier, "cislunar");
+  const jwstRomanSepAu = Math.hypot(roman.xAu - jwst.xAu, roman.yAu - jwst.yAu, roman.zAu - jwst.zAu);
+  assert.ok(jwstRomanSepAu > 0.001, `Roman and JWST must be distinctly separated at Sun-Earth L2, got ${jwstRomanSepAu} AU`);
+
   const parker = byId.get("parker")!;
   assert.ok(parker.heliocentricAu >= 0.04 && parker.heliocentricAu <= 0.76);
 
@@ -220,6 +232,11 @@ test("Orbit path sampling emits closed inclined 3D ellipses for planets/moons an
   const jwstR = Math.hypot(jwstOrbit[0]!.xAu, jwstOrbit[0]!.yAu, jwstOrbit[0]!.zAu);
   assert.ok(jwstR > 0.99 && jwstR < 1.035);
 
+  const romanOrbit = sampleBodyOrbitPath("roman", at, 48);
+  assert.equal(romanOrbit.length, 49);
+  const romanR = Math.hypot(romanOrbit[0]!.xAu, romanOrbit[0]!.yAu, romanOrbit[0]!.zAu);
+  assert.ok(romanR > 0.99 && romanR < 1.035);
+
   const titanLocal = sampleMoonLocalOrbitPath("titan", at, 48);
   assert.equal(titanLocal.length, 49);
   assert.deepEqual(titanLocal[0], titanLocal[titanLocal.length - 1]);
@@ -242,6 +259,39 @@ test("Orbit path sampling emits closed inclined 3D ellipses for planets/moons an
   assert.deepEqual(sampleBodyOrbitPath("sun", at), []);
   assert.deepEqual(sampleBodyOrbitPath("unknown", at), []);
   assert.deepEqual(sampleMoonLocalOrbitPath("earth", at), []);
+});
+
+test("ROMAN_FIRST_LIGHT_TARGETS & equatorialJ2000ToEclipticUnit convert Dec 7, 2026 targets accurately via 23.43928 deg obliquity", () => {
+  assert.equal(J2000_OBLIQUITY_DEG, 23.43928);
+
+  // Vernal equinox (RA 0, Dec 0) -> (+1, 0, 0)
+  const vernal = equatorialJ2000ToEclipticUnit(0, 0);
+  assert.ok(Math.abs(vernal.x - 1) < 1e-7 && Math.abs(vernal.y) < 1e-7 && Math.abs(vernal.z) < 1e-7);
+
+  // Summer solstice (RA 90, Dec +23.43928) -> (0, +1, 0) on the ecliptic plane
+  const solstice = equatorialJ2000ToEclipticUnit(90, 23.43928);
+  assert.ok(Math.abs(solstice.x) < 1e-7 && Math.abs(solstice.y - 1) < 1e-7 && Math.abs(solstice.z) < 1e-7);
+
+  assert.equal(ROMAN_FIRST_LIGHT_TARGETS.length, 4);
+  const byId = new Map(ROMAN_FIRST_LIGHT_TARGETS.map((t) => [t.id, t]));
+  for (const id of ["carina-nebula", "galactic-center", "lmc-core", "abell-3128"]) {
+    const target = byId.get(id);
+    assert.ok(target, `Missing Roman first-light target ${id}`);
+    assert.equal(target.releaseDate, "2026-12-07");
+    assert.match(target.nasaGalleryUrl, /^https:\/\/science\.nasa\.gov\//);
+    const norm = Math.hypot(target.unitDirEcliptic.x, target.unitDirEcliptic.y, target.unitDirEcliptic.z);
+    assert.ok(Math.abs(norm - 1) < 1e-6, `Expected unit vector for ${id}, got norm=${norm}`);
+  }
+
+  // Sgr A* lies near Winter Solstice ecliptic longitude (~266.85 deg) and ecliptic lat (~-5.6 deg)
+  const sgrA = byId.get("galactic-center")!;
+  const sgrALatDeg = Math.asin(sgrA.unitDirEcliptic.z) * (180 / Math.PI);
+  assert.ok(sgrALatDeg > -6.5 && sgrALatDeg < -4.5, `Expected Sgr A* ecliptic lat ~-5.6 deg, got ${sgrALatDeg}`);
+
+  // LMC Core lies near the South Ecliptic Pole (~-85 deg ecliptic latitude)
+  const lmc = byId.get("lmc-core")!;
+  const lmcLatDeg = Math.asin(lmc.unitDirEcliptic.z) * (180 / Math.PI);
+  assert.ok(lmcLatDeg < -80, `Expected LMC near South Ecliptic Pole, got ${lmcLatDeg} deg`);
 });
 
 test("Solar slice ephemeris.ts and index.ts are pure browser-safe modules with zero Node-only imports", () => {

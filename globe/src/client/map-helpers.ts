@@ -18,6 +18,7 @@ export interface GraphMetaEntry {
   readonly sourceUrl: string | null;
   readonly effectiveAt: string;
   readonly dependsOn: readonly string[];
+  readonly leanProofIds?: readonly string[];
 }
 
 export interface GraphEdgeEntry {

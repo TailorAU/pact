@@ -1173,6 +1173,136 @@ body {
   text-decoration: underline;
 }
 
+/* Machine-checked Lean 4 first-principles physics proofs inside Axioms & Detail drawers */
+.pg-badge-lean {
+  border-color: rgba(16, 185, 129, 0.58);
+  background: rgba(6, 78, 59, 0.42);
+  color: #6ee7b7;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.pg-badge-lean-count {
+  border-color: rgba(16, 185, 129, 0.4);
+  background: rgba(6, 78, 59, 0.28);
+  color: #a7f3d0;
+  font-family: var(--pg-mono);
+  font-size: 10px;
+}
+
+.pg-proofs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--pg-border);
+}
+
+.pg-proofs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pg-proofs-heading {
+  font-size: 12px;
+  color: var(--pg-text);
+}
+
+.pg-proofs-meta {
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.pg-proof-group {
+  border: 1px solid var(--pg-border);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.64);
+  overflow: hidden;
+}
+
+.pg-proof-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pg-text);
+  list-style: none;
+}
+
+.pg-proof-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pg-proof-summary:hover {
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.pg-proof-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pg-proof-item {
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pg-proof-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pg-proof-check {
+  color: #34d399;
+  font-weight: 700;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.pg-proof-name {
+  font-family: var(--pg-mono);
+  font-size: 11px;
+  color: #e2e8f0;
+  word-break: break-word;
+}
+
+.pg-proof-statement {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--pg-muted);
+}
+
+.pg-proof-path {
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  color: rgba(148, 163, 184, 0.72);
+  word-break: break-word;
+}
+
+.pg-proof-linked-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* Teleop POV camera preview & reticle */
 .pg-pov-box {
   position: relative;

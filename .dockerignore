@@ -17,6 +17,7 @@ node_modules
 *.tsbuildinfo
 **/*.tsbuildinfo
 globe/bridge
+globe/proofs/.lake
 cli
 mcp
 docs

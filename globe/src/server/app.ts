@@ -27,6 +27,11 @@ import {
 } from "../slices/pact/index.js";
 import { buildRouteSecurityHeaders } from "../slices/security/index.js";
 import {
+  buildLeanProofSuiteManifest,
+  LEAN_PROOF_DOMAINS,
+  type LeanProofDomain,
+} from "../slices/solar/index.js";
+import {
   buildVisibleGraphEdges,
   PROJECTED_REFERENCE_GRAPH,
   REFERENCE_EPISTEMIC_EDGES,
@@ -107,6 +112,7 @@ const CITATION_PREFIX = "/api/v1/pact/citations/";
 const GLOBE_FEED_PREFIX = "/api/globe/";
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
 const QLD_FEED_SET: ReadonlySet<string> = new Set(QLD_TELEMETRY_FEEDS);
+const LEAN_PROOF_DOMAIN_SET: ReadonlySet<string> = new Set(LEAN_PROOF_DOMAINS);
 
 export function buildGlobeCatalog(generatedAt = new Date().toISOString()): GlobeCatalogResponse {
   return {
@@ -305,6 +311,19 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         cors: "*",
       },
       {
+        id: "proofs",
+        path: "/api/globe/proofs",
+        method: "GET",
+        group: "epistemic-truth",
+        description:
+          "Machine-checked Lean 4.36.0 first-principles physics proof catalog covering orbital mechanics, SO(3) planetary reference frames, subsolar geometry, and PACT §25 relativistic causality bounds.",
+        queryParams: ["domain"],
+        ttlSeconds: 300,
+        attribution: "PACT Protocol Lean 4 Formal Physics Suite (PactSolarPhysics)",
+        license: "MIT",
+        cors: "*",
+      },
+      {
         id: "pact-truth",
         path: "/api/v1/pact/truth",
         method: "GET",
@@ -466,6 +485,7 @@ const LANDING_HTML = `<!doctype html>
         <li><a href="/map">PACT Globe (4D) — Earth Surface</a></li>
         <li><a href="/globe/embed">Read-Only Embed Surface</a></li>
         <li><a href="/api/globe/graph">4D Epistemic Graph API</a></li>
+        <li><a href="/api/globe/proofs">Lean 4 Physics Proofs API</a></li>
         <li><a href="/api/globe/solar">Live Solar System &amp; Space Weather API</a></li>
         <li><a href="/api/v1/pact/truth">PACT Public Truth API</a></li>
         <li><a href="/healthz">Health Status</a></li>
@@ -1201,6 +1221,42 @@ async function handleRequest(
     sendJson(req, res, 200, buildGlobeCatalog(), {
       ...secHeaders,
       ...PUBLIC_READONLY_CORS_HEADERS,
+      "Cache-Control": "public, max-age=300",
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/proofs") {
+    if (!requireGetOrHead(method, "/api/globe/proofs", req, res, secHeaders)) {
+      return;
+    }
+    const proofHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "proofs.invalid_query", "Duplicate query parameters are not permitted", proofHeaders);
+      return;
+    }
+    const rawDomain = url.searchParams.get("domain");
+    let domain: LeanProofDomain | undefined;
+    if (rawDomain !== null) {
+      const normalized = rawDomain.trim().toLowerCase();
+      if (!LEAN_PROOF_DOMAIN_SET.has(normalized)) {
+        sendPactError(
+          req,
+          res,
+          400,
+          "proofs.invalid_domain",
+          "domain must be one of: foundation, orbital, frames, causality",
+          proofHeaders,
+        );
+        return;
+      }
+      domain = normalized as LeanProofDomain;
+    }
+    sendJson(req, res, 200, buildLeanProofSuiteManifest(domain), {
+      ...proofHeaders,
       "Cache-Control": "public, max-age=300",
     });
     return;

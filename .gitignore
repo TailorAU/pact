@@ -9,3 +9,8 @@ dist/
 # Python bytecode (never commit local filesystem paths into public MIT repo)
 __pycache__/
 *.py[cod]
+
+# Lean 4 Lake build artifacts (contain machine-local paths and binaries)
+.lake/
+lake-manifest.json
+

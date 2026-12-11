@@ -18,3 +18,12 @@ export {
   type SolarRingMetadata,
   type SolarSpaceWeatherSummary,
 } from "./ephemeris.js";
+export {
+  buildLeanProofSuiteManifest,
+  LEAN_PROOF_DOMAINS,
+  LEAN_PROOF_THEOREMS,
+  type LeanProofDomain,
+  type LeanProofSuiteManifest,
+  type LeanProofTheoremEntry,
+  type StandardLeanAxiom,
+} from "./lean-proofs-manifest.js";

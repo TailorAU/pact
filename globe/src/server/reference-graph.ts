@@ -10,6 +10,7 @@ export interface ReferenceEpistemicMeta {
   readonly sourceUrl: string | null;
   readonly effectiveAt: string;
   readonly dependsOn: readonly string[];
+  readonly leanProofIds?: readonly string[];
 }
 
 export interface EnrichedGraphEdge {
@@ -22,6 +23,7 @@ interface ReferenceSeedEntry {
   readonly record: EpistemicRecordInput;
   readonly summary: string;
   readonly sourceUrl: string;
+  readonly leanProofIds?: readonly string[];
 }
 
 const REFERENCE_SEEDS: readonly ReferenceSeedEntry[] = [
@@ -39,6 +41,14 @@ const REFERENCE_SEEDS: readonly ReferenceSeedEntry[] = [
     },
     summary: "Universal physical invariant governing entropy and energy conversion across all jurisdictions.",
     sourceUrl: "https://www.bipm.org/en/measurement-units",
+    leanProofIds: [
+      "lean4:orbital:central_force_conserves_angMom",
+      "lean4:orbital:vis_viva_bound_energy",
+      "lean4:orbital:ellipse_radius_bounds",
+      "lean4:orbital:certified_j2000_planetary_envelopes",
+      "lean4:frames:subsolar_unique_closest_point",
+      "lean4:frames:earth_obliquity_sidereal_in_SO3",
+    ],
   },
   {
     record: {
@@ -54,6 +64,15 @@ const REFERENCE_SEEDS: readonly ReferenceSeedEntry[] = [
     },
     summary: "Autonomous agents sense, analyze, and draft under explicit human authority; never silently lock or expand mandates.",
     sourceUrl: "https://pact-spec.dev/",
+    leanProofIds: [
+      "lean4:causality:rtt_causal_lower_bound",
+      "lean4:causality:earth_local_teleop_feasible",
+      "lean4:causality:lunar_deadman_impossible",
+      "lean4:causality:mars_autonomy_mandatory",
+      "lean4:causality:outer_planets_deep_space_mandatory",
+      "lean4:causality:voyager1_interstellar_delay",
+      "lean4:causality:pact_autonomy_tier_classification",
+    ],
   },
   {
     record: {
@@ -100,6 +119,14 @@ const REFERENCE_SEEDS: readonly ReferenceSeedEntry[] = [
     },
     summary: "Authoritative physical definitions of the seven SI base units grounded in defining physical constants.",
     sourceUrl: "https://www.bipm.org/en/publications/si-brochure",
+    leanProofIds: [
+      "lean4:foundation:dim_mul_comm",
+      "lean4:foundation:dim_mul_assoc",
+      "lean4:foundation:dim_mul_inv_cancel",
+      "lean4:foundation:interval_mem_add",
+      "lean4:foundation:interval_mem_mul",
+      "lean4:foundation:interval_mem_sq",
+    ],
   },
   {
     record: {
@@ -373,6 +400,7 @@ for (const entry of REFERENCE_SEEDS) {
     sourceUrl: validateExternalEntityUrl(entry.sourceUrl) ? entry.sourceUrl : null,
     effectiveAt: entry.record.effectiveAt,
     dependsOn: entry.record.dependsOn,
+    ...(entry.leanProofIds ? { leanProofIds: entry.leanProofIds } : {}),
   };
 }
 

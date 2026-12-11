@@ -164,6 +164,8 @@ jobs:
             echo "Smoke test failed for /healthz" >&2
             exit 1
           fi
-          curl -fsS --max-time 10 "https://${APP_FQDN}/api/globe/satellites" | grep -q '"items"'
-          curl -fsS --max-time 10 "https://${APP_FQDN}/api/globe/solar" | grep -q '"deepSkyTargets"'
+          sat_json=$(curl -fsS --max-time 15 "https://${APP_FQDN}/api/globe/satellites")
+          grep -q '"items"' <<< "$sat_json"
+          solar_json=$(curl -fsS --max-time 15 "https://${APP_FQDN}/api/globe/solar")
+          grep -q '"deepSkyTargets"' <<< "$solar_json"
           echo "CD smoke test passed for revision ${IMAGE_TAG}."

@@ -11,6 +11,7 @@
 export const AU_KM = 149_597_870.7;
 export const SPEED_OF_LIGHT_KMS = 299_792.458;
 export const AU_LIGHT_SECONDS = AU_KM / SPEED_OF_LIGHT_KMS;
+export const J2000_OBLIQUITY_DEG = 23.43928;
 
 const DEG2RAD = Math.PI / 180;
 const TWO_PI = Math.PI * 2;
@@ -78,6 +79,25 @@ export interface OrbitPathPoint {
   readonly xAu: number;
   readonly yAu: number;
   readonly zAu: number;
+}
+
+export interface EclipticUnitVector {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface DeepSkyTarget {
+  readonly id: string;
+  readonly name: string;
+  readonly raDeg: number;
+  readonly decDeg: number;
+  readonly unitDirEcliptic: EclipticUnitVector;
+  readonly constellation: string;
+  readonly distanceLabel: string;
+  readonly releaseDate: "2026-12-07";
+  readonly summary: string;
+  readonly nasaGalleryUrl: string;
 }
 
 export interface SolarSpaceWeatherSummary {
@@ -445,6 +465,19 @@ export const SOLAR_SYSTEM_BODIES: readonly SolarBodyMetadata[] = [
     orbitalPeriodDays: 365.256,
     axialTiltDeg: 0,
     summary: "James Webb Space Telescope in halo orbit around Sun-Earth L2 (~1.01 AU, ~1.5 Mkm / 5 s light-time from Earth).",
+  },
+  {
+    id: "roman",
+    name: "Roman Space Telescope",
+    kind: "spacecraft",
+    parentId: null,
+    color: "#38d9f5",
+    accentColor: "#baf2ff",
+    radiusKm: 0.013,
+    hasSurfaceGlobe: false,
+    orbitalPeriodDays: 365.256,
+    axialTiltDeg: 0,
+    summary: "Nancy Grace Roman Space Telescope (launched 2026; AGU Dec 7, 2026 first light) in halo orbit around Sun-Earth L2 (~1.01 AU, ~1.5 Mkm / 5 s light-time from Earth), surveying dark energy, exoplanets, and wide-field infrared astrophysics.",
   },
   {
     id: "parker",
@@ -1042,6 +1075,122 @@ function evalJwstHeliocentric(earthPos: Vec3, earthSpeedKms: number, dDays: numb
   };
 }
 
+function evalRomanHeliocentric(earthPos: Vec3, earthSpeedKms: number, dDays: number): {
+  readonly pos: Vec3;
+  readonly speedKms: number;
+} {
+  const rEarth = Math.hypot(earthPos.x, earthPos.y, earthPos.z);
+  const ux = rEarth > 0 ? earthPos.x / rEarth : 1;
+  const uy = rEarth > 0 ? earthPos.y / rEarth : 0;
+  const uz = rEarth > 0 ? earthPos.z / rEarth : 0;
+
+  // Sun-Earth L2 halo orbit (~1.514 million km / 0.01012 AU anti-sunward), 120 deg phase-separated from JWST
+  const l2OffsetAu = 0.01012;
+  const haloPhase = ((dDays % 180) / 180) * TWO_PI + (2 * Math.PI) / 3;
+  const haloTangentialAu = 0.0029 * Math.cos(haloPhase);
+  const haloZAu = -0.0021 * Math.sin(haloPhase);
+
+  const horiz = Math.hypot(ux, uy) || 1;
+  const tx = -uy / horiz;
+  const ty = ux / horiz;
+
+  return {
+    pos: {
+      x: earthPos.x + ux * l2OffsetAu + tx * haloTangentialAu,
+      y: earthPos.y + uy * l2OffsetAu + ty * haloTangentialAu,
+      z: earthPos.z + uz * l2OffsetAu + haloZAu,
+    },
+    speedKms: earthSpeedKms,
+  };
+}
+
+/**
+ * Converts J2000 Equatorial Right Ascension & Declination (degrees) into a J2000 Ecliptic
+ * Cartesian unit vector using the exact J2000 mean obliquity (23.43928 deg).
+ */
+export function equatorialJ2000ToEclipticUnit(raDeg: number, decDeg: number): EclipticUnitVector {
+  const raRad = raDeg * DEG2RAD;
+  const decRad = decDeg * DEG2RAD;
+  const epsRad = J2000_OBLIQUITY_DEG * DEG2RAD;
+
+  const cosDec = Math.cos(decRad);
+  const xEq = cosDec * Math.cos(raRad);
+  const yEq = cosDec * Math.sin(raRad);
+  const zEq = Math.sin(decRad);
+
+  const cosEps = Math.cos(epsRad);
+  const sinEps = Math.sin(epsRad);
+  const xEcl = xEq;
+  const yEcl = yEq * cosEps + zEq * sinEps;
+  const zEcl = -yEq * sinEps + zEq * cosEps;
+  const norm = Math.hypot(xEcl, yEcl, zEcl) || 1;
+
+  return {
+    x: Number((xEcl / norm).toFixed(8)),
+    y: Number((yEcl / norm).toFixed(8)),
+    z: Number((zEcl / norm).toFixed(8)),
+  };
+}
+
+/**
+ * Historic AGU Dec 7, 2026 Nancy Grace Roman Space Telescope First-Light Deep-Sky Targets
+ * projected at exact J2000 (RA, Dec) equatorial coordinates and J2000 ecliptic unit vectors.
+ */
+export const ROMAN_FIRST_LIGHT_TARGETS: readonly DeepSkyTarget[] = [
+  {
+    id: "carina-nebula",
+    name: "Carina Nebula",
+    raDeg: 161.265,
+    decDeg: -59.867,
+    unitDirEcliptic: equatorialJ2000ToEclipticUnit(161.265, -59.867),
+    constellation: "Carina",
+    distanceLabel: "~8,500 light-years",
+    releaseDate: "2026-12-07",
+    summary:
+      "1-billion-pixel wide-field infrared mosaic of the Carina Nebula's cosmic cliffs and star-forming pillars captured by Roman's Wide Field Instrument.",
+    nasaGalleryUrl: "https://science.nasa.gov/mission/roman-space-telescope/",
+  },
+  {
+    id: "galactic-center",
+    name: "Milky Way Galactic Center (Sgr A*)",
+    raDeg: 266.417,
+    decDeg: -29.008,
+    unitDirEcliptic: equatorialJ2000ToEclipticUnit(266.417, -29.008),
+    constellation: "Sagittarius",
+    distanceLabel: "~26,670 light-years",
+    releaseDate: "2026-12-07",
+    summary:
+      "Deep wide-field infrared survey resolving ~300 million stars across the Milky Way's central bulge surrounding supermassive black hole Sagittarius A*.",
+    nasaGalleryUrl: "https://science.nasa.gov/mission/roman-space-telescope/",
+  },
+  {
+    id: "lmc-core",
+    name: "Large Magellanic Cloud Core",
+    raDeg: 80.894,
+    decDeg: -69.756,
+    unitDirEcliptic: equatorialJ2000ToEclipticUnit(80.894, -69.756),
+    constellation: "Dorado / Mensa",
+    distanceLabel: "~163,000 light-years",
+    releaseDate: "2026-12-07",
+    summary:
+      "Dense wide-field stellar survey of our galactic neighbor near Roman's South Ecliptic Pole continuous viewing zone.",
+    nasaGalleryUrl: "https://science.nasa.gov/mission/roman-space-telescope/",
+  },
+  {
+    id: "abell-3128",
+    name: "Galaxy Cluster Abell 3128",
+    raDeg: 52.46,
+    decDeg: -52.548,
+    unitDirEcliptic: equatorialJ2000ToEclipticUnit(52.46, -52.548),
+    constellation: "Horologium",
+    distanceLabel: "~820 million light-years",
+    releaseDate: "2026-12-07",
+    summary:
+      "Deep-field infrared view revealing hundreds of thousands of galaxies, dark matter distribution, and gravitational lensing arcs in Abell 3128.",
+    nasaGalleryUrl: "https://science.nasa.gov/mission/roman-space-telescope/",
+  },
+];
+
 function evalEscapeSpacecraft(spec: EscapeSpacecraftSpec, jd: number): {
   readonly pos: Vec3;
   readonly speedKms: number;
@@ -1114,8 +1263,8 @@ export function computeEarthHeliocentricAu(atUtc: Date = new Date()): OrbitPathP
 }
 
 /**
- * Computes live 3D J2000 heliocentric + parent-relative ephemeris states for all 25 Solar System bodies
- * (Sun, 8 planets, Ceres, Pluto, 9 moons, and 5 deep-space spacecraft) at the supplied UTC instant.
+ * Computes live 3D J2000 heliocentric + parent-relative ephemeris states for all 26 Solar System bodies
+ * (Sun, 8 planets, Ceres, Pluto, 9 moons, and 6 deep-space spacecraft including JWST & Roman at L2) at the supplied UTC instant.
  */
 export function computeSolarSystemSnapshot(atUtc: Date = new Date()): readonly SolarBodyState[] {
   const jd = dateToJd(atUtc);
@@ -1163,10 +1312,14 @@ export function computeSolarSystemSnapshot(atUtc: Date = new Date()): readonly S
     computedSpeed.set(spec.id, moonEval.speedKms);
   }
 
-  // 5. JWST at Sun-Earth L2
+  // 5. JWST & Nancy Grace Roman Space Telescope at Sun-Earth L2
   const jwst = evalJwstHeliocentric(earthPos, earthSpeed, dDays);
   computedPos.set("jwst", jwst.pos);
   computedSpeed.set("jwst", jwst.speedKms);
+
+  const roman = evalRomanHeliocentric(earthPos, earthSpeed, dDays);
+  computedPos.set("roman", roman.pos);
+  computedSpeed.set("roman", roman.speedKms);
 
   // 6. Hyperbolic escape spacecraft (Voyager 1, Voyager 2, New Horizons)
   for (const spec of Object.values(ESCAPE_SPACECRAFT)) {
@@ -1315,11 +1468,12 @@ export function sampleBodyOrbitPath(
     return points;
   }
 
-  if (bodyId === "jwst") {
+  if (bodyId === "jwst" || bodyId === "roman") {
+    const l2OffsetAu = bodyId === "roman" ? 0.01012 : 0.01003;
     const earthPath = sampleBodyOrbitPath("earth", atUtc, segCount);
     return earthPath.map((pt) => {
       const r = Math.hypot(pt.xAu, pt.yAu, pt.zAu);
-      const scale = r > 0 ? (r + 0.01003) / r : 1.01003;
+      const scale = r > 0 ? (r + l2OffsetAu) / r : 1 + l2OffsetAu;
       return { xAu: pt.xAu * scale, yAu: pt.yAu * scale, zAu: pt.zAu * scale };
     });
   }

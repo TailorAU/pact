@@ -295,6 +295,74 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         }),
       );
     }
+    if (parsedUrl.hostname === "celestrak.org") {
+      if (parsedUrl.searchParams.get("GROUP") === "stations") {
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify([
+            {
+              OBJECT_NAME: "ISS (ZARYA)",
+              NORAD_CAT_ID: 25544,
+              EPOCH: "2026-12-04T03:00:00.000000",
+              MEAN_MOTION: 15.4958,
+              ECCENTRICITY: 0.00052,
+              INCLINATION: 51.64,
+              RA_OF_ASC_NODE: 112.4,
+              ARG_OF_PERICENTER: 68.2,
+              MEAN_ANOMALY: 292.1,
+              MEAN_MOTION_DOT: 0.00012,
+              BSTAR: 0.00021,
+            },
+            {
+              OBJECT_NAME: "CSS (TIANHE)",
+              NORAD_CAT_ID: 48274,
+              EPOCH: "2026-12-04T03:00:00.000000",
+              MEAN_MOTION: 15.5882,
+              ECCENTRICITY: 0.00064,
+              INCLINATION: 41.47,
+              RA_OF_ASC_NODE: 245.6,
+              ARG_OF_PERICENTER: 132.0,
+              MEAN_ANOMALY: 44.8,
+              MEAN_MOTION_DOT: 0.00014,
+              BSTAR: 0.00024,
+            },
+          ]),
+        );
+      }
+      if (parsedUrl.searchParams.get("GROUP") === "weather") {
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify([
+            {
+              OBJECT_NAME: "NOAA 20",
+              NORAD_CAT_ID: 43013,
+              EPOCH: "2026-12-04T03:00:00.000000",
+              MEAN_MOTION: 14.1956,
+              ECCENTRICITY: 0.00014,
+              INCLINATION: 98.74,
+              RA_OF_ASC_NODE: 282.1,
+              ARG_OF_PERICENTER: 89.3,
+              MEAN_ANOMALY: 270.8,
+              MEAN_MOTION_DOT: 0.000001,
+              BSTAR: 0.00003,
+            },
+            {
+              OBJECT_NAME: "HIMAWARI-9",
+              NORAD_CAT_ID: 41836,
+              EPOCH: "2026-12-04T03:00:00.000000",
+              MEAN_MOTION: 1.0027245,
+              ECCENTRICITY: 0.00011,
+              INCLINATION: 0.0154,
+              RA_OF_ASC_NODE: 71.8378,
+              ARG_OF_PERICENTER: 218.2829,
+              MEAN_ANOMALY: 166.4079,
+              MEAN_MOTION_DOT: 0,
+              BSTAR: 0,
+            },
+          ]),
+        );
+      }
+    }
     if (parsedUrl.hostname === "services.swpc.noaa.gov") {
       if (parsedUrl.pathname.endsWith("noaa-planetary-k-index.json")) {
         return makeStreamingMockResponse(
@@ -379,8 +447,14 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         assert.equal(eonetPoly?.["timestamp"], null);
         assert.equal(usgsBadTime?.["timestamp"], null);
       } else if (feed === "satellites") {
-        assert.equal(body.mode, "reference");
+        assert.equal(body.mode, "live");
+        assert.equal(body.source, "celestrak-gp");
         assert.equal(body.items.length, 4);
+        const iss = body.items.find((i) => i["noradId"] === 25544);
+        assert.ok(iss && typeof iss["altitudeKm"] === "number" && iss["altitudeKm"] > 380 && iss["altitudeKm"] < 460);
+        assert.equal(iss["altKm"], iss["altitudeKm"]);
+        assert.ok(typeof iss["velocityKms"] === "number" && iss["velocityKms"] > 7.4 && iss["velocityKms"] < 7.9);
+        assert.ok(Array.isArray(iss["orbitTrack"]) && iss["orbitTrack"].length >= 9);
       } else if (feed === "maritime") {
         assert.equal(body.mode, "reference");
         assert.equal(body.items.length, 0);
@@ -398,7 +472,7 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
       } else if (feed === "solar") {
         assert.equal(body.mode, "live");
         assert.equal(body.source, "noaa-swpc");
-        assert.equal(body.items.length, 26);
+        assert.equal(body.items.length, 27);
         const weather = body.items[0]!;
         assert.equal(weather["kind"], "space-weather");
         assert.equal(weather["kpIndex"], 3.33);
@@ -407,8 +481,12 @@ test("M7 live telemetry handlers execute streaming ADS-B race, 16-digit NEMWEB P
         assert.equal(weather["xrayClass"], "C2.4");
         assert.equal(weather["stormScale"], "G0 (Quiet)");
         assert.equal(weather["rScale"], "R0");
+        const roman = body.items.find((i) => i["id"] === "roman");
+        assert.ok(roman && typeof roman["heliocentricAu"] === "number" && roman["heliocentricAu"] > 0.99 && roman["heliocentricAu"] < 1.035);
         const voyager1 = body.items.find((i) => i["id"] === "voyager-1");
         assert.ok(voyager1 && typeof voyager1["heliocentricAu"] === "number" && voyager1["heliocentricAu"] > 155);
+        const deepSky = (body as { deepSkyTargets?: readonly { id: string }[] }).deepSkyTargets;
+        assert.ok(Array.isArray(deepSky) && deepSky.length === 4);
       }
     }
 
@@ -554,15 +632,18 @@ test("M7 regressions: single-flight client disconnect isolation, stalled stream 
   const negNowHandlers = createLiveTelemetryHandlers({
     timeoutMs: 0.5,
     now: () => -120_000,
+    fetchImpl: async () => makeStreamingMockResponse(503, "offline"),
   });
   const negSats = await negNowHandlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
-  assert.equal(negSats.items.length, 4);
+  assert.equal(negSats.mode, "reference");
+  assert.ok(negSats.items.length >= 4);
   for (const item of negSats.items as { lat: number; lon: number; track: readonly { lat: number; lon: number }[] }[]) {
     assert.ok(item.track.some((pt) => pt.lat === item.lat && pt.lon === item.lon));
   }
 
   const nanNowHandlers = createLiveTelemetryHandlers({
     now: () => Number.NaN,
+    fetchImpl: async () => makeStreamingMockResponse(503, "offline"),
   });
   const nanSats = await nanNowHandlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
   assert.equal(nanSats.mode, "reference");
@@ -649,7 +730,8 @@ test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preser
   assert.equal(partialRes.mode, "degraded");
   assert.equal(partialRes.source, "noaa-swpc-partial");
   assert.equal(partialRes.staleReason, "noaa_swpc_xrays_unavailable");
-  assert.equal(partialRes.items.length, 26);
+  assert.equal(partialRes.items.length, 27);
+  assert.equal(partialRes.deepSkyTargets?.length, 4);
   const partialWeather = partialRes.items[0] as Record<string, unknown>;
   assert.equal(partialWeather["kpIndex"], 5.67);
   assert.equal(partialWeather["stormScale"], "G1 (Minor)");
@@ -662,9 +744,10 @@ test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preser
   assert.equal(Boolean(validateEnvelope(staleRes)), true);
   assert.equal(staleRes.mode, "degraded");
   assert.equal(staleRes.fetchedAt, originalFetchedAt);
-  assert.equal(staleRes.items.length, 26);
+  assert.equal(staleRes.items.length, 27);
+  assert.equal(staleRes.deepSkyTargets?.length, 4);
 
-  // 4. Cold total outage (no cache) -> reference mode with quiet-sun fallback + 25 live J2000 bodies
+  // 4. Cold total outage (no cache) -> reference mode with quiet-sun fallback + 26 live J2000 bodies
   const coldFailHandlers = createLiveTelemetryHandlers({
     now: () => nowMs,
     timeoutMs: 1_000,
@@ -674,7 +757,8 @@ test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preser
   assert.equal(Boolean(validateEnvelope(refRes)), true);
   assert.equal(refRes.mode, "reference");
   assert.equal(refRes.source, "pact-globe-solar-reference");
-  assert.equal(refRes.items.length, 26);
+  assert.equal(refRes.items.length, 27);
+  assert.equal(refRes.deepSkyTargets?.length, 4);
   const refWeather = refRes.items[0] as Record<string, unknown>;
   assert.equal(refWeather["kind"], "space-weather");
   assert.equal(refWeather["mode"], "reference");
@@ -690,7 +774,8 @@ test("Solar feed: NOAA SWPC live, partial outage degradation, stale-grace preser
   const hungSolar = await hangingSolarHandlers.solar(new URL("http://127.0.0.1/api/globe/solar"));
   const elapsed = Date.now() - t0;
   assert.equal(hungSolar.mode, "reference");
-  assert.equal(hungSolar.items.length, 26);
+  assert.equal(hungSolar.items.length, 27);
+  assert.equal(hungSolar.deepSkyTargets?.length, 4);
   assert.ok(elapsed < 3_200, `Expected <= 2500ms solar weather timeout (with jitter margin), took ${elapsed}ms`);
 });
 
@@ -999,4 +1084,102 @@ test("QLD live telemetry handlers: TransLink GTFS-RT, DESI Air Quality, QFD/BOM 
   assert.equal(refPlan.mode, "reference");
   assert.equal(refPlan.staleReason, "spatial_qld_unavailable");
   assert.equal(refPlan.items.length, 0);
+});
+
+test("Satellites live SGP4 cache (per-request motion, TLE-API fallback, stale-grace) and same-origin radar tile proxy", async () => {
+  let nowMs = Date.UTC(2026, 11, 11, 4, 0, 0);
+  let failUpstreams = false;
+  let tleFetchCount = 0;
+  let tileFetchCount = 0;
+  const fakePng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=",
+    "base64",
+  );
+
+  const handlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 1_500,
+    fetchImpl: async (input) => {
+      const u = new URL(input);
+      if (failUpstreams) {
+        return makeStreamingMockResponse(503, "outage");
+      }
+      if (u.hostname === "celestrak.org") {
+        return makeStreamingMockResponse(503, "celestrak rate limited");
+      }
+      if (u.hostname === "tle.ivanstanojevic.me") {
+        tleFetchCount += 1;
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify({
+            member: [
+              {
+                name: "ISS [Segment 60]",
+                line1: "1 25544U 98067A   26343.84114907  .00007229  00000+0  13536-3 0  9995",
+                line2: "2 25544  51.6316 174.1221 0004621  85.1204 275.0211 15.49761234485123",
+              },
+            ],
+          }),
+        );
+      }
+      if (u.hostname === "tilecache.rainviewer.com") {
+        tileFetchCount += 1;
+        return makeStreamingMockResponse(200, fakePng);
+      }
+      return makeStreamingMockResponse(404, "not found");
+    },
+  });
+
+  // 1. TLE-API live fallback when CelesTrak is 503
+  const sat1 = await handlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
+  assert.equal(sat1.mode, "live");
+  assert.equal(sat1.source, "tle-api-gp");
+  assert.equal(sat1.items.length, 1);
+  const iss1 = sat1.items[0] as { lat: number; lon: number; name: string };
+  assert.equal(iss1.name, "ISS (ZARYA)");
+  const initialFetchCount = tleFetchCount;
+
+  // 2. 10 seconds later: cache hit (zero new upstream fetch) BUT live SGP4 position advances!
+  nowMs += 10_000;
+  const sat2 = await handlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
+  assert.equal(tleFetchCount, initialFetchCount, "30-min TLE cache must avoid refetching within TTL");
+  const iss2 = sat2.items[0] as { lat: number; lon: number };
+  assert.ok(iss2.lat !== iss1.lat || iss2.lon !== iss1.lon, "Per-request SGP4 propagation must advance position every second");
+
+  // 3. Past 30-min TTL during total outage -> serves stale-grace degraded with live propagation
+  nowMs += 31 * 60_000;
+  failUpstreams = true;
+  const sat3 = await handlers.satellites(new URL("http://127.0.0.1/api/globe/satellites"));
+  assert.equal(sat3.mode, "degraded");
+  assert.equal(sat3.items.length, 1);
+
+  // 4. Same-origin RainViewer radar tile proxy via HTTP server (0 new CSP origins!)
+  failUpstreams = false;
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG, telemetryHandlers: handlers });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    const okTile = await fetch(`${base}/api/globe/weather/tile/2/3/2.png?path=%2Fv2%2Fradar%2F1764820800`);
+    assert.equal(okTile.status, 200);
+    assert.equal(okTile.headers.get("content-type"), "image/png");
+    assert.equal(okTile.headers.get("access-control-allow-origin"), "*");
+    const buf = Buffer.from(await okTile.arrayBuffer());
+    assert.equal(buf[0], 0x89);
+    assert.equal(buf[1], 0x50);
+    assert.equal(tileFetchCount, 1);
+
+    // Second request served from radar tile cache
+    const cachedTile = await fetch(`${base}/api/globe/weather/tile/2/3/2.png?path=%2Fv2%2Fradar%2F1764820800`);
+    assert.equal(cachedTile.status, 200);
+    assert.equal(tileFetchCount, 1);
+
+    // Invalid path / out-of-range tile coords rejected with 400; POST rejected with 405
+    assert.equal((await fetch(`${base}/api/globe/weather/tile/2/99/2.png?path=%2Fv2%2Fradar%2F123`)).status, 400);
+    assert.equal((await fetch(`${base}/api/globe/weather/tile/2/1/1.png?path=%2Fetc%2Fpasswd`)).status, 400);
+    assert.equal((await fetch(`${base}/api/globe/weather/tile/2/1/1.png?path=%2Fv2%2Fradar%2F123`, { method: "POST" })).status, 405);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
 });

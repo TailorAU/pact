@@ -451,6 +451,14 @@ class _RawWsClient:
             raise AssertionError(f"Expected text frame (0x1), got opcode 0x{opcode:x} payload={payload!r}")
         return json.loads(payload.decode("utf-8"))
 
+    async def send_close(self, code: int = 1000, reason: str = "") -> None:
+        payload = struct.pack("!H", code) + reason.encode("utf-8")[:123]
+        mask = os.urandom(4)
+        header = bytearray([0x88, 0x80 | len(payload)])
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.writer.write(bytes(header) + mask + masked)
+        await self.writer.drain()
+
     async def close(self) -> None:
         try:
             self.writer.close()
@@ -671,6 +679,45 @@ class LiveWebSocketBridgeTests(unittest.IsolatedAsyncioTestCase):
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
+
+    async def test_client_initiated_close_echoes_exactly_one_close_frame(self) -> None:
+        """PGB-008: client-initiated WS Close MUST elicit exactly one RFC 6455 Close frame before EOF."""
+        ctrl = TeleopSafetyController(
+            TeleopBridgeConfig(
+                robot_id="unitree-h1",
+                mode="sandbox",
+                allowed_origins=("http://127.0.0.1:8080",),
+            )
+        )
+        srv = TeleopWebSocketServer("127.0.0.1", 0, ctrl)
+        await srv.start()
+        try:
+            client = await _RawWsClient.connect("127.0.0.1", srv.port, origin="http://127.0.0.1:8080")
+            try:
+                init_state = await client.recv_json()
+                self.assertEqual(init_state["reason"], "connected")
+
+                await client.send_close(1000, "client done")
+
+                frames: list[tuple[int, bytes]] = []
+                while True:
+                    try:
+                        frames.append(await client.recv_frame(timeout=1.0))
+                    except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                        break
+
+                close_frames = [frame for frame in frames if frame[0] == 0x8]
+                self.assertEqual(len(close_frames), 1, f"Expected exactly 1 Close frame, got {frames!r}")
+                self.assertEqual(len(frames), 1, f"Expected no extra frames after Close, got {frames!r}")
+                close_code = struct.unpack("!H", close_frames[0][1][:2])[0]
+                self.assertEqual(close_code, 1000)
+
+                trailing = await asyncio.wait_for(client.reader.read(), timeout=1.0)
+                self.assertEqual(trailing, b"")
+            finally:
+                await client.close()
+        finally:
+            await srv.stop()
 
 
 if __name__ == "__main__":

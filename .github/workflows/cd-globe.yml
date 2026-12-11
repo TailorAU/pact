@@ -85,20 +85,35 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Build and push immutable container image in ACR
+      - name: Build and push immutable container image to ACR
         if: steps.cfg.outputs.configured == 'true'
         env:
           AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
           AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
         run: |
           set -euo pipefail
           IMAGE_TAG="cd-${GITHUB_SHA:0:7}"
+          LOGIN_SERVER="${AZURE_ACR_NAME}.azurecr.io"
+          IMAGE_REF="${LOGIN_SERVER}/${AZURE_CONTAINER_APP}:${IMAGE_TAG}"
           echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          az acr build \
-            --registry "$AZURE_ACR_NAME" \
-            --image "${AZURE_CONTAINER_APP}:${IMAGE_TAG}" \
-            --file globe/Dockerfile \
-            .
+
+          # Least-privilege ACR data-plane OAuth2 token exchange (works with AcrPush alone; zero ARM registries/read needed)
+          ARM_TOKEN=$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)
+          echo "::add-mask::${ARM_TOKEN}"
+          ACR_REFRESH_TOKEN=$(curl -fsS -X POST \
+            "https://${LOGIN_SERVER}/oauth2/exchange" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=access_token" \
+            --data-urlencode "service=${LOGIN_SERVER}" \
+            --data-urlencode "tenant=${AZURE_TENANT_ID}" \
+            --data-urlencode "access_token=${ARM_TOKEN}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['refresh_token'])")
+          echo "::add-mask::${ACR_REFRESH_TOKEN}"
+          printf '%s' "$ACR_REFRESH_TOKEN" | docker login "$LOGIN_SERVER" --username 00000000-0000-0000-0000-000000000000 --password-stdin
+
+          docker build --file globe/Dockerfile --tag "$IMAGE_REF" .
+          docker push "$IMAGE_REF"
 
       - name: Update Container App revision preserving existing env vars
         if: steps.cfg.outputs.configured == 'true'

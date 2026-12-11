@@ -17,6 +17,10 @@ import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 const REPO_ROOT = path.resolve(GLOBE_PACKAGE_ROOT, "..");
 const PROOFS_DIR = path.join(GLOBE_PACKAGE_ROOT, "proofs");
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function walkLeanFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -140,7 +144,7 @@ test("Every manifest theorem has exact 1:1 parity with Challenge.lean, Proof.lea
       const challengeCode = stripLeanComments(fs.readFileSync(challengeFullPath, "utf8"));
 
       // Challenge.lean declares `def <specName> : Prop :=`
-      const specDeclRe = new RegExp(`\\bdef\\s+${entry.challengeSpecName}\\s*:\\s*Prop\\b`);
+      const specDeclRe = new RegExp(`\\bdef\\s+${escapeRegExp(entry.challengeSpecName)}\\s*:\\s*Prop\\b`);
       assert.equal(
         specDeclRe.test(challengeCode),
         true,
@@ -148,14 +152,16 @@ test("Every manifest theorem has exact 1:1 parity with Challenge.lean, Proof.lea
       );
 
       // Proof.lean binds `theorem <theoremName> : <specName> :=`
-      const proofBindRe = new RegExp(`\\btheorem\\s+${entry.theoremName}\\s*:\\s*${entry.challengeSpecName}\\b`);
+      const proofBindRe = new RegExp(
+        `\\btheorem\\s+${escapeRegExp(entry.theoremName)}\\s*:\\s*${escapeRegExp(entry.challengeSpecName)}\\b`,
+      );
       assert.equal(
         proofBindRe.test(proofCode),
         true,
         `Missing Proof binding 'theorem ${entry.theoremName} : ${entry.challengeSpecName}' in ${entry.leanFilePath}`,
       );
     } else {
-      const thmRe = new RegExp(`\\btheorem\\s+${entry.theoremName}\\b`);
+      const thmRe = new RegExp(`\\btheorem\\s+${escapeRegExp(entry.theoremName)}\\b`);
       assert.equal(
         thmRe.test(proofCode),
         true,
@@ -165,7 +171,7 @@ test("Every manifest theorem has exact 1:1 parity with Challenge.lean, Proof.lea
 
     // Audit.lean must run `#print axioms <module>.<theoremName>`
     const fullLeanSymbol = `${entry.module}.${entry.theoremName}`;
-    const auditLineRe = new RegExp(`#print\\s+axioms\\s+${fullLeanSymbol.replace(/\./g, "\\.")}\\b`);
+    const auditLineRe = new RegExp(`#print\\s+axioms\\s+${escapeRegExp(fullLeanSymbol)}\\b`);
     assert.equal(
       auditLineRe.test(auditCode),
       true,

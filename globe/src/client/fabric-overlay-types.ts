@@ -224,6 +224,7 @@ export interface PactGlobeConfig {
   readonly initialView?: PactGlobeInitialView;
   readonly basemap?: PactGlobeBasemap;
   readonly showHud?: boolean;
+  readonly trueScale?: boolean;
   readonly publicFeeds?: PublicFeedsConfig;
   readonly terrainDem?: TerrainDemConfig | null;
   readonly customRasterLayers?: readonly CustomRasterLayerSpec[];
@@ -253,6 +254,8 @@ export interface PactGlobeHandle {
   setTimelineTime(isoDate: string): void;
   flyTo(target: PactGlobeFlyToTarget): void;
   setBasemap(basemap: PactGlobeBasemap): void;
+  setTrueScale(enabled: boolean): void;
+  isTrueScale(): boolean;
   setSubsolarSpotlight(enabled: boolean): void;
   getSubsolarPoint(): SubsolarPointState | null;
   setSubsolarPaintEnabled(enabled: boolean): void;

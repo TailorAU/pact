@@ -455,3 +455,89 @@ test("Photorealism Pass 2: NASA VIIRS Black Marble tiles, true-scale distant pla
   }
   assert.ok(Math.abs(ringMaxLat - 81.8) < 0.25, `Expected orbital inclination ~81.8 deg, got ${ringMaxLat}`);
 });
+
+test("True 1:1 Physical Scale: zero angular inflation across Sun, planets, moons, dwarfs, and spacecraft while preserving default Orrery mode", () => {
+  const bodies = [
+    "sun",
+    "mercury",
+    "venus",
+    "earth",
+    "moon",
+    "mars",
+    "phobos",
+    "deimos",
+    "ceres",
+    "jupiter",
+    "io",
+    "europa",
+    "ganymede",
+    "callisto",
+    "saturn",
+    "enceladus",
+    "titan",
+    "uranus",
+    "neptune",
+    "pluto",
+    "jwst",
+    "roman",
+    "parker",
+    "voyager-1",
+    "voyager-2",
+    "new-horizons",
+  ] as const;
+
+  for (const id of bodies) {
+    const physR = getBodyPhysicalRadiusKm(id);
+    // True 1:1 Scale returns EXACT 1.000x physical radius at arbitrary deep-space distances (1e9 km / 2e9 km)
+    assert.equal(
+      computeAdaptiveBodyRadiusKm(id, physR, 1e9, false, 2e9, true),
+      physR,
+      `${id} must remain strictly 1.000x physical radius when trueScale=true (unfocused)`,
+    );
+    assert.equal(
+      computeAdaptiveBodyRadiusKm(id, physR, 1e9, true, 2e9, true),
+      physR,
+      `${id} must remain strictly 1.000x physical radius when trueScale=true (focused)`,
+    );
+  }
+
+  // Custom ISS / spacecraft physical radius (0.055 km) also stays uninflated in trueScale=true
+  assert.equal(computeAdaptiveBodyRadiusKm("iss", 0.055, 1e9, false, 2e9, true), 0.055);
+  assert.equal(
+    computeAdaptiveBodyRadiusKm("iss", getBodyPhysicalRadiusKm("iss"), 1e9, false, 2e9, true),
+    getBodyPhysicalRadiusKm("iss"),
+  );
+
+  // Default Visual/Orrery mode (trueScale omitted or false) is 100% preserved
+  for (const id of ["sun", "earth", "moon", "mars", "saturn", "jupiter", "pluto"] as const) {
+    const physR = getBodyPhysicalRadiusKm(id);
+    const defaultVal = computeAdaptiveBodyRadiusKm(id, physR, 1e9, false, 2e9);
+    const explicitFalseVal = computeAdaptiveBodyRadiusKm(id, physR, 1e9, false, 2e9, false);
+    assert.equal(defaultVal, explicitFalseVal, `${id} default trueScale must match explicit false`);
+    assert.ok(defaultVal > physR, `${id} should retain Orrery angular boost at 1e9 km when trueScale=false`);
+  }
+
+  // Verify exact physical J2000 parent-relative moon distances (zero minimum-separation push)
+  const snap = computeSolarSystemSnapshot(new Date("2026-12-13T12:00:00Z"));
+  const earth = snap.find((b) => b.id === "earth")!;
+  const moon = snap.find((b) => b.id === "moon")!;
+  assert.ok(moon.parentRelXAu !== null && moon.parentRelYAu !== null && moon.parentRelZAu !== null);
+  const earthMoonDistKm = Math.hypot(moon.parentRelXAu, moon.parentRelYAu, moon.parentRelZAu) * AU_KM;
+  assert.ok(
+    earthMoonDistKm > 356_000 && earthMoonDistKm < 407_000,
+    `Expected exact physical Earth-Moon distance (356k..407k km), got ${earthMoonDistKm}`,
+  );
+  const earthRadiusRatio = earthMoonDistKm / getBodyPhysicalRadiusKm("earth");
+  assert.ok(
+    earthRadiusRatio > 55 && earthRadiusRatio < 64,
+    `Expected ~60.3 Earth radii Earth-Moon separation, got ${earthRadiusRatio}`,
+  );
+  // Heliocentric position matches earth + parentRel to sub-meter accuracy
+  const moonHelioDiffKm =
+    Math.hypot(
+      moon.xAu - (earth.xAu + moon.parentRelXAu),
+      moon.yAu - (earth.yAu + moon.parentRelYAu),
+      moon.zAu - (earth.zAu + moon.parentRelZAu),
+    ) * AU_KM;
+  assert.ok(moonHelioDiffKm < 1e-3, `Expected exact parent-relative lunar offset, diff=${moonHelioDiffKm} km`);
+});

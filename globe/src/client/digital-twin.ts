@@ -875,6 +875,7 @@ export interface DigitalTwinTelemetryState {
   readonly subsolarPaintEnabled: boolean;
   readonly subsolarTrailCount: number;
   readonly subsolarTrailIsYearSweep: boolean;
+  readonly trueScale: boolean;
 }
 
 export interface DigitalTwinCallbacks {
@@ -908,6 +909,8 @@ export interface DigitalTwinController {
   setUtcImageryDate(dateStr: string): void;
   setShowOrbits(visible: boolean): void;
   getShowOrbits(): boolean;
+  setTrueScale(enabled: boolean): void;
+  isTrueScale(): boolean;
   setShowDeepSky(visible: boolean): void;
   getShowDeepSky(): boolean;
   setDeepSkyTargets(targets: readonly DeepSkyTargetItem[], visible?: boolean): void;
@@ -2728,7 +2731,9 @@ export function createDigitalTwinRenderer(
   let playing = true;
   let timeWarpMultiplier = 1;
   let showOrbits = true;
+  let trueScale = false;
   let showDeepSky = true;
+  hostContainer.dataset["trueScale"] = "off";
   let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let basemapMode: BasemapMode = "satellite";
   let utcImageryDate = "";
@@ -4409,7 +4414,7 @@ export function createDigitalTwinRenderer(
     g.useProgram(res.cloudProg);
     g.uniformMatrix4fv(g.getUniformLocation(res.cloudProg, "uViewProj"), false, vp);
     g.uniform3f(g.getUniformLocation(res.cloudProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
-    g.uniform1f(g.getUniformLocation(res.cloudProg, "uCloudRadiusKm"), radiusKm * 1.003);
+    g.uniform1f(g.getUniformLocation(res.cloudProg, "uCloudRadiusKm"), radiusKm * (trueScale ? 1.0018 : 1.003));
     g.uniform3f(g.getUniformLocation(res.cloudProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
     g.uniform3f(g.getUniformLocation(res.cloudProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
     g.uniform3f(g.getUniformLocation(res.cloudProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
@@ -4469,7 +4474,8 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uCenterRtc"), sunRtc.x, sunRtc.y, sunRtc.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uRight"), frame.right.x, frame.right.y, frame.right.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uUp"), frame.up.x, frame.up.y, frame.up.z);
-    g.uniform1f(g.getUniformLocation(res.coronaProg, "uSizeKm"), sunVisualRadiusKm * (4.8 + kpBoost));
+    const coronaMult = trueScale ? 2.2 + kpBoost * 0.4 : 4.8 + kpBoost;
+    g.uniform1f(g.getUniformLocation(res.coronaProg, "uSizeKm"), sunVisualRadiusKm * coronaMult);
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uPulse"), Math.sin(pulsePhase * 2.2));
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uTime"), pulsePhase);
     g.bindVertexArray(res.coronaVao);
@@ -4713,11 +4719,13 @@ export function createDigitalTwinRenderer(
         if (item.node) {
           posById.set(item.node.id, { lon: item.lon, lat: item.lat, z: zVal });
         }
-        const liftKm = radiusKm * (0.004 + zVal * 0.0045);
+        const liftKm = trueScale
+          ? radiusKm * (0.0012 + zVal * 0.0012)
+          : radiusKm * (0.004 + zVal * 0.0045);
         const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, item.lon, item.lat, liftKm);
         const rtc = vec3Sub(worldPt, frame.eyeKm);
         const rgb = hexToRgbFloat(item.node?.shaderColorHex ?? "#38bdf8");
-        const pxSize = Math.min(18, 9 + zVal * 1.8);
+        const pxSize = trueScale ? Math.min(11, 6 + zVal * 1.0) : Math.min(18, 9 + zVal * 1.8);
         pointVerts.push(rtc.x, rtc.y, rtc.z, rgb[0], rgb[1], rgb[2], 0.96, pxSize);
 
         // Register clickable pick when on front hemisphere
@@ -4756,11 +4764,14 @@ export function createDigitalTwinRenderer(
         const steps = 96;
         const arcVerts = new Float32Array((steps + 1) * 4);
         const chordDist = vec3Length(vec3Sub(ub, ua));
-        const maxLift = radiusKm * Math.min(0.14, 0.015 + chordDist * 0.065);
+        const maxLift = trueScale
+          ? radiusKm * Math.min(0.035, 0.004 + chordDist * 0.018)
+          : radiusKm * Math.min(0.14, 0.015 + chordDist * 0.065);
+        const baseLift = trueScale ? radiusKm * 0.0015 : radiusKm * 0.005;
         for (let i = 0; i <= steps; i += 1) {
           const t = i / steps;
           const interp = slerpUnitVec3(ua, ub, t);
-          const lift = Math.sin(Math.PI * t) * maxLift + radiusKm * 0.005;
+          const lift = Math.sin(Math.PI * t) * maxLift + baseLift;
           const w = vec3Add(bodyPosKm, vec3Scale(interp, radiusKm + lift));
           const rtc = vec3Sub(w, frame.eyeKm);
           arcVerts[i * 4] = rtc.x;
@@ -4790,10 +4801,10 @@ export function createDigitalTwinRenderer(
             radiusKm,
             fl.lon,
             fl.lat,
-            Math.max(12, fl.altitudeKm * 2.5),
+            trueScale ? Math.max(0.1, fl.altitudeKm) : Math.max(12, fl.altitudeKm * 2.5),
           );
           const rtc = vec3Sub(worldPt, frame.eyeKm);
-          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.22, 0.85, 1.0, 0.95, 7.5);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.22, 0.85, 1.0, 0.95, trueScale ? 4.5 : 7.5);
           const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
           const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
           if (vec3Dot(dirFromBody, camFromBody) > 0.12) {
@@ -4818,9 +4829,16 @@ export function createDigitalTwinRenderer(
 
       if (earthEventsVisible && earthEvents.length > 0) {
         for (const ev of earthEvents) {
-          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, ev.lon, ev.lat, radiusKm * 0.008);
+          const worldPt = surfaceLatLonToWorldKm(
+            bodyPosKm,
+            basis,
+            radiusKm,
+            ev.lon,
+            ev.lat,
+            radiusKm * (trueScale ? 0.0012 : 0.008),
+          );
           const rtc = vec3Sub(worldPt, frame.eyeKm);
-          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.98, 0.45, 0.09, 0.95, 11.5);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.98, 0.45, 0.09, 0.95, trueScale ? 7.5 : 11.5);
           const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
           const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
           if (vec3Dot(dirFromBody, camFromBody) > 0.1) {
@@ -4845,9 +4863,16 @@ export function createDigitalTwinRenderer(
 
       if (energyVisible && energyMarkers.length > 0) {
         for (const em of energyMarkers) {
-          const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, em.lon, em.lat, radiusKm * 0.01);
+          const worldPt = surfaceLatLonToWorldKm(
+            bodyPosKm,
+            basis,
+            radiusKm,
+            em.lon,
+            em.lat,
+            radiusKm * (trueScale ? 0.0015 : 0.01),
+          );
           const rtc = vec3Sub(worldPt, frame.eyeKm);
-          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.06, 0.73, 0.51, 0.98, 12.5);
+          pointVerts.push(rtc.x, rtc.y, rtc.z, 0.06, 0.73, 0.51, 0.98, trueScale ? 8.0 : 12.5);
           const dirFromBody = vec3Normalize(vec3Sub(worldPt, bodyPosKm));
           const camFromBody = vec3Normalize(vec3Sub(frame.eyeKm, bodyPosKm));
           if (vec3Dot(dirFromBody, camFromBody) > 0.1) {
@@ -4882,7 +4907,8 @@ export function createDigitalTwinRenderer(
           const style = getSatelliteVisualStyle(sat);
           const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, sat.lon, sat.lat, satAlt);
           const rtc = vec3Sub(worldPt, frame.eyeKm);
-          pointVerts.push(rtc.x, rtc.y, rtc.z, style.rgb[0], style.rgb[1], style.rgb[2], 0.98, style.sizePx);
+          const satSizePx = trueScale ? Math.max(4.5, style.sizePx * 0.48) : style.sizePx;
+          pointVerts.push(rtc.x, rtc.y, rtc.z, style.rgb[0], style.rgb[1], style.rgb[2], 0.98, satSizePx);
 
           // Render smooth 3D orbital trajectory arc at true 3D altitude
           if (sat.track.length >= 2) {
@@ -4956,7 +4982,7 @@ export function createDigitalTwinRenderer(
               pickedOut.push({
                 screenX: proj.x,
                 screenY: proj.y,
-                radiusPx: 15,
+                radiusPx: trueScale ? 11 : 15,
                 feature: {
                   kind: "satellite",
                   id: sat.id ?? `sat-${satIdx + 1}`,
@@ -5275,6 +5301,25 @@ export function createDigitalTwinRenderer(
       byId.set(b.id, b);
       worldPosById.set(b.id, { x: b.xAu * AU_KM, y: b.yAu * AU_KM, z: b.zAu * AU_KM });
     }
+    // Guarantee every moon uses exact unscaled parent-relative J2000 physical offset (zero radial push)
+    for (const b of latestSnapshot) {
+      if (
+        b.kind === "moon" &&
+        b.parentId &&
+        b.parentRelXAu !== null &&
+        b.parentRelYAu !== null &&
+        b.parentRelZAu !== null
+      ) {
+        const parentPos = worldPosById.get(b.parentId);
+        if (parentPos) {
+          worldPosById.set(b.id, {
+            x: parentPos.x + b.parentRelXAu * AU_KM,
+            y: parentPos.y + b.parentRelYAu * AU_KM,
+            z: parentPos.z + b.parentRelZAu * AU_KM,
+          });
+        }
+      }
+    }
     const earthPosKm = worldPosById.get("earth") ?? { x: AU_KM, y: 0, z: 0 };
     latestSubsolarPoint = computeSubsolarPoint(simDate, earthPosKm);
 
@@ -5386,10 +5431,12 @@ export function createDigitalTwinRenderer(
       gl.drawArrays(gl.POINTS, 0, starData.length / 7);
       gl.depthMask(true);
 
-      // 1b. Main Asteroid Belt (live Keplerian particles when zoomed out > 0.05 AU)
-      if (frame.distanceKm > 0.02 * AU_KM) {
+      // 1b. Main Asteroid Belt (live Keplerian particles when zoomed out > 0.02 AU; in 1:1 Scale only shown as subtle guide when Orbits is ON)
+      if (frame.distanceKm > 0.02 * AU_KM && (!trueScale || showOrbits)) {
         const daysSinceJ2000 = (simTimeMs - Date.UTC(2000, 0, 1, 12, 0, 0)) / 86_400_000;
         const astBuf = new Float32Array(asteroidSeeds.length * 8);
+        const astAlpha = trueScale ? 0.16 : 0.36;
+        const astSize = trueScale ? 1.2 : 1.6;
         let aOff = 0;
         for (const dot of asteroidSeeds) {
           const ang = dot.angle0 + dot.omegaRadPerDay * daysSinceJ2000;
@@ -5408,8 +5455,8 @@ export function createDigitalTwinRenderer(
           astBuf[aOff++] = 0.72;
           astBuf[aOff++] = 0.78;
           astBuf[aOff++] = 0.85;
-          astBuf[aOff++] = 0.36;
-          astBuf[aOff++] = 1.6;
+          astBuf[aOff++] = astAlpha;
+          astBuf[aOff++] = astSize;
         }
         drawPointsRtc(gl, res, vpDeep, astBuf);
       }
@@ -5479,9 +5526,9 @@ export function createDigitalTwinRenderer(
         }
       }
 
-      // 1d. Animated light-speed (c) telemetry beam from Earth -> Focused Body (when focus !== earth & not deep inside surface)
+      // 1d. Animated light-speed (c) telemetry beam from Earth -> Focused Body (hidden in pure naked-eye 1:1 Scale when Orbits is OFF)
       const focusState = byId.get(frame.focusBodyId);
-      if (focusState && focusState.id !== "earth" && frame.distanceKm > frame.focusRadiusKm * 4) {
+      if (focusState && focusState.id !== "earth" && frame.distanceKm > frame.focusRadiusKm * 4 && (!trueScale || showOrbits)) {
         const targetPos = worldPosById.get(focusState.id)!;
         const beamVerts = new Float32Array([
           earthPosKm.x - frame.eyeKm.x,
@@ -5498,7 +5545,7 @@ export function createDigitalTwinRenderer(
         const px = earthPosKm.x + (targetPos.x - earthPosKm.x) * pulseT - frame.eyeKm.x;
         const py = earthPosKm.y + (targetPos.y - earthPosKm.y) * pulseT - frame.eyeKm.y;
         const pz = earthPosKm.z + (targetPos.z - earthPosKm.z) * pulseT - frame.eyeKm.z;
-        drawPointsRtc(gl, res, vpDeep, new Float32Array([px, py, pz, 0.95, 0.98, 1.0, 0.98, 11.0]));
+        drawPointsRtc(gl, res, vpDeep, new Float32Array([px, py, pz, 0.95, 0.98, 1.0, 0.98, trueScale ? 4.5 : 11.0]));
       }
 
       // Determine near pass boundary: focused body & any body within nearFarKm render at high-precision Pass 2!
@@ -5513,8 +5560,75 @@ export function createDigitalTwinRenderer(
 
       const spacecraftPoints: number[] = [];
       const planetGlintPoints: number[] = [];
+      const farCrosshairSegs: number[] = [];
       const nearBodies: { readonly state: SolarBodyState; readonly meta: SolarBodyMetadata | null; readonly worldPos: Vec3d; readonly distToEyeKm: number }[] = [];
-      const fPxFrame = cssHeight / (2 * Math.tan(frame.fovYRad * 0.5));
+      const tanHalfYFrame = Math.tan(frame.fovYRad * 0.5);
+      const fPxFrame = cssHeight / (2 * tanHalfYFrame);
+
+      const pushTrueScaleSubpixelIndicator = (
+        state: SolarBodyState,
+        meta: SolarBodyMetadata | null,
+        rel: Vec3d,
+        distToEyeKm: number,
+        glintsOut: number[],
+        crosshairsOut: number[],
+      ): void => {
+        const isDistantMinorMoon =
+          state.kind === "moon" &&
+          state.id !== "moon" &&
+          state.id !== frame.focusBodyId &&
+          resolveVisualParentId(state) !== frame.focusBodyId &&
+          frame.distanceKm > 0.25 * AU_KM;
+        if (isDistantMinorMoon) {
+          return;
+        }
+        const isClosePlanetSky =
+          frame.focusBodyId !== "sun" &&
+          frame.distanceKm < 0.015 * AU_KM &&
+          state.id !== "sun" &&
+          state.id !== frame.focusBodyId &&
+          resolveVisualParentId(state) !== frame.focusBodyId &&
+          !(frame.focusBodyId === "moon" && state.id === "earth");
+
+        // Crisp <= 2 px real-star pinpoint glint (never inflates the 3D sphere!)
+        if (state.kind === "spacecraft") {
+          if (!showOrbits && state.id !== frame.focusBodyId) {
+            return;
+          }
+          const rgb = hexToRgbFloat(meta?.color ?? "#57d9ff");
+          glintsOut.push(rel.x, rel.y, rel.z, rgb[0], rgb[1], rgb[2], 0.9, 1.6);
+        } else if (state.id === "sun") {
+          glintsOut.push(rel.x, rel.y, rel.z, 1.0, 0.96, 0.82, 0.98, 2.0);
+        } else if (state.kind === "planet") {
+          const glintRgb = hexToRgbFloat(meta?.accentColor ?? meta?.color ?? "#f8fafc");
+          const glintPx =
+            state.id === "venus" || state.id === "jupiter" || state.id === "earth" || state.id === "saturn"
+              ? 2.0
+              : 1.7;
+          glintsOut.push(rel.x, rel.y, rel.z, glintRgb[0], glintRgb[1], glintRgb[2], 0.95, glintPx);
+        } else if (!isClosePlanetSky) {
+          const glintRgb = hexToRgbFloat(meta?.accentColor ?? meta?.color ?? "#e2e8f0");
+          glintsOut.push(rel.x, rel.y, rel.z, glintRgb[0], glintRgb[1], glintRgb[2], 0.88, 1.5);
+        }
+
+        // Subtle clickable crosshair when Orbits is ON (hidden cleanly when Orbits is OFF for pure naked-eye space realism)
+        if (showOrbits && !isClosePlanetSky) {
+          const worldPerPx = (2 * Math.max(1, distToEyeKm) * tanHalfYFrame) / Math.max(240, cssHeight);
+          const tickIn = worldPerPx * 4.5;
+          const tickOut = worldPerPx * 8.5;
+          const tickDirs: readonly Vec3d[] = [
+            frame.up,
+            vec3Scale(frame.up, -1),
+            frame.right,
+            vec3Scale(frame.right, -1),
+          ];
+          for (const td of tickDirs) {
+            const p0 = vec3Add(rel, vec3Scale(td, tickIn));
+            const p1 = vec3Add(rel, vec3Scale(td, tickOut));
+            crosshairsOut.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+          }
+        }
+      };
 
       // 1e. Render all distant Solar System bodies in Pass 1
       for (const state of latestSnapshot) {
@@ -5529,6 +5643,7 @@ export function createDigitalTwinRenderer(
           distToEyeKm,
           state.id === frame.focusBodyId,
           frame.distanceKm,
+          trueScale,
         );
 
         // Record clickable pick projection
@@ -5550,8 +5665,12 @@ export function createDigitalTwinRenderer(
             (state.id === "jwst" || state.id === "roman") &&
             (frame.focusBodyId === "jwst" || frame.focusBodyId === "roman");
           if (frame.distanceKm >= 0.015 * AU_KM || state.id === frame.focusBodyId || isL2Sibling) {
-            const rgb = hexToRgbFloat(meta?.color ?? "#57d9ff");
-            spacecraftPoints.push(rel.x, rel.y, rel.z, rgb[0], rgb[1], rgb[2], 0.96, 10.5);
+            if (trueScale) {
+              pushTrueScaleSubpixelIndicator(state, meta, rel, distToEyeKm, planetGlintPoints, farCrosshairSegs);
+            } else {
+              const rgb = hexToRgbFloat(meta?.color ?? "#57d9ff");
+              spacecraftPoints.push(rel.x, rel.y, rel.z, rgb[0], rgb[1], rgb[2], 0.96, 10.5);
+            }
           }
           continue;
         }
@@ -5579,7 +5698,12 @@ export function createDigitalTwinRenderer(
                       : 0;
 
         const screenRadiusPx = (visR / Math.max(1, distToEyeKm)) * fPxFrame;
-        if (state.id !== "sun" && state.kind === "planet" && screenRadiusPx < 2.2) {
+        const screenDiameterPx = screenRadiusPx * 2;
+        if (trueScale) {
+          if (screenDiameterPx < 2.0) {
+            pushTrueScaleSubpixelIndicator(state, meta, rel, distToEyeKm, planetGlintPoints, farCrosshairSegs);
+          }
+        } else if (state.id !== "sun" && state.kind === "planet" && screenRadiusPx < 2.2) {
           // Distant planet viewed from planetary orbit: render as a crisp, subtle star-like pinpoint celestial glint (like Venus/Jupiter/Saturn from ISS)
           const glintRgb = hexToRgbFloat(meta?.accentColor ?? meta?.color ?? "#f8fafc");
           const glintPx = state.id === "venus" || state.id === "jupiter" ? 5.2 : state.id === "saturn" || state.id === "mars" ? 4.4 : 3.4;
@@ -5589,9 +5713,17 @@ export function createDigitalTwinRenderer(
         drawProceduralBody(gl, res, vpDeep, rel, visR, basis, sunDir, meta, styleId);
         if (state.id === "sun") {
           drawSunCorona(gl, res, vpDeep, rel, frame, visR);
-        } else if (meta?.hasRings && screenRadiusPx >= 1.2) {
+        } else if (meta?.hasRings && screenRadiusPx >= (trueScale ? 0.5 : 1.2)) {
           drawPlanetaryRings(gl, res, vpDeep, rel, visR, basis, sunDir, meta);
         }
+      }
+
+      if (farCrosshairSegs.length > 0) {
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        drawLineStripRtc(gl, res, vpDeep, new Float32Array(farCrosshairSegs), [0.68, 0.86, 1.0, 0.38], gl.LINES);
+        gl.depthMask(true);
+        gl.enable(gl.DEPTH_TEST);
       }
 
       if (planetGlintPoints.length > 0) {
@@ -5707,6 +5839,8 @@ export function createDigitalTwinRenderer(
       if (nearBodies.length > 0) {
         gl.clear(gl.DEPTH_BUFFER_BIT);
         const vpNear = buildRtcViewProjectionMatrix(frame, nearNearKm, nearFarKm);
+        const nearGlintPoints: number[] = [];
+        const nearCrosshairSegs: number[] = [];
 
         // Sort far-to-near so translucent atmospheres & rings layer cleanly
         nearBodies.sort((a, b) => b.distToEyeKm - a.distToEyeKm);
@@ -5721,7 +5855,10 @@ export function createDigitalTwinRenderer(
             distToEyeKm,
             state.id === frame.focusBodyId,
             frame.distanceKm,
+            trueScale,
           );
+          const screenRadiusPx = (visR / Math.max(1, distToEyeKm)) * fPxFrame;
+          const screenDiameterPx = screenRadiusPx * 2;
           const basis = computeBodyOrientationBasis(state.id, simDate, worldPos, earthPosKm);
           const sunDir = state.id === "sun" ? { x: 0, y: 0, z: 1 } : vec3Normalize(vec3Scale(worldPos, -1));
           const styleId =
@@ -5739,8 +5876,13 @@ export function createDigitalTwinRenderer(
                         ? 6
                         : 0;
 
+          if (trueScale && screenDiameterPx < 2.0) {
+            pushTrueScaleSubpixelIndicator(state, meta, rel, distToEyeKm, nearGlintPoints, nearCrosshairSegs);
+          }
+
           // 2a. Base sunlit 3D sphere (with polygon offset when tiled surface renders so displaced DEM sits at exact radius + elev)
-          const willDrawTiles = isTiledSurfaceBody(state.id) && distToEyeKm < visR * 45;
+          const willDrawTiles =
+            isTiledSurfaceBody(state.id) && distToEyeKm < visR * (state.id === "earth" ? 90 : 45);
           if (willDrawTiles) {
             gl.enable(gl.POLYGON_OFFSET_FILL);
             gl.polygonOffset(2, 2);
@@ -5748,6 +5890,10 @@ export function createDigitalTwinRenderer(
           drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
           if (willDrawTiles) {
             gl.disable(gl.POLYGON_OFFSET_FILL);
+          }
+
+          if (state.id === "sun" && trueScale) {
+            drawSunCorona(gl, res, vpNear, rel, frame, visR);
           }
 
           // 2b. Streaming WebGL2 Spherical Quadtree Tiles + DEM Terrain Displacement + Custom Raster Layers!
@@ -5767,19 +5913,52 @@ export function createDigitalTwinRenderer(
 
           // 2c. Physically-Based Rayleigh + Mie Atmospheric Limb Halo (zero hard outer cutoff, pitch-dark night limb)
           if (state.id === "earth") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.24, 0.62, 1.0], 1.058, 0.92, 0);
+            drawAtmosphereRim(
+              gl,
+              res,
+              vpNear,
+              rel,
+              visR,
+              sunDir,
+              [0.24, 0.62, 1.0],
+              trueScale ? 1.018 : 1.058,
+              trueScale ? 0.78 : 0.92,
+              0,
+            );
             // 2c-ii. Seamless 48-Segment Volumetric 3D Solar Spotlight Cone extending toward the Sun
             if (subsolarSpotlightEnabled) {
               drawSubsolarBeam(gl, res, vpNear, rel, visR, sunDir);
             }
           } else if (state.id === "mars") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.62, 0.38], 1.044, 0.64, 1);
+            drawAtmosphereRim(
+              gl,
+              res,
+              vpNear,
+              rel,
+              visR,
+              sunDir,
+              [0.96, 0.62, 0.38],
+              trueScale ? 1.015 : 1.044,
+              trueScale ? 0.52 : 0.64,
+              1,
+            );
           } else if (state.id === "venus" || state.id === "titan") {
-            drawAtmosphereRim(gl, res, vpNear, rel, visR, sunDir, [0.96, 0.82, 0.52], 1.045, 0.52, 2);
+            drawAtmosphereRim(
+              gl,
+              res,
+              vpNear,
+              rel,
+              visR,
+              sunDir,
+              [0.96, 0.82, 0.52],
+              trueScale ? 1.016 : 1.045,
+              trueScale ? 0.44 : 0.52,
+              2,
+            );
           }
 
           // 2d. 3D Sunlit Planetary Rings with analytic planet shadow (Saturn, Uranus)
-          if (meta?.hasRings) {
+          if (meta?.hasRings && (!trueScale || screenRadiusPx >= 0.5)) {
             drawPlanetaryRings(gl, res, vpNear, rel, visR, basis, sunDir, meta);
           }
 
@@ -5797,6 +5976,23 @@ export function createDigitalTwinRenderer(
           if (isTiledSurfaceBody(state.id) && state.id === frame.focusBodyId && distToEyeKm < visR * 20) {
             renderPlanetaryDataLayers(gl, res, vpNear, state.id, worldPos, basis, visR, nearNearKm, frame, pickedFeatures);
           }
+        }
+
+        if (nearCrosshairSegs.length > 0) {
+          gl.disable(gl.DEPTH_TEST);
+          gl.depthMask(false);
+          drawLineStripRtc(gl, res, vpNear, new Float32Array(nearCrosshairSegs), [0.68, 0.86, 1.0, 0.38], gl.LINES);
+          gl.depthMask(true);
+          gl.enable(gl.DEPTH_TEST);
+        }
+
+        if (nearGlintPoints.length > 0) {
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+          gl.depthMask(false);
+          drawPointsRtc(gl, res, vpNear, new Float32Array(nearGlintPoints), 1);
+          gl.depthMask(true);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         }
       }
     }
@@ -5817,6 +6013,7 @@ export function createDigitalTwinRenderer(
     hostContainer.dataset["subsolar"] = subsolarSpotlightEnabled ? "on" : "off";
     hostContainer.dataset["subsolarPaint"] = subsolarPaintEnabled ? "on" : "off";
     hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";
+    hostContainer.dataset["trueScale"] = trueScale ? "on" : "off";
     hostContainer.dataset["satellitesCount"] = String(satellitesVisible ? satellites.length : 0);
 
     const nowMs = performance.now();
@@ -5845,6 +6042,7 @@ export function createDigitalTwinRenderer(
           subsolarPaintEnabled,
           subsolarTrailCount: subsolarTrail.length,
           subsolarTrailIsYearSweep,
+          trueScale,
         },
         latestSnapshot,
       );
@@ -5898,12 +6096,13 @@ export function createDigitalTwinRenderer(
       }
     }
 
-    // 1. Midpoint light-time (c) pill when viewing another body from space
+    // 1. Midpoint light-time (c) pill when viewing another body from space (hidden in pure naked-eye 1:1 Scale when Orbits is OFF)
     const focusBody = bodies.find((b) => b.body.id === frame.focusBodyId);
     if (
       focusBody &&
       focusBody.body.id !== "earth" &&
-      frame.distanceKm > frame.focusRadiusKm * 5
+      frame.distanceKm > frame.focusRadiusKm * 5 &&
+      (!trueScale || showOrbits)
     ) {
       const earthProj = projectWorldKmToScreen(earthPosKm, frame, cssWidth, cssHeight);
       const targetPos = worldPosById.get(focusBody.body.id);
@@ -5925,73 +6124,77 @@ export function createDigitalTwinRenderer(
       }
     }
 
-    // 2. Solar System body labels (hide self label when zoomed close AND hide any distant body occluded behind the focused planet!)
+    // 2. Solar System body labels (hide self label when zoomed close, hide occluded distant bodies,
+    // and hide cleanly in 1:1 Scale when Orbits is OFF for pure naked-eye space realism!)
     const focusRelFromEye = vec3Sub(frame.focusPosKm, frame.eyeKm);
     const focusDistFromEye = vec3Length(focusRelFromEye);
     const focusDirFromEye = vec3Normalize(focusRelFromEye);
     const focusOccludeRadiusKm = frame.focusRadiusKm * 1.02;
 
-    for (const item of sorted) {
-      if (labelIdx >= 18) break;
-      const isSelfClose = item.body.id === frame.focusBodyId && frame.distanceKm < frame.focusRadiusKm * 8;
-      if (isSelfClose) continue;
-      // When orbiting close to a planet/moon (< 0.015 AU), keep labels to Sun + local system (avoid cluttering Earth's sky with distant pinpoint planet labels)
-      if (
-        frame.focusBodyId !== "sun" &&
-        frame.distanceKm < 0.015 * AU_KM &&
-        item.body.id !== "sun" &&
-        item.body.id !== frame.focusBodyId &&
-        resolveVisualParentId(item.body) !== frame.focusBodyId &&
-        !(frame.focusBodyId === "moon" && item.body.id === "earth")
-      ) {
-        continue;
-      }
-      if (item.body.id !== frame.focusBodyId && frame.focusBodyId !== "sun" && item.depthKm > focusDistFromEye) {
-        const bodyPos = worldPosById.get(item.body.id);
-        if (bodyPos) {
-          const rayDir = vec3Normalize(vec3Sub(bodyPos, frame.eyeKm));
-          const projAlong = vec3Dot(focusRelFromEye, rayDir);
-          if (projAlong > 0 && projAlong < item.depthKm) {
-            const perpSq = Math.max(0, focusDistFromEye * focusDistFromEye - projAlong * projAlong);
-            if (perpSq < focusOccludeRadiusKm * focusOccludeRadiusKm) {
-              continue;
+    if (!trueScale || showOrbits) {
+      for (const item of sorted) {
+        if (labelIdx >= 18) break;
+        const isSelfClose = item.body.id === frame.focusBodyId && frame.distanceKm < frame.focusRadiusKm * 8;
+        if (isSelfClose) continue;
+        // When orbiting close to a planet/moon (< 0.015 AU), keep labels to Sun + local system (avoid cluttering Earth's sky with distant pinpoint planet labels)
+        if (
+          frame.focusBodyId !== "sun" &&
+          frame.distanceKm < 0.015 * AU_KM &&
+          item.body.id !== "sun" &&
+          item.body.id !== frame.focusBodyId &&
+          resolveVisualParentId(item.body) !== frame.focusBodyId &&
+          !(frame.focusBodyId === "moon" && item.body.id === "earth")
+        ) {
+          continue;
+        }
+        if (item.body.id !== frame.focusBodyId && frame.focusBodyId !== "sun" && item.depthKm > focusDistFromEye) {
+          const bodyPos = worldPosById.get(item.body.id);
+          if (bodyPos) {
+            const rayDir = vec3Normalize(vec3Sub(bodyPos, frame.eyeKm));
+            const projAlong = vec3Dot(focusRelFromEye, rayDir);
+            if (projAlong > 0 && projAlong < item.depthKm) {
+              const perpSq = Math.max(0, focusDistFromEye * focusDistFromEye - projAlong * projAlong);
+              if (perpSq < focusOccludeRadiusKm * focusOccludeRadiusKm) {
+                continue;
+              }
             }
           }
         }
-      }
-      if (
-        item.body.kind === "moon" &&
-        item.body.id !== "moon" &&
-        item.body.id !== frame.focusBodyId &&
-        resolveVisualParentId(item.body) !== frame.focusBodyId &&
-        frame.distanceKm > 0.25 * AU_KM &&
-        vec3Dot(focusDirFromEye, focusDirFromEye) > 0
-      ) {
-        continue;
-      }
+        if (
+          item.body.kind === "moon" &&
+          item.body.id !== "moon" &&
+          item.body.id !== frame.focusBodyId &&
+          resolveVisualParentId(item.body) !== frame.focusBodyId &&
+          frame.distanceKm > 0.25 * AU_KM &&
+          vec3Dot(focusDirFromEye, focusDirFromEye) > 0
+        ) {
+          continue;
+        }
 
-      const lx = item.screenX + Math.min(28, item.radiusPx) + 6;
-      const ly = item.screenY;
-      const w = item.body.name.length * 6.8 + 14;
-      const h = 18;
-      if (lx < 12 || lx + w > cssWidth - 12 || ly < 60 || ly > cssHeight - 74) {
-        continue;
-      }
-      const box = { x1: lx - 2, y1: ly - h * 0.5, x2: lx + w, y2: ly + h * 0.5 };
-      const collides = placed.some((p) => !(box.x2 < p.x1 || box.x1 > p.x2 || box.y2 < p.y1 || box.y1 > p.y2));
-      if (collides) continue;
-      placed.push(box);
+        const labelPadPx = trueScale ? Math.min(28, Math.max(item.radiusPx, 8)) + 5 : Math.min(28, item.radiusPx) + 6;
+        const lx = item.screenX + labelPadPx;
+        const ly = item.screenY;
+        const w = item.body.name.length * 6.8 + 14;
+        const h = 18;
+        if (lx < 12 || lx + w > cssWidth - 12 || ly < 60 || ly > cssHeight - 74) {
+          continue;
+        }
+        const box = { x1: lx - 2, y1: ly - h * 0.5, x2: lx + w, y2: ly + h * 0.5 };
+        const collides = placed.some((p) => !(box.x2 < p.x1 || box.x1 > p.x2 || box.y2 < p.y1 || box.y1 > p.y2));
+        if (collides) continue;
+        placed.push(box);
 
-      const node = getLabelNode(labelIdx++);
-      node.className =
-        item.body.id === frame.focusBodyId
-          ? "pg-3d-label pg-3d-label-active"
-          : item.body.kind === "spacecraft"
-            ? "pg-3d-label pg-3d-label-probe"
-            : "pg-3d-label";
-      node.textContent = item.body.name;
-      node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
-      node.hidden = false;
+        const node = getLabelNode(labelIdx++);
+        node.className =
+          item.body.id === frame.focusBodyId
+            ? "pg-3d-label pg-3d-label-active"
+            : item.body.kind === "spacecraft"
+              ? "pg-3d-label pg-3d-label-probe"
+              : "pg-3d-label";
+        node.textContent = item.body.name;
+        node.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(ly)}px, 0) translate(0, -50%)`;
+        node.hidden = false;
+      }
     }
 
     // 3. Priority live Earth orbital satellite labels (ISS, Tiangong, Hubble, NOAA-20/21, Himawari-9)
@@ -6947,6 +7150,14 @@ export function createDigitalTwinRenderer(
       showOrbits = visible;
     },
     getShowOrbits: () => showOrbits,
+    setTrueScale: (enabled) => {
+      trueScale = Boolean(enabled);
+      hostContainer.dataset["trueScale"] = trueScale ? "on" : "off";
+      if (!running) {
+        renderFrame(0);
+      }
+    },
+    isTrueScale: () => trueScale,
     setShowDeepSky: (visible) => {
       showDeepSky = visible;
       hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";

@@ -318,6 +318,7 @@ function bootGlobeApp(): void {
 
   let solarInspectorOpen = false;
   let solarInspectorMode: "body" | "weather" | "subsolar" | "deepsky" = "body";
+  let trueScaleOn = false;
   let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let deepSkyVisible = true;
   let selectedDeepSkyId: string | null = null;
@@ -530,6 +531,15 @@ function bootGlobeApp(): void {
   scaleReadoutPill.id = "pg-scale-readout";
   scaleReadoutPill.title = "Continuous distance / orbital altitude";
 
+  // 1:1 True Physical Scale toggle (visible across BOTH Solar System and planetary/Earth views)
+  const btnTrueScale = createTextElement("button", "pg-btn pg-btn-compact pg-truescale-pill-btn", "1:1 Scale");
+  btnTrueScale.id = "pg-true-scale-btn";
+  btnTrueScale.type = "button";
+  btnTrueScale.setAttribute("aria-pressed", "false");
+  btnTrueScale.dataset["trueScale"] = "off";
+  btnTrueScale.setAttribute("aria-label", "Toggle 1:1 true physical scale");
+  btnTrueScale.title = "Toggle 1:1 true physical scale across Sun, planets, moons, rings, and orbits";
+
   const pillDivider = createTextElement("span", "pg-pill-divider");
   pillDivider.setAttribute("aria-hidden", "true");
 
@@ -626,6 +636,7 @@ function bootGlobeApp(): void {
     btnQldPill,
     solarJumpSelect,
     scaleReadoutPill,
+    btnTrueScale,
     pillDivider,
     btnBasemapDark,
     btnBasemapLight,
@@ -1448,6 +1459,10 @@ function bootGlobeApp(): void {
     btnRadar.classList.toggle("pg-btn-active", radarEnabled);
     btnDeepSky.setAttribute("aria-pressed", String(deepSkyVisible));
     btnDeepSky.classList.toggle("pg-btn-active", deepSkyVisible);
+    btnTrueScale.setAttribute("aria-pressed", String(trueScaleOn));
+    btnTrueScale.dataset["trueScale"] = trueScaleOn ? "on" : "off";
+    btnTrueScale.classList.toggle("pg-btn-active", trueScaleOn);
+    document.body.dataset["trueScale"] = trueScaleOn ? "on" : "off";
     document.body.dataset["radar"] = radarEnabled ? "on" : "off";
 
     modeBadge.textContent = lastModeBadgeText;
@@ -3467,6 +3482,13 @@ function bootGlobeApp(): void {
       subsolarPaintOn = telemetry.subsolarPaintEnabled;
       subsolarTrailCount = telemetry.subsolarTrailCount;
       subsolarTrailIsYearSweep = telemetry.subsolarTrailIsYearSweep;
+      if (trueScaleOn !== telemetry.trueScale) {
+        trueScaleOn = telemetry.trueScale;
+        btnTrueScale.setAttribute("aria-pressed", String(trueScaleOn));
+        btnTrueScale.dataset["trueScale"] = trueScaleOn ? "on" : "off";
+        btnTrueScale.classList.toggle("pg-btn-active", trueScaleOn);
+        document.body.dataset["trueScale"] = trueScaleOn ? "on" : "off";
+      }
       btnSubsolar.setAttribute("aria-pressed", String(subsolarSpotlightOn));
       btnSubsolar.classList.toggle("pg-btn-active", subsolarSpotlightOn);
       if (solarInspectorOpen && solarInspectorMode === "subsolar") {
@@ -3751,6 +3773,17 @@ function bootGlobeApp(): void {
       renderLiveClockText(twinController?.getSimulationDate() ?? new Date());
     }
     syncUrlHash();
+  });
+
+  btnTrueScale.addEventListener("click", () => {
+    if (!twinController) return;
+    const next = !twinController.isTrueScale();
+    trueScaleOn = next;
+    twinController.setTrueScale(next);
+    btnTrueScale.setAttribute("aria-pressed", String(next));
+    btnTrueScale.dataset["trueScale"] = next ? "on" : "off";
+    btnTrueScale.classList.toggle("pg-btn-active", next);
+    document.body.dataset["trueScale"] = next ? "on" : "off";
   });
 
   btnSolarOrbits.addEventListener("click", () => {

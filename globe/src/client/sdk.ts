@@ -254,6 +254,7 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
 
   // Scoped HUD elements (optional via showHud !== false)
   let scaleBadge: HTMLElement | null = null;
+  let btnTrueScale: HTMLButtonElement | null = null;
   let dockEl: HTMLElement | null = null;
   let liveControlsWrap: HTMLElement | null = null;
   let scheduleBarWrap: HTMLElement | null = null;
@@ -293,6 +294,10 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   });
 
   twin.setBasemapMode(initialBasemap);
+  if (config.trueScale !== undefined) {
+    twin.setTrueScale(Boolean(config.trueScale));
+  }
+  root.dataset["trueScale"] = twin.isTrueScale() ? "on" : "off";
 
   function syncTimelineUi(): void {
     root.dataset["timelineMode"] = timelineState.mode;
@@ -454,6 +459,20 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     }
     scaleBadge = createEl("span", "pg-scale-pill", "3D");
     navPill.append(scaleBadge);
+    const initialTrueScale = twin.isTrueScale();
+    btnTrueScale = createEl(
+      "button",
+      initialTrueScale
+        ? "pg-btn pg-btn-compact pg-truescale-pill-btn pg-btn-active"
+        : "pg-btn pg-btn-compact pg-truescale-pill-btn",
+      "1:1 Scale",
+    );
+    btnTrueScale.type = "button";
+    btnTrueScale.setAttribute("aria-pressed", String(initialTrueScale));
+    btnTrueScale.dataset["trueScale"] = initialTrueScale ? "on" : "off";
+    btnTrueScale.title = "Toggle 1:1 true physical scale across Sun, planets, moons, rings, and orbits";
+    btnTrueScale.addEventListener("click", () => handleSetTrueScale(!twin.isTrueScale()));
+    navPill.append(btnTrueScale);
     topBar.append(navPill);
 
     // Bottom T Bar (Live UTC <-> Project Schedule)
@@ -820,6 +839,17 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     }
   }
 
+  function handleSetTrueScale(enabled: boolean): void {
+    const next = Boolean(enabled);
+    twin.setTrueScale(next);
+    root.dataset["trueScale"] = next ? "on" : "off";
+    if (btnTrueScale) {
+      btnTrueScale.setAttribute("aria-pressed", String(next));
+      btnTrueScale.dataset["trueScale"] = next ? "on" : "off";
+      btnTrueScale.classList.toggle("pg-btn-active", next);
+    }
+  }
+
   function handleFlyTo(target: PactGlobeFlyToTarget): void {
     const bodyId = target.bodyId ?? twin.getFocusBodyId();
     if (isTiledSurfaceBody(bodyId) && target.lat !== undefined && target.lon !== undefined) {
@@ -889,6 +919,8 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     },
     flyTo: handleFlyTo,
     setBasemap: handleSetBasemap,
+    setTrueScale: handleSetTrueScale,
+    isTrueScale: () => twin.isTrueScale(),
     setSubsolarSpotlight: (enabled) => twin.setSubsolarSpotlight(enabled),
     getSubsolarPoint: () => twin.getSubsolarPoint(),
     setSubsolarPaintEnabled: (enabled) => twin.setSubsolarPaintEnabled(enabled),

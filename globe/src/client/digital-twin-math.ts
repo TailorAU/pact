@@ -504,11 +504,14 @@ export function sampleSubsolarYearSweep(
 
 /**
  * Smooth C1 adaptive visual radius in km:
- * - Close up (within ~18..100+ planetary radii, including ALL orbital & Earth-Moon scales):
- *   returns EXACT 1.000x true physical radius (zero exaggeration, zero pop!).
- * - In deep-space Solar System views (> ~1.4 Mkm for Earth, > ~500,000 km for small worlds):
- *   smoothly ramps up to a gentle minimum angular radius so every planet/moon remains a
- *   visible, clickable, sunlit 3D sphere at 1 AU..200 AU.
+ * - When `trueScale === true`: returns exact 1.000x physical radius in km (`Math.max(0.005, physicalRadiusKm)`),
+ *   with ZERO angular inflation for Sun, planets, dwarf planets, moons, or spacecraft.
+ * - Default (`trueScale === false`, Visual/Orrery mode):
+ *   - Close up (within ~18..100+ planetary radii, including ALL orbital & Earth-Moon scales):
+ *     returns EXACT 1.000x true physical radius (zero exaggeration, zero pop!).
+ *   - In deep-space Solar System views (> ~1.4 Mkm for Earth, > ~500,000 km for small worlds):
+ *     smoothly ramps up to a gentle minimum angular radius so every planet/moon remains a
+ *     visible, clickable, sunlit 3D sphere at 1 AU..200 AU.
  */
 export function computeAdaptiveBodyRadiusKm(
   bodyId: string,
@@ -516,8 +519,12 @@ export function computeAdaptiveBodyRadiusKm(
   distanceToCameraKm: number,
   isFocusedBody: boolean,
   focusCameraDistanceKm?: number,
+  trueScale = false,
 ): number {
   const safeR = Math.max(0.005, physicalRadiusKm);
+  if (trueScale) {
+    return safeR;
+  }
   if (!Number.isFinite(distanceToCameraKm) || distanceToCameraKm <= 0) {
     return safeR;
   }

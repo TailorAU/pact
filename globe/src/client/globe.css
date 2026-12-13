@@ -428,6 +428,27 @@ body {
   box-shadow: 0 0 10px rgba(232, 121, 249, 0.3);
 }
 
+.pg-truescale-pill-btn {
+  border-color: rgba(52, 211, 153, 0.38);
+  color: #d1fae5;
+  font-family: var(--pg-mono);
+  letter-spacing: -0.01em;
+}
+
+.pg-truescale-pill-btn:hover:not(:disabled) {
+  background: rgba(6, 78, 59, 0.56);
+  border-color: #34d399;
+  color: #ecfdf5;
+}
+
+.pg-truescale-pill-btn[aria-pressed="true"],
+.pg-truescale-pill-btn.pg-btn-active {
+  background: linear-gradient(135deg, rgba(5, 150, 105, 0.72), rgba(14, 116, 144, 0.62));
+  border-color: #34d399;
+  color: #ecfdf5;
+  box-shadow: 0 0 11px rgba(16, 185, 129, 0.36);
+}
+
 .pg-badge-deepsky {
   border-color: rgba(232, 121, 249, 0.65);
   background: rgba(74, 4, 78, 0.55);

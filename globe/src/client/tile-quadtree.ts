@@ -243,11 +243,13 @@ export function isTiledSurfaceBody(bodyId: string): bodyId is TiledBodyId {
   return bodyId === "earth" || bodyId === "moon" || bodyId === "mars";
 }
 
+export const MAX_TILE_ZOOM = 18;
+
 export function getMaxTileZoom(body: TiledBodyId, basemap: BasemapMode): number {
   if (body === "moon" || body === "mars") {
     return 7;
   }
-  return basemap === "satellite" ? 16 : 15;
+  return basemap === "satellite" ? MAX_TILE_ZOOM : 15;
 }
 
 export function tileCoordKey(body: TiledBodyId, basemap: BasemapMode, utcDate: string, z: number, x: number, y: number): string {
@@ -372,15 +374,17 @@ export function resolveTileFallbackChain<T>(
 }
 
 /**
- * Computes the target maximum quadtree zoom level for a given camera distance & viewport size.
+ * Computes the target maximum quadtree zoom level for a given camera distance, local DEM surface elevation & viewport size.
  */
 export function computeTargetTileZoom(
   cameraDistKm: number,
   bodyRadiusKm: number,
   viewportMinPx: number,
   maxZoom: number,
+  surfaceElevKm = 0,
 ): number {
-  const altKm = Math.max(0.25, cameraDistKm - bodyRadiusKm);
+  const safeSurfElevKm = Number.isFinite(surfaceElevKm) ? surfaceElevKm : 0;
+  const altKm = Math.max(0.02, Math.abs(cameraDistKm - (bodyRadiusKm + safeSurfElevKm)));
   const focalPx = Math.max(240, viewportMinPx) / (2 * Math.tan(22.5 * DEG2RAD));
   const kmPerPx = altKm / focalPx;
   const circumferenceKm = 2 * Math.PI * Math.max(100, bodyRadiusKm);
@@ -389,7 +393,8 @@ export function computeTargetTileZoom(
 }
 
 /**
- * Pure spherical quadtree tile selector with horizon culling, frustum culling, and adaptive LOD.
+ * Pure spherical quadtree tile selector with horizon culling, frustum culling, DEM-aware AGL LOD,
+ * and close-range site subdivision up to z=18.
  * Returns at most `maxTiles` visible leaf tiles sorted coarse-to-fine.
  */
 export function selectVisibleQuadtreeTiles(options: {
@@ -400,9 +405,18 @@ export function selectVisibleQuadtreeTiles(options: {
   readonly viewportHeight: number;
   readonly maxZoom: number;
   readonly maxTiles?: number;
+  readonly sampleElevationM?: (latDeg: number, lonDeg: number) => number | null;
+  readonly verticalExaggeration?: number;
 }): readonly SelectedQuadtreeTile[] {
   const { frame, bodyPosKm, bodyRadiusKm, viewportWidth, viewportHeight, maxZoom } = options;
   const maxTiles = options.maxTiles ?? 64;
+  const sampleDem = options.sampleElevationM;
+  const demExag =
+    typeof options.verticalExaggeration === "number" &&
+    Number.isFinite(options.verticalExaggeration) &&
+    options.verticalExaggeration > 0
+      ? options.verticalExaggeration
+      : 1;
 
   const camFromCenter = vec3Sub(frame.eyeKm, bodyPosKm);
   const camDistKm = vec3Length(camFromCenter);
@@ -413,7 +427,6 @@ export function selectVisibleQuadtreeTiles(options: {
   const horizonCos = Math.min(0.9999, bodyRadiusKm / Math.max(bodyRadiusKm * 1.00001, camDistKm));
   const tanHalfY = Math.tan(frame.fovYRad * 0.5);
   const focalPx = Math.max(200, viewportHeight) / (2 * tanHalfY);
-  const targetMaxZ = computeTargetTileZoom(camDistKm, bodyRadiusKm, Math.min(viewportWidth, viewportHeight), maxZoom);
 
   // Compute sub-camera & ray-ground look-at (lon, lat) so low-altitude site views never cull covering ancestor tiles
   const camLocal = worldToLocalDirection(camDirWorld, frame.focusBasis);
@@ -437,6 +450,23 @@ export function selectVisibleQuadtreeTiles(options: {
       }
     }
   }
+
+  // DEM-aware AGL altitude so 50-150 m AGL views over elevated plateaus pick crisp z=17..18 tiles!
+  const sampleElevKm = (latDeg: number, lonDeg: number): number => {
+    if (!sampleDem) return 0;
+    const hM = sampleDem(latDeg, lonDeg);
+    return hM !== null && Number.isFinite(hM) ? (hM * demExag) / 1000 : 0;
+  };
+  const localSurfaceElevKm = sampleDem
+    ? Math.max(sampleElevKm(lookLatDeg, lookLonDeg), sampleElevKm(camLatDeg, camLonDeg))
+    : 0;
+  const targetMaxZ = computeTargetTileZoom(
+    camDistKm,
+    bodyRadiusKm,
+    Math.min(viewportWidth, viewportHeight),
+    maxZoom,
+    localSurfaceElevKm,
+  );
 
   // When viewing from far orbit, z=2 (16 tiles max, ~6-8 visible) gives crisp full-sphere coverage immediately
   const minSubdivideZ = camDistKm < bodyRadiusKm * 28 ? Math.min(2, maxZoom) : 1;
@@ -497,14 +527,15 @@ export function selectVisibleQuadtreeTiles(options: {
 
     for (const [lon, lat] of sampleCoords) {
       const dir = localToWorldDirection(latLonToLocalUnit(lon, lat), frame.focusBasis);
-      const ptWorld = vec3Add(bodyPosKm, vec3Scale(dir, bodyRadiusKm));
+      const ptElevKm = sampleDem ? sampleElevKm(lat, lon) : 0;
+      const ptWorld = vec3Add(bodyPosKm, vec3Scale(dir, bodyRadiusKm + ptElevKm));
       const rel = vec3Sub(ptWorld, frame.eyeKm);
       const dist = vec3Length(rel);
       if (dist < minSampleDist) {
         minSampleDist = dist;
       }
       const depth = vec3Dot(rel, frame.forward);
-      if (depth > 0.01) {
+      if (depth > 0.005) {
         anyInFront = true;
         const nx = (vec3Dot(rel, frame.right) / depth) / (tanHalfY * frame.aspect);
         const ny = (vec3Dot(rel, frame.up) / depth) / tanHalfY;
@@ -526,7 +557,7 @@ export function selectVisibleQuadtreeTiles(options: {
     }
 
     const arcKm = bodyRadiusKm * Math.max(dLatRad, dLonRad);
-    const screenSizePx = (arcKm / Math.max(0.25, minSampleDist)) * focalPx;
+    const screenSizePx = (arcKm / Math.max(0.02, minSampleDist)) * focalPx;
     return { z, x, y, bounds: b, screenSizePx };
   };
 

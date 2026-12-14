@@ -36,10 +36,12 @@ export interface TwinCameraState {
   readonly latDeg: number;
   /** Distance from focused body center in kilometers (continuous: R*1.00025 .. 210 AU) */
   readonly distanceKm: number;
-  /** Horizon tilt angle in radians (0 = nadir toward planet center, up to 1.28 rad = low horizon) */
+  /** Horizon tilt angle in radians (0 = nadir toward planet center, up to 1.26 rad above ground or 2.89 rad underground) */
   readonly tiltRad: number;
   /** Compass heading bearing in radians (0 = north up) */
   readonly bearingRad: number;
+  /** Optional camera roll angle in radians around the forward viewing axis (default 0) */
+  readonly rollRad?: number;
 }
 
 export interface TwinCameraFrame {
@@ -56,6 +58,8 @@ export interface TwinCameraFrame {
   readonly focusBasis: Basis3d;
   readonly distanceKm: number;
   readonly altitudeKm: number;
+  /** Signed elevation relative to mean body sphere radius in km (negative when camera is underground). */
+  readonly signedAltitudeKm: number;
 }
 
 export interface TwinFlightState {
@@ -105,6 +109,8 @@ export const RAD2DEG = 180 / Math.PI;
 export const MAX_CAMERA_DISTANCE_KM = 210 * AU_KM;
 export const DEFAULT_FOV_Y_RAD = 45 * DEG2RAD;
 export const MAX_TILT_RAD = 1.26; // ~72 deg low orbital horizon view
+export const MAX_UNDERGROUND_TILT_RAD = Math.PI * 0.92; // ~165 deg so underground camera can look up through cutaway
+export const MIN_UNDERGROUND_ELEV_KM = -50; // -50,000 m below mean surface, safely away from planet center singularity
 
 const J2000_UNIX_MS = Date.UTC(2000, 0, 1, 12, 0, 0);
 const MS_PER_DAY = 86_400_000;
@@ -165,11 +171,12 @@ export function clampLatDeg(latDeg: number): number {
   return Math.max(-85, Math.min(85, latDeg));
 }
 
-export function clampTiltRad(tiltRad: number): number {
+export function clampTiltRad(tiltRad: number, allowUnderground = false): number {
   if (!Number.isFinite(tiltRad)) {
     return 0;
   }
-  return Math.max(0, Math.min(MAX_TILT_RAD, tiltRad));
+  const maxTilt = allowUnderground ? MAX_UNDERGROUND_TILT_RAD : MAX_TILT_RAD;
+  return Math.max(0, Math.min(maxTilt, tiltRad));
 }
 
 export function getBodyPhysicalRadiusKm(bodyId: string): number {
@@ -180,14 +187,17 @@ export function getBodyPhysicalRadiusKm(bodyId: string): number {
   return Math.max(0.005, meta.radiusKm);
 }
 
-export function getMinCameraDistanceKm(bodyId: string): number {
+export function getMinCameraDistanceKm(bodyId: string, allowUnderground = false): number {
   const r = getBodyPhysicalRadiusKm(bodyId);
   if (bodyId === "sun") {
     return r * 3.5;
   }
   if (bodyId === "earth" || bodyId === "moon" || bodyId === "mars") {
-    // Allow smooth descent right down to ~1.6 km on Earth, ~430 m on Moon, ~850 m on Mars
-    return r * 1.00025;
+    if (allowUnderground) {
+      return Math.max(r * 0.5, r + MIN_UNDERGROUND_ELEV_KM);
+    }
+    // Allow smooth site-scale descent right down to 25 m AGL on Earth, Moon, and Mars!
+    return r + 0.025;
   }
   const meta = getSolarBodyMetadata(bodyId);
   if (meta?.kind === "spacecraft") {
@@ -196,8 +206,17 @@ export function getMinCameraDistanceKm(bodyId: string): number {
   return Math.max(25, r * 1.6);
 }
 
-export function clampCameraDistanceKm(bodyId: string, distanceKm: number): number {
-  const minD = getMinCameraDistanceKm(bodyId);
+export function clampCameraDistanceKm(
+  bodyId: string,
+  distanceKm: number,
+  allowUnderground = false,
+  minGroundElevKm?: number,
+): number {
+  let minD = getMinCameraDistanceKm(bodyId, allowUnderground);
+  if (!allowUnderground && minGroundElevKm !== undefined && Number.isFinite(minGroundElevKm)) {
+    const r = getBodyPhysicalRadiusKm(bodyId);
+    minD = Math.max(minD, r + minGroundElevKm + 0.02);
+  }
   if (!Number.isFinite(distanceKm)) {
     return getDefaultFocusDistanceKm(bodyId);
   }
@@ -742,6 +761,7 @@ export function computeTwinCameraFrame(
   width: number,
   height: number,
   overrideFocusPosKm?: Vec3d,
+  options?: { readonly allowUnderground?: boolean; readonly minGroundElevKm?: number },
 ): TwinCameraFrame {
   const byId = new Map<string, SolarBodyState>();
   for (const b of snapshot) {
@@ -755,7 +775,8 @@ export function computeTwinCameraFrame(
   const focusRadiusKm = getBodyPhysicalRadiusKm(focusBodyId);
   const focusBasis = computeBodyOrientationBasis(focusBodyId, utcDate, focusPosKm, earthPosKm);
 
-  const clampedDist = clampCameraDistanceKm(focusBodyId, camera.distanceKm);
+  const allowUnderground = options?.allowUnderground === true;
+  const clampedDist = clampCameraDistanceKm(focusBodyId, camera.distanceKm, allowUnderground, options?.minGroundElevKm);
   const radialLocal = latLonToLocalUnit(camera.lonDeg, camera.latDeg);
   const radialWorld = vec3Normalize(localToWorldDirection(radialLocal, focusBasis));
   const eyeKm = vec3Add(focusPosKm, vec3Scale(radialWorld, clampedDist));
@@ -771,17 +792,28 @@ export function computeTwinCameraFrame(
   const headingDir = vec3Normalize(vec3Add(vec3Scale(northWorld, cb), vec3Scale(eastWorld, sb)));
   const rightDir = vec3Normalize(vec3Cross(headingDir, radialWorld));
 
-  // Apply horizon tilt (0 = nadir straight toward body center; >0 = tilt toward horizon along headingDir)
-  const tilt = clampTiltRad(camera.tiltRad);
+  // Apply horizon tilt (0 = nadir straight toward body center; >0 = tilt toward horizon along headingDir; >PI/2 = looking up when underground)
+  const tilt = clampTiltRad(camera.tiltRad, allowUnderground);
   const ct = Math.cos(tilt);
   const st = Math.sin(tilt);
   const nadirDir = vec3Scale(radialWorld, -1);
   const forward = vec3Normalize(vec3Add(vec3Scale(nadirDir, ct), vec3Scale(headingDir, st)));
-  const up = vec3Normalize(vec3Cross(rightDir, forward));
-  const right = vec3Normalize(vec3Cross(forward, up));
+  let up = vec3Normalize(vec3Cross(rightDir, forward));
+  let right = vec3Normalize(vec3Cross(forward, up));
+
+  const rollRad = typeof camera.rollRad === "number" && Number.isFinite(camera.rollRad) ? camera.rollRad : 0;
+  if (Math.abs(rollRad) > 1e-9) {
+    const cr = Math.cos(rollRad);
+    const sr = Math.sin(rollRad);
+    const rolledRight = vec3Normalize(vec3Add(vec3Scale(right, cr), vec3Scale(up, sr)));
+    const rolledUp = vec3Normalize(vec3Sub(vec3Scale(up, cr), vec3Scale(right, sr)));
+    right = rolledRight;
+    up = rolledUp;
+  }
 
   const targetKm = vec3Add(eyeKm, vec3Scale(forward, clampedDist));
-  const altitudeKm = Math.max(0, clampedDist - focusRadiusKm);
+  const signedAltitudeKm = clampedDist - focusRadiusKm;
+  const altitudeKm = Math.max(0, signedAltitudeKm);
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
 
@@ -799,6 +831,7 @@ export function computeTwinCameraFrame(
     focusBasis,
     distanceKm: clampedDist,
     altitudeKm,
+    signedAltitudeKm,
   };
 }
 
@@ -840,13 +873,19 @@ export function evaluateCameraFlight(
   if (dLon > 180) dLon -= 360;
   if (dLon < -180) dLon += 360;
 
+  const allowUndergroundTilt = flight.from.tiltRad > MAX_TILT_RAD || flight.to.tiltRad > MAX_TILT_RAD;
+  const fromRoll = flight.from.rollRad ?? 0;
+  const toRoll = flight.to.rollRad ?? 0;
+  const interpRoll = fromRoll + (toRoll - fromRoll) * ease;
+
   const camera: TwinCameraState = {
     focusBodyId: t >= 0.5 ? flight.to.focusBodyId : flight.from.focusBodyId,
     lonDeg: wrapLonDeg(flight.from.lonDeg + dLon * ease),
     latDeg: clampLatDeg(flight.from.latDeg + (flight.to.latDeg - flight.from.latDeg) * ease),
     distanceKm: Math.exp(logDist),
-    tiltRad: clampTiltRad(flight.from.tiltRad + (flight.to.tiltRad - flight.from.tiltRad) * ease),
+    tiltRad: clampTiltRad(flight.from.tiltRad + (flight.to.tiltRad - flight.from.tiltRad) * ease, allowUndergroundTilt),
     bearingRad: flight.from.bearingRad + (flight.to.bearingRad - flight.from.bearingRad) * ease,
+    ...(Math.abs(interpRoll) > 1e-9 ? { rollRad: interpRoll } : {}),
   };
 
   return { camera: t >= 1 ? flight.to : camera, focusPosKm, done: t >= 1 };

@@ -44,6 +44,7 @@ import {
   latLonToLocalUnit,
   localToWorldDirection,
   projectWorldKmToScreen,
+  RAD2DEG,
   raycastFocusSphereLatLon,
   sampleSubsolarTrailSegment,
   sampleSubsolarYearSweep,
@@ -68,7 +69,10 @@ import {
   type Vec3d,
 } from "./digital-twin-math.js";
 import type {
+  CameraOrientationInput,
+  CurtainLayerSpec,
   CustomRasterLayerSpec,
+  DepthClipConfig,
   FeatureSelectEvent,
   GeoJsonFeature,
   GeoJsonGeometry,
@@ -76,7 +80,13 @@ import type {
   GeoJsonPosition,
   Model3dSpec,
   Model3dStatePatch,
+  PactGlobeCameraView,
+  SubsurfaceModeConfig,
+  SubsurfaceModeState,
+  SubsurfaceSampleResult,
+  SurfaceMeshSpec,
   TerrainDemConfig,
+  TubularPathSpec,
 } from "./fabric-overlay-types.js";
 import {
   buildRightHandedEnuMatrix,
@@ -120,6 +130,32 @@ import {
   type TwinSatelliteTrackPoint,
 } from "./space-overlays.js";
 export type { DeepSkyTargetItem, TwinSatelliteItem, TwinSatelliteTrackPoint };
+import {
+  buildCurtainBuffers,
+  buildSubsurfaceModelRtcMatrix,
+  buildSubsurfaceNormalMatrix,
+  buildSurfaceMeshBuffers,
+  buildTubularPathBuffers,
+  computeEffectiveSubsurfaceElevM,
+  computeFlyToDemPrefetchTiles,
+  DEFAULT_SUBSURFACE_MODE_STATE,
+  MAX_CLIP_POLYGON_VERTICES,
+  normalizeCurtainLiveMask,
+  normalizeSubsurfaceMode,
+  parseSurfaceMeshBinary,
+  parseSurfaceMeshGlb,
+  parseSurfaceMeshJson,
+  pickCurtainRay,
+  pickSurfaceMeshRay,
+  pickTubularPathRay,
+  sampleSubsurfaceAtLatLon,
+  SURFACE_MESH_BINARY_MAGIC,
+  worldRayToAnchorLocalRay,
+  type AnchorRelativeMeshBuffers,
+  type CurtainMeshBuffers,
+  type ParsedSurfaceMeshData,
+  type TubularPathBuffers,
+} from "./subsurface-math.js";
 import { TerrainDemSampler } from "./terrain-dem.js";
 import {
   BLACK_MARBLE_MAX_ZOOM,
@@ -134,6 +170,7 @@ import {
   intersectRayAabb,
   isTiledSurfaceBody,
   isWithinTemporalWindow,
+  MAX_TILE_ZOOM,
   nightLightsTileKey,
   parseRgbaColor,
   pointInPolygonRings2D,
@@ -146,6 +183,30 @@ import {
   type TileCoord,
   type TiledBodyId,
 } from "./tile-quadtree.js";
+
+interface AnisotropicFilterConfig {
+  readonly param: number;
+  readonly level: number;
+}
+
+function getAnisotropicFilterConfig(gl: WebGL2RenderingContext): AnisotropicFilterConfig | null {
+  try {
+    const ext = (gl.getExtension("EXT_texture_filter_anisotropic") ??
+      gl.getExtension("WEBKIT_EXT_TEXTURE_FILTER_ANISOTROPIC") ??
+      gl.getExtension("MOZ_EXT_TEXTURE_FILTER_ANISOTROPIC")) as {
+      readonly TEXTURE_MAX_ANISOTROPY_EXT: number;
+      readonly MAX_TEXTURE_MAX_ANISOTROPY_EXT: number;
+    } | null;
+    if (!ext) {
+      return null;
+    }
+    const rawMax = Number(gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT));
+    const level = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(16, rawMax) : 1;
+    return level > 1 ? { param: ext.TEXTURE_MAX_ANISOTROPY_EXT, level } : null;
+  } catch {
+    return null;
+  }
+}
 
 interface CachedTileEntry {
   readonly key: string;
@@ -189,6 +250,7 @@ function createPlanetaryTileManager(
   maxCachedTextures = 192,
   maxConcurrentFetches = 8,
 ): PlanetaryTileManager {
+  const aniso = getAnisotropicFilterConfig(gl);
   const cache = new Map<string, CachedTileEntry>();
   const inflight = new Map<string, InFlightTile>();
   const failedAt = new Map<string, number>();
@@ -249,6 +311,9 @@ function createPlanetaryTileManager(
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.generateMipmap(gl.TEXTURE_2D);
+    if (aniso) {
+      gl.texParameterf(gl.TEXTURE_2D, aniso.param, aniso.level);
+    }
     gl.bindTexture(gl.TEXTURE_2D, null);
     return tex;
   }
@@ -603,6 +668,7 @@ function createCustomRasterTileManager(
   maxCachedTextures = 96,
   maxConcurrentFetches = 6,
 ): CustomRasterTileManager {
+  const aniso = getAnisotropicFilterConfig(gl);
   const cache = new Map<string, CachedTileEntry>();
   const inflight = new Map<string, InFlightTile>();
   const failedAt = new Map<string, number>();
@@ -641,6 +707,9 @@ function createCustomRasterTileManager(
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
     gl.generateMipmap(gl.TEXTURE_2D);
+    if (aniso) {
+      gl.texParameterf(gl.TEXTURE_2D, aniso.param, aniso.level);
+    }
     gl.bindTexture(gl.TEXTURE_2D, null);
     return tex;
   }
@@ -894,6 +963,10 @@ export interface DigitalTwinFabricStats {
   readonly overlayCount: number;
   readonly modelCount: number;
   readonly loadedModelCount: number;
+  readonly surfaceMeshCount: number;
+  readonly curtainLayerCount: number;
+  readonly tubularPathCount: number;
+  readonly subsurfaceEnabled: boolean;
 }
 
 export interface DigitalTwinController {
@@ -958,6 +1031,22 @@ export interface DigitalTwinController {
   mountModel(model: Model3dSpec): Promise<void>;
   setModelState(modelId: string, patch: Model3dStatePatch): Promise<void>;
   removeModel(modelId: string): void;
+  // Unified Surface-to-Subsurface 4D Engine APIs
+  setSubsurfaceMode(opts: SubsurfaceModeConfig): void;
+  getSubsurfaceMode(): SubsurfaceModeState;
+  setSurfaceMesh(spec: SurfaceMeshSpec): Promise<void>;
+  removeSurfaceMesh(id: string): void;
+  setCurtainLayer(spec: CurtainLayerSpec): Promise<void>;
+  removeCurtainLayer(id: string): void;
+  setTubularPaths(paths: readonly TubularPathSpec[]): void;
+  removeTubularPath(id: string): void;
+  setDepthClip(clip: DepthClipConfig | null): void;
+  getDepthClip(): DepthClipConfig | null;
+  sampleSubsurface(lat: number, lon: number): SubsurfaceSampleResult;
+  // Site-Scale Camera Controls
+  zoomBy(factor: number, screenAnchor?: { readonly x: number; readonly y: number }): void;
+  setOrientation(orientation: CameraOrientationInput): void;
+  getCameraView(): PactGlobeCameraView;
   getFocusBodyId(): string;
   getCameraState(): TwinCameraState;
   getLatestSnapshot(): readonly SolarBodyState[];
@@ -1349,6 +1438,44 @@ void main() {
   vWorldPosRtc = posRtc;
 }`;
 
+const SURFACE_CUTOUT_GLSL = `
+uniform float uSurfaceOpacity;
+uniform int uCutoutMode; // 0=none, 1=bounds, 2=polygon
+uniform vec4 uCutoutBounds; // (westRad, southRad, eastRad, northRad)
+uniform int uCutoutPolyCount;
+uniform vec2 uCutoutPoly[33]; // closed ring: [0..N-1] + closing vertex at [N]
+
+bool isSurfaceCutOut(vec3 localDir) {
+  if (uCutoutMode == 0) return false;
+  float lonRad = atan(localDir.y, localDir.x);
+  float latRad = asin(clamp(localDir.z, -1.0, 1.0));
+  if (uCutoutMode == 1) {
+    return lonRad >= uCutoutBounds.x && lonRad <= uCutoutBounds.z && latRad >= uCutoutBounds.y && latRad <= uCutoutBounds.w;
+  }
+  if (uCutoutMode == 2 && uCutoutPolyCount >= 3) {
+    if (uCutoutBounds.z > uCutoutBounds.x) {
+      if (lonRad < uCutoutBounds.x || lonRad > uCutoutBounds.z || latRad < uCutoutBounds.y || latRad > uCutoutBounds.w) {
+        return false;
+      }
+    }
+    bool inside = false;
+    for (int i = 0; i < 32; i++) {
+      if (i >= uCutoutPolyCount) break;
+      vec2 pi = uCutoutPoly[i];
+      vec2 pj = uCutoutPoly[i + 1];
+      if ((pi.y > latRad) != (pj.y > latRad)) {
+        float xIntersect = ((pj.x - pi.x) * (latRad - pi.y)) / (pj.y - pi.y + 1e-7) + pi.x;
+        if (lonRad < xIntersect) {
+          inside = !inside;
+        }
+      }
+    }
+    return inside;
+  }
+  return false;
+}
+`;
+
 const PLANET_FS = `#version 300 es
 precision highp float;
 in vec3 vLocal;
@@ -1361,6 +1488,7 @@ uniform int uStyleId; // 0=generic, 1=sun, 2=earth-base, 3=mars-base, 4=jupiter,
 uniform int uSubsolarEnabled;
 uniform int uSubsolarYearBand;
 uniform float uTime;
+${SURFACE_CUTOUT_GLSL}
 out vec4 fragColor;
 
 float hash31p(vec3 p) {
@@ -1462,6 +1590,9 @@ void main() {
 
   vec3 albedo = uBaseColor;
   vec3 pLoc = normalize(vLocal);
+  if (uStyleId == 2 && isSurfaceCutOut(pLoc)) {
+    discard;
+  }
   float lat = asin(clamp(pLoc.z, -1.0, 1.0));
   float lon = atan(pLoc.y, pLoc.x);
 
@@ -1584,7 +1715,9 @@ void main() {
     outCol += vec3(1.0, 0.94, 0.70) * (0.58 * innerRing + 0.34 * outerRing + 0.46 * zenithDot);
   }
 
-  fragColor = vec4(outCol, 1.0);
+  float surfAlpha = uStyleId == 2 ? clamp(uSurfaceOpacity, 0.0, 1.0) : 1.0;
+  if (surfAlpha <= 0.002) discard;
+  fragColor = vec4(outCol, surfAlpha);
 }`;
 
 const TILE_PATCH_VS = `#version 300 es
@@ -1636,6 +1769,7 @@ uniform vec3 uSunDir;
 uniform int uBodyMode; // 0=earth-dark, 1=earth-light, 2=earth-sat, 3=moon, 4=mars
 uniform int uSubsolarEnabled;
 uniform int uSubsolarYearBand;
+${SURFACE_CUTOUT_GLSL}
 out vec4 fragColor;
 
 float orenNayarDiffuse(vec3 n, vec3 l, vec3 v, float sigma) {
@@ -1694,10 +1828,15 @@ vec3 applySubsolarSpotlight(vec3 col, float ndotl) {
 }
 
 void main() {
+  vec3 localDir = normalize(vLocalDir);
+  if (uBodyMode <= 2 && isSurfaceCutOut(localDir)) {
+    discard;
+  }
+  float surfAlpha = uBodyMode <= 2 ? clamp(uSurfaceOpacity, 0.0, 1.0) : 1.0;
+  if (surfAlpha <= 0.002) discard;
   vec4 texel = texture(uTileTex, vTexUv);
   vec3 n = normalize(vWorldNormal);
   vec3 v = normalize(-vWorldPosRtc);
-  vec3 localDir = normalize(vLocalDir);
   float ndotl = dot(n, uSunDir);
   float ndotv = max(0.0, dot(n, v));
 
@@ -1711,7 +1850,7 @@ void main() {
     col += vec3(0.20, 0.56, 0.94) * fresnel * (0.06 + 0.46 * dayMix);
     col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
-    fragColor = vec4(col, 1.0);
+    fragColor = vec4(col, surfAlpha);
     return;
   }
 
@@ -1723,7 +1862,7 @@ void main() {
     col += vec3(0.24, 0.58, 0.96) * fresnel * (0.04 + 0.24 * dayMix);
     col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
-    fragColor = vec4(col, 1.0);
+    fragColor = vec4(col, surfAlpha);
     return;
   }
 
@@ -1792,7 +1931,7 @@ void main() {
 
     col = applySubsolarYearBand(col, localDir);
     col = applySubsolarSpotlight(col, ndotl);
-    fragColor = vec4(col, 1.0);
+    fragColor = vec4(col, surfAlpha);
     return;
   }
 
@@ -2191,6 +2330,7 @@ uniform int uSubsolarYearBand;
 uniform float uOpacity;
 uniform int uUseClip;
 uniform vec4 uClipBounds; // (westRad, southRad, eastRad, northRad)
+${SURFACE_CUTOUT_GLSL}
 out vec4 fragColor;
 
 vec3 applyTerrainSubsolarYearBand(vec3 col, vec3 localDir) {
@@ -2226,6 +2366,10 @@ vec3 applyTerrainSubsolarSpotlight(vec3 col, float solarNdotl) {
 }
 
 void main() {
+  vec3 localDir = normalize(vLocalDir);
+  if (isSurfaceCutOut(localDir)) {
+    discard;
+  }
   if (uUseClip == 1) {
     if (
       vLonLatRad.x < uClipBounds.x ||
@@ -2236,11 +2380,12 @@ void main() {
       discard;
     }
   }
+  float surfAlpha = clamp(uSurfaceOpacity, 0.0, 1.0);
+  if (uBodyMode != 5 && surfAlpha <= 0.002) discard;
   vec4 texel = texture(uTileTex, vTexUv);
   vec3 n = normalize(vWorldNormal);
   vec3 radialN = normalize(vRadialDir);
   vec3 v = normalize(-vWorldPosRtc);
-  vec3 localDir = normalize(vLocalDir);
   // Blend real Sun direction with subtle overhead key light so DEM terrain relief reads crisply at any UTC hour
   vec3 reliefLight = normalize(uSunDir * 0.76 + normalize(v + vec3(0.18, 0.24, 0.32)) * 0.24);
   float ndotl = dot(n, reliefLight);
@@ -2248,7 +2393,7 @@ void main() {
   float ndotv = max(0.0, dot(radialN, v));
 
   if (uBodyMode == 5) {
-    float alpha = texel.a * uOpacity;
+    float alpha = texel.a * uOpacity * surfAlpha;
     if (alpha <= 0.004) discard;
     float shade = 0.56 + 0.44 * max(0.0, ndotl);
     fragColor = vec4(texel.rgb * shade, alpha);
@@ -2262,7 +2407,7 @@ void main() {
     col += vec3(0.20, 0.56, 0.94) * fresnel * (0.06 + 0.42 * dayMix);
     col = applyTerrainSubsolarYearBand(col, localDir);
     col = applyTerrainSubsolarSpotlight(col, solarNdotl);
-    fragColor = vec4(col, 1.0);
+    fragColor = vec4(col, surfAlpha);
     return;
   }
 
@@ -2271,7 +2416,7 @@ void main() {
     vec3 col = texel.rgb * (0.50 + 0.52 * dayMix);
     col = applyTerrainSubsolarYearBand(col, localDir);
     col = applyTerrainSubsolarSpotlight(col, solarNdotl);
-    fragColor = vec4(col, 1.0);
+    fragColor = vec4(col, surfAlpha);
     return;
   }
 
@@ -2326,7 +2471,7 @@ void main() {
   col = mix(col, atmoTint * (0.38 + 0.48 * diffuse + 0.16 * twilight), clamp(limbAir * (0.42 * dayFactor + 0.10 * twilight), 0.0, 0.56));
   col = applyTerrainSubsolarYearBand(col, localDir);
   col = applyTerrainSubsolarSpotlight(col, solarNdotl);
-  fragColor = vec4(col, 1.0);
+  fragColor = vec4(col, surfAlpha);
 }`;
 
 const SUBSOLAR_BEAM_VS = `#version 300 es
@@ -2499,6 +2644,174 @@ void main() {
   float spec = pow(max(0.0, dot(n, hVec)), shininess) * (0.18 + 0.35 * uMetallicRoughness.x);
   vec3 lit = albedo.rgb * (0.36 + 0.56 * ndotlKey + 0.18 * ndotlFill) + vec3(spec);
   fragColor = vec4(lit, clamp(alpha, 0.0, 1.0));
+}`;
+
+const SUBSURFACE_MESH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aElevM;
+uniform mat4 uViewProj;
+uniform mat4 uModelRtc;
+uniform mat3 uNormalMat;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec4 vColor;
+out float vElevM;
+void main() {
+  vec4 posRtc = uModelRtc * vec4(aPos, 1.0);
+  gl_Position = uViewProj * posRtc;
+  vWorldPosRtc = posRtc.xyz;
+  vWorldNormal = normalize(uNormalMat * aNormal);
+  vColor = aColor;
+  vElevM = aElevM;
+}`;
+
+const SUBSURFACE_MESH_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec4 vColor;
+in float vElevM;
+uniform vec3 uSunDir;
+uniform float uOpacity;
+uniform int uDepthClipEnabled;
+uniform float uDepthClipMin;
+uniform float uDepthClipMax;
+uniform int uIsWireframe;
+uniform vec4 uWireframeColor;
+out vec4 fragColor;
+void main() {
+  if (uDepthClipEnabled == 1 && (vElevM < uDepthClipMin || vElevM > uDepthClipMax)) {
+    discard;
+  }
+  if (uIsWireframe == 1) {
+    float wa = clamp(uWireframeColor.a * uOpacity, 0.0, 1.0);
+    if (wa <= 0.002) discard;
+    fragColor = vec4(uWireframeColor.rgb, wa);
+    return;
+  }
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) {
+    n = -n;
+  }
+  vec3 v = normalize(-vWorldPosRtc);
+  // Multi-light underground shading so geological horizons & borehole tubes stay crisp from above & below
+  vec3 keyDir = normalize(uSunDir * 0.45 + v * 0.55);
+  vec3 fillDir = normalize(vec3(-keyDir.y, keyDir.x, 0.45));
+  float ndotlKey = max(0.0, dot(n, keyDir));
+  float ndotlFill = max(0.0, dot(n, fillDir));
+  vec3 hVec = normalize(keyDir + v);
+  float spec = pow(max(0.0, dot(n, hVec)), 28.0) * 0.16;
+  float rim = pow(1.0 - max(0.0, dot(n, v)), 2.8) * 0.12;
+  vec3 lit = vColor.rgb * (0.34 + 0.56 * ndotlKey + 0.22 * ndotlFill) + vec3(spec) + vColor.rgb * rim;
+  float alpha = clamp(vColor.a * uOpacity, 0.0, 1.0);
+  if (alpha <= 0.002) discard;
+  fragColor = vec4(lit, alpha);
+}`;
+
+const SUBSURFACE_CURTAIN_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in float aElevM;
+uniform mat4 uViewProj;
+uniform mat4 uModelRtc;
+uniform mat3 uNormalMat;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec2 vUv;
+out float vElevM;
+void main() {
+  vec4 posRtc = uModelRtc * vec4(aPos, 1.0);
+  gl_Position = uViewProj * posRtc;
+  vWorldPosRtc = posRtc.xyz;
+  vWorldNormal = normalize(uNormalMat * aNormal);
+  vUv = aUv;
+  vElevM = aElevM;
+}`;
+
+const SUBSURFACE_CURTAIN_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec2 vUv;
+in float vElevM;
+uniform vec3 uSunDir;
+uniform vec4 uColor;
+uniform float uOpacity;
+uniform int uHasTex;
+uniform sampler2D uCurtainTex;
+uniform int uDepthClipEnabled;
+uniform float uDepthClipMin;
+uniform float uDepthClipMax;
+uniform int uLiveMaskEnabled;
+uniform float uMaskMinAlpha;
+uniform float uMaskLumaMin;
+uniform float uMaskLumaMax;
+uniform int uMaskInvert;
+uniform vec2 uMaskURange;
+uniform vec2 uMaskVRange;
+out vec4 fragColor;
+void main() {
+  if (uDepthClipEnabled == 1 && (vElevM < uDepthClipMin || vElevM > uDepthClipMax)) {
+    discard;
+  }
+  if (uLiveMaskEnabled == 1) {
+    if (vUv.x < uMaskURange.x || vUv.x > uMaskURange.y || vUv.y < uMaskVRange.x || vUv.y > uMaskVRange.y) {
+      discard;
+    }
+  }
+  vec4 sampleCol = uHasTex == 1 ? texture(uCurtainTex, vUv) : vec4(1.0);
+  if (uLiveMaskEnabled == 1) {
+    if (sampleCol.a < uMaskMinAlpha) {
+      discard;
+    }
+    float luma = dot(sampleCol.rgb, vec3(0.299, 0.587, 0.114));
+    bool inBand = (luma >= uMaskLumaMin && luma <= uMaskLumaMax);
+    if (uMaskInvert == 1 ? inBand : !inBand) {
+      discard;
+    }
+  }
+  vec3 baseRgb = uHasTex == 1 ? sampleCol.rgb * uColor.rgb : uColor.rgb;
+  float alpha = clamp(sampleCol.a * uColor.a * uOpacity, 0.0, 1.0);
+  if (alpha <= 0.002) discard;
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) {
+    n = -n;
+  }
+  vec3 v = normalize(-vWorldPosRtc);
+  vec3 keyDir = normalize(uSunDir * 0.35 + v * 0.65);
+  float shade = 0.68 + 0.32 * max(0.0, dot(n, keyDir));
+  fragColor = vec4(baseRgb * shade, alpha);
+}`;
+
+const SUBSURFACE_LINE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosRtc;
+layout(location = 1) in float aElevM;
+uniform mat4 uViewProj;
+out float vElevM;
+void main() {
+  gl_Position = uViewProj * vec4(aPosRtc, 1.0);
+  vElevM = aElevM;
+}`;
+
+const SUBSURFACE_LINE_FS = `#version 300 es
+precision mediump float;
+in float vElevM;
+uniform vec4 uColor;
+uniform int uDepthClipEnabled;
+uniform float uDepthClipMin;
+uniform float uDepthClipMax;
+out vec4 fragColor;
+void main() {
+  if (uDepthClipEnabled == 1 && (vElevM < uDepthClipMin || vElevM > uDepthClipMax)) {
+    discard;
+  }
+  fragColor = uColor;
 }`;
 
 // --- Geometry Builders ---
@@ -2818,6 +3131,217 @@ export function createDigitalTwinRenderer(
 
   const mountedModels = new Map<string, MountedModelEntry>();
 
+  // --- Unified Surface-to-Subsurface 4D State (Meshes, Curtains, Tubular Paths, Cutaway, Depth Clip) ---
+  let subsurfaceMode: SubsurfaceModeState = DEFAULT_SUBSURFACE_MODE_STATE;
+  let depthClip: DepthClipConfig | null = null;
+  const anisoFilter = gl ? getAnisotropicFilterConfig(gl) : null;
+
+  interface GpuSubsurfaceMesh {
+    readonly vao: WebGLVertexArrayObject;
+    readonly vbo: WebGLBuffer;
+    readonly triIbo: WebGLBuffer;
+    readonly wireIbo: WebGLBuffer;
+    readonly triIndexCount: number;
+    readonly wireIndexCount: number;
+  }
+
+  interface MountedSurfaceMeshEntry {
+    spec: SurfaceMeshSpec;
+    data: ParsedSurfaceMeshData | null;
+    buffers: AnchorRelativeMeshBuffers | null;
+    gpuMesh: GpuSubsurfaceMesh | null;
+    abort: AbortController | null;
+    loadSeq: number;
+  }
+
+  interface GpuCurtainMesh {
+    readonly vao: WebGLVertexArrayObject;
+    readonly vbo: WebGLBuffer;
+    readonly ibo: WebGLBuffer;
+    readonly indexCount: number;
+  }
+
+  interface MountedCurtainEntry {
+    spec: CurtainLayerSpec;
+    buffers: CurtainMeshBuffers | null;
+    gpuMesh: GpuCurtainMesh | null;
+    texture: WebGLTexture | null;
+    abort: AbortController | null;
+    loadSeq: number;
+  }
+
+  interface GpuTubularMesh {
+    readonly vao: WebGLVertexArrayObject;
+    readonly vbo: WebGLBuffer;
+    readonly ibo: WebGLBuffer;
+    readonly indexCount: number;
+  }
+
+  interface MountedTubularEntry {
+    spec: TubularPathSpec;
+    buffers: TubularPathBuffers | null;
+    gpuMesh: GpuTubularMesh | null;
+  }
+
+  const surfaceMeshes = new Map<string, MountedSurfaceMeshEntry>();
+  const curtainLayers = new Map<string, MountedCurtainEntry>();
+  const tubularPaths = new Map<string, MountedTubularEntry>();
+
+  function disposeGpuSubsurfaceMesh(m: GpuSubsurfaceMesh | null): void {
+    if (!m || !gl) return;
+    try {
+      gl.deleteVertexArray(m.vao);
+      gl.deleteBuffer(m.vbo);
+      gl.deleteBuffer(m.triIbo);
+      gl.deleteBuffer(m.wireIbo);
+    } catch {
+      // Ignore if context lost.
+    }
+  }
+
+  function disposeGpuCurtainMesh(m: GpuCurtainMesh | null): void {
+    if (!m || !gl) return;
+    try {
+      gl.deleteVertexArray(m.vao);
+      gl.deleteBuffer(m.vbo);
+      gl.deleteBuffer(m.ibo);
+    } catch {
+      // Ignore if context lost.
+    }
+  }
+
+  function disposeGpuTubularMesh(m: GpuTubularMesh | null): void {
+    if (!m || !gl) return;
+    try {
+      gl.deleteVertexArray(m.vao);
+      gl.deleteBuffer(m.vbo);
+      gl.deleteBuffer(m.ibo);
+    } catch {
+      // Ignore if context lost.
+    }
+  }
+
+  function uploadSurfaceMeshToGpu(buffers: AnchorRelativeMeshBuffers | null): GpuSubsurfaceMesh | null {
+    if (!buffers || !gl || gl.isContextLost()) return null;
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    const triIbo = gl.createBuffer();
+    const wireIbo = gl.createBuffer();
+    if (!vao || !vbo || !triIbo || !wireIbo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (triIbo) gl.deleteBuffer(triIbo);
+      if (wireIbo) gl.deleteBuffer(wireIbo);
+      return null;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buffers.vertexData, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 44, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 44, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 44, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 44, 40);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.triangleIndices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.wireframeIndices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    return {
+      vao,
+      vbo,
+      triIbo,
+      wireIbo,
+      triIndexCount: buffers.triangleIndices.length,
+      wireIndexCount: buffers.wireframeIndices.length,
+    };
+  }
+
+  function uploadCurtainToGpu(buffers: CurtainMeshBuffers | null): GpuCurtainMesh | null {
+    if (!buffers || !gl || gl.isContextLost()) return null;
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    const ibo = gl.createBuffer();
+    if (!vao || !vbo || !ibo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (ibo) gl.deleteBuffer(ibo);
+      return null;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buffers.vertexData, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 36, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 36, 32);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.triangleIndices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, vbo, ibo, indexCount: buffers.triangleIndices.length };
+  }
+
+  function uploadTubularToGpu(buffers: TubularPathBuffers | null): GpuTubularMesh | null {
+    if (!buffers || !gl || gl.isContextLost()) return null;
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    const ibo = gl.createBuffer();
+    if (!vao || !vbo || !ibo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (ibo) gl.deleteBuffer(ibo);
+      return null;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buffers.vertexData, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 44, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 44, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 44, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 44, 40);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.triangleIndices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, vbo, ibo, indexCount: buffers.triangleIndices.length };
+  }
+
+  function rebuildAllSubsurfaceGeometry(): void {
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    for (const entry of surfaceMeshes.values()) {
+      if (!entry.data) continue;
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+      entry.buffers = buildSurfaceMeshBuffers(entry.data, entry.spec, subsurfaceMode, earthR);
+      entry.gpuMesh = uploadSurfaceMeshToGpu(entry.buffers);
+    }
+    for (const entry of curtainLayers.values()) {
+      disposeGpuCurtainMesh(entry.gpuMesh);
+      entry.buffers = buildCurtainBuffers(entry.spec, subsurfaceMode, earthR);
+      entry.gpuMesh = uploadCurtainToGpu(entry.buffers);
+    }
+    for (const entry of tubularPaths.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+      entry.buffers = buildTubularPathBuffers(
+        entry.spec,
+        subsurfaceMode,
+        (lat, lon) => demSampler.sampleElevationM(lat, lon),
+        earthR,
+      );
+      entry.gpuMesh = uploadTubularToGpu(entry.buffers);
+    }
+  }
+
   interface FabricPickCandidate {
     readonly event: FeatureSelectEvent;
     readonly screenX: number;
@@ -2851,13 +3375,13 @@ export function createDigitalTwinRenderer(
     mode: "clampToGround" | "relativeToGround" | "absolute" | undefined,
   ): number {
     const m = mode ?? "clampToGround";
-    const safeAltKm = typeof altM === "number" && Number.isFinite(altM) ? altM / 1000 : 0;
+    const safeAltM = typeof altM === "number" && Number.isFinite(altM) ? altM : 0;
     if (m === "absolute") {
-      return safeAltKm;
+      return computeEffectiveSubsurfaceElevM(safeAltM, subsurfaceMode) / 1000;
     }
     const groundKm = sampleScaledElevationKm(latDeg, lonDeg);
     if (m === "relativeToGround") {
-      return groundKm + safeAltKm;
+      return groundKm + (safeAltM * subsurfaceMode.verticalExaggeration) / 1000;
     }
     return groundKm;
   }
@@ -2978,6 +3502,9 @@ export function createDigitalTwinRenderer(
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
               gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
               gl.generateMipmap(gl.TEXTURE_2D);
+              if (anisoFilter) {
+                gl.texParameterf(gl.TEXTURE_2D, anisoFilter.param, anisoFilter.level);
+              }
               gl.bindTexture(gl.TEXTURE_2D, null);
               gpuPrim.texture = tex;
             }
@@ -3020,6 +3547,9 @@ export function createDigitalTwinRenderer(
     tileProg: WebGLProgram;
     terrainPatchProg: WebGLProgram;
     fabricMeshProg: WebGLProgram;
+    subsurfaceMeshProg: WebGLProgram;
+    subsurfaceCurtainProg: WebGLProgram;
+    subsurfaceLineProg: WebGLProgram;
     atmoProg: WebGLProgram;
     cloudProg: WebGLProgram;
     ringProg: WebGLProgram;
@@ -3051,6 +3581,8 @@ export function createDigitalTwinRenderer(
     coronaVbo: WebGLBuffer;
     dynLineVao: WebGLVertexArrayObject;
     dynLineVbo: WebGLBuffer;
+    dynSubsurfaceLineVao: WebGLVertexArrayObject;
+    dynSubsurfaceLineVbo: WebGLBuffer;
     dynArcVao: WebGLVertexArrayObject;
     dynArcVbo: WebGLBuffer;
     dynPointVao: WebGLVertexArrayObject;
@@ -3068,6 +3600,26 @@ export function createDigitalTwinRenderer(
   function disposeGpuResources(): void {
     for (const entry of mountedModels.values()) {
       disposeModelGpuPrims(entry.gpuPrims);
+    }
+    for (const entry of surfaceMeshes.values()) {
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+      entry.gpuMesh = null;
+    }
+    for (const entry of curtainLayers.values()) {
+      disposeGpuCurtainMesh(entry.gpuMesh);
+      entry.gpuMesh = null;
+      if (entry.texture && gl) {
+        try {
+          gl.deleteTexture(entry.texture);
+        } catch {
+          // Ignore if context lost.
+        }
+        entry.texture = null;
+      }
+    }
+    for (const entry of tubularPaths.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+      entry.gpuMesh = null;
     }
     if (!gpu || !gl) {
       gpu = null;
@@ -3087,6 +3639,9 @@ export function createDigitalTwinRenderer(
       gpu.tileProg,
       gpu.terrainPatchProg,
       gpu.fabricMeshProg,
+      gpu.subsurfaceMeshProg,
+      gpu.subsurfaceCurtainProg,
+      gpu.subsurfaceLineProg,
       gpu.atmoProg,
       gpu.cloudProg,
       gpu.ringProg,
@@ -3107,6 +3662,7 @@ export function createDigitalTwinRenderer(
       gpu.coneVao,
       gpu.coronaVao,
       gpu.dynLineVao,
+      gpu.dynSubsurfaceLineVao,
       gpu.dynArcVao,
       gpu.dynPointVao,
       gpu.dynTrailVao,
@@ -3127,6 +3683,7 @@ export function createDigitalTwinRenderer(
       gpu.coneIbo,
       gpu.coronaVbo,
       gpu.dynLineVbo,
+      gpu.dynSubsurfaceLineVbo,
       gpu.dynArcVbo,
       gpu.dynPointVbo,
       gpu.dynTrailVbo,
@@ -3150,6 +3707,9 @@ export function createDigitalTwinRenderer(
     const tileProg = linkProgram(gl, TILE_PATCH_VS, TILE_PATCH_FS);
     const terrainPatchProg = linkProgram(gl, TERRAIN_PATCH_VS, TERRAIN_PATCH_FS);
     const fabricMeshProg = linkProgram(gl, FABRIC_MESH_VS, FABRIC_MESH_FS);
+    const subsurfaceMeshProg = linkProgram(gl, SUBSURFACE_MESH_VS, SUBSURFACE_MESH_FS);
+    const subsurfaceCurtainProg = linkProgram(gl, SUBSURFACE_CURTAIN_VS, SUBSURFACE_CURTAIN_FS);
+    const subsurfaceLineProg = linkProgram(gl, SUBSURFACE_LINE_VS, SUBSURFACE_LINE_FS);
     const atmoProg = linkProgram(gl, ATMO_VS, ATMO_FS);
     const cloudProg = linkProgram(gl, CLOUD_VS, CLOUD_FS);
     const ringProg = linkProgram(gl, RING_VS, RING_FS);
@@ -3166,6 +3726,9 @@ export function createDigitalTwinRenderer(
       !tileProg ||
       !terrainPatchProg ||
       !fabricMeshProg ||
+      !subsurfaceMeshProg ||
+      !subsurfaceCurtainProg ||
+      !subsurfaceLineProg ||
       !atmoProg ||
       !cloudProg ||
       !ringProg ||
@@ -3256,6 +3819,16 @@ export function createDigitalTwinRenderer(
     gl.bindBuffer(gl.ARRAY_BUFFER, dynLineVbo);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+
+    // 6a. Dynamic Subsurface Depth-Clipped 3D Lines VAO (pos3 + elevM1 = 16 bytes)
+    const dynSubsurfaceLineVao = gl.createVertexArray()!;
+    const dynSubsurfaceLineVbo = gl.createBuffer()!;
+    gl.bindVertexArray(dynSubsurfaceLineVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dynSubsurfaceLineVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
 
     // 6b. Dynamic Smooth 96-Segment Geodesic Arc VAO (pos3 + arcT1 = 16 bytes)
     const dynArcVao = gl.createVertexArray()!;
@@ -3376,6 +3949,9 @@ export function createDigitalTwinRenderer(
       tileProg,
       terrainPatchProg,
       fabricMeshProg,
+      subsurfaceMeshProg,
+      subsurfaceCurtainProg,
+      subsurfaceLineProg,
       atmoProg,
       cloudProg,
       ringProg,
@@ -3407,6 +3983,8 @@ export function createDigitalTwinRenderer(
       coronaVbo,
       dynLineVao,
       dynLineVbo,
+      dynSubsurfaceLineVao,
+      dynSubsurfaceLineVbo,
       dynArcVao,
       dynArcVbo,
       dynPointVao,
@@ -3430,6 +4008,16 @@ export function createDigitalTwinRenderer(
     for (const entry of mountedModels.values()) {
       entry.gpuPrims = [];
     }
+    for (const entry of surfaceMeshes.values()) {
+      entry.gpuMesh = null;
+    }
+    for (const entry of curtainLayers.values()) {
+      entry.gpuMesh = null;
+      entry.texture = null;
+    }
+    for (const entry of tubularPaths.values()) {
+      entry.gpuMesh = null;
+    }
     gpu = null;
     callbacks.onContextLost?.();
   };
@@ -3438,6 +4026,24 @@ export function createDigitalTwinRenderer(
     for (const entry of mountedModels.values()) {
       if (entry.parsed) {
         entry.gpuPrims = uploadParsedGlbToGpu(entry.parsed);
+      }
+    }
+    for (const entry of surfaceMeshes.values()) {
+      if (entry.buffers) {
+        entry.gpuMesh = uploadSurfaceMeshToGpu(entry.buffers);
+      }
+    }
+    for (const entry of curtainLayers.values()) {
+      if (entry.buffers) {
+        entry.gpuMesh = uploadCurtainToGpu(entry.buffers);
+      }
+      if (entry.spec.textureUrl) {
+        void loadCurtainTexture(entry);
+      }
+    }
+    for (const entry of tubularPaths.values()) {
+      if (entry.buffers) {
+        entry.gpuMesh = uploadTubularToGpu(entry.buffers);
       }
     }
     callbacks.onContextRestored?.();
@@ -3535,6 +4141,264 @@ export function createDigitalTwinRenderer(
     g.drawArrays(g.POINTS, 0, data.length / 8);
   }
 
+  function applySurfaceCutoutUniforms(
+    g: WebGL2RenderingContext,
+    prog: WebGLProgram,
+    isEarthSurface: boolean,
+  ): void {
+    const active = isEarthSurface && subsurfaceMode.enabled;
+    const opacity = active ? subsurfaceMode.surfaceOpacity : 1.0;
+    g.uniform1f(g.getUniformLocation(prog, "uSurfaceOpacity"), opacity);
+    if (!active) {
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutMode"), 0);
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutPolyCount"), 0);
+      return;
+    }
+    const poly = subsurfaceMode.clipPolygon;
+    const bounds = subsurfaceMode.clipBounds;
+    if (poly && poly.length >= 3) {
+      const n = Math.min(MAX_CLIP_POLYGON_VERTICES, poly.length);
+      const flat = new Float32Array((MAX_CLIP_POLYGON_VERTICES + 1) * 2);
+      let w = Number.POSITIVE_INFINITY;
+      let s = Number.POSITIVE_INFINITY;
+      let e = Number.NEGATIVE_INFINITY;
+      let north = Number.NEGATIVE_INFINITY;
+      for (let i = 0; i < n; i += 1) {
+        const lonRad = poly[i]![0] * DEG2RAD;
+        const latRad = poly[i]![1] * DEG2RAD;
+        flat[i * 2] = lonRad;
+        flat[i * 2 + 1] = latRad;
+        if (lonRad < w) w = lonRad;
+        if (lonRad > e) e = lonRad;
+        if (latRad < s) s = latRad;
+        if (latRad > north) north = latRad;
+      }
+      // Close ring at slot [n] so GLSL iterates strictly constant-indexed pairs (uCutoutPoly[i], uCutoutPoly[i+1])
+      flat[n * 2] = flat[0]!;
+      flat[n * 2 + 1] = flat[1]!;
+      if (bounds) {
+        w = Math.max(w, bounds[0] * DEG2RAD);
+        s = Math.max(s, bounds[1] * DEG2RAD);
+        e = Math.min(e, bounds[2] * DEG2RAD);
+        north = Math.min(north, bounds[3] * DEG2RAD);
+      }
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutMode"), 2);
+      g.uniform4f(g.getUniformLocation(prog, "uCutoutBounds"), w, s, e, north);
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutPolyCount"), n);
+      g.uniform2fv(g.getUniformLocation(prog, "uCutoutPoly"), flat);
+    } else if (bounds) {
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutMode"), 1);
+      g.uniform4f(
+        g.getUniformLocation(prog, "uCutoutBounds"),
+        bounds[0] * DEG2RAD,
+        bounds[1] * DEG2RAD,
+        bounds[2] * DEG2RAD,
+        bounds[3] * DEG2RAD,
+      );
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutPolyCount"), 0);
+    } else {
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutMode"), 0);
+      g.uniform1i(g.getUniformLocation(prog, "uCutoutPolyCount"), 0);
+    }
+  }
+
+  function applyDepthClipUniforms(g: WebGL2RenderingContext, prog: WebGLProgram): void {
+    const minVal =
+      depthClip && typeof depthClip.minElevM === "number" && Number.isFinite(depthClip.minElevM)
+        ? depthClip.minElevM
+        : -1e9;
+    const maxVal =
+      depthClip && typeof depthClip.maxElevM === "number" && Number.isFinite(depthClip.maxElevM)
+        ? depthClip.maxElevM
+        : 1e9;
+    const enabled =
+      depthClip !== null &&
+      ((typeof depthClip.minElevM === "number" && Number.isFinite(depthClip.minElevM)) ||
+        (typeof depthClip.maxElevM === "number" && Number.isFinite(depthClip.maxElevM)));
+    g.uniform1i(g.getUniformLocation(prog, "uDepthClipEnabled"), enabled ? 1 : 0);
+    g.uniform1f(g.getUniformLocation(prog, "uDepthClipMin"), minVal);
+    g.uniform1f(g.getUniformLocation(prog, "uDepthClipMax"), maxVal);
+  }
+
+  function drawSubsurfaceLineStripRtc(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    ptsElevRtc: Float32Array,
+    color: readonly [number, number, number, number],
+    mode: number = g.LINE_STRIP,
+  ): void {
+    if (ptsElevRtc.length < 8) return;
+    g.useProgram(res.subsurfaceLineProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.subsurfaceLineProg, "uViewProj"), false, vp);
+    g.uniform4f(g.getUniformLocation(res.subsurfaceLineProg, "uColor"), color[0], color[1], color[2], color[3]);
+    applyDepthClipUniforms(g, res.subsurfaceLineProg);
+    g.bindVertexArray(res.dynSubsurfaceLineVao);
+    g.bindBuffer(g.ARRAY_BUFFER, res.dynSubsurfaceLineVbo);
+    g.bufferData(g.ARRAY_BUFFER, ptsElevRtc, g.DYNAMIC_DRAW);
+    g.drawArrays(mode, 0, ptsElevRtc.length / 4);
+  }
+
+  function drawSubsurfaceLayers(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    bodyPosKm: Vec3d,
+    basis: Basis3d,
+    sunDir: Vec3d,
+    frame: TwinCameraFrame,
+  ): void {
+    if (surfaceMeshes.size === 0 && curtainLayers.size === 0 && tubularPaths.size === 0) {
+      return;
+    }
+
+    const normalMat = buildSubsurfaceNormalMatrix(basis);
+
+    const drawPass = (translucentPass: boolean): void => {
+      g.enable(g.DEPTH_TEST);
+      g.depthFunc(g.LEQUAL);
+      g.depthMask(!translucentPass);
+      g.disable(g.CULL_FACE);
+      if (translucentPass) {
+        g.enable(g.BLEND);
+        g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA);
+      }
+
+      // 1. Subsurface Meshes (geological horizons, fault surfaces, ore shells, aquifers)
+      if (surfaceMeshes.size > 0) {
+        g.useProgram(res.subsurfaceMeshProg);
+        g.uniformMatrix4fv(g.getUniformLocation(res.subsurfaceMeshProg, "uViewProj"), false, vp);
+        g.uniformMatrix3fv(g.getUniformLocation(res.subsurfaceMeshProg, "uNormalMat"), false, normalMat);
+        g.uniform3f(g.getUniformLocation(res.subsurfaceMeshProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+        applyDepthClipUniforms(g, res.subsurfaceMeshProg);
+
+        const uModelRtcLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uModelRtc");
+        const uOpacityLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uOpacity");
+        const uIsWireLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uIsWireframe");
+        const uWireColLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uWireframeColor");
+
+        for (const entry of surfaceMeshes.values()) {
+          if (entry.spec.visible === false || !entry.buffers || !entry.gpuMesh) continue;
+          if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+          const opacity = Math.max(0, Math.min(1, entry.spec.opacity ?? 0.92));
+          if (opacity <= 0.002) continue;
+          const isTrans = opacity < 0.99;
+          if (isTrans !== translucentPass) continue;
+
+          const modelRtc = buildSubsurfaceModelRtcMatrix(entry.buffers.anchorLocalKm, bodyPosKm, basis, frame.eyeKm);
+          g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+          g.uniform1f(uOpacityLoc, opacity);
+          g.uniform1i(uIsWireLoc, 0);
+
+          g.bindVertexArray(entry.gpuMesh.vao);
+          g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.triIbo);
+          g.drawElements(g.TRIANGLES, entry.gpuMesh.triIndexCount, g.UNSIGNED_INT, 0);
+
+          if (entry.spec.wireframe && entry.gpuMesh.wireIndexCount > 0) {
+            const wireRgba = parseRgbaColor(entry.spec.wireframeColor, [0.95, 0.98, 1.0, 0.42]);
+            g.uniform1i(uIsWireLoc, 1);
+            g.uniform4f(uWireColLoc, wireRgba[0], wireRgba[1], wireRgba[2], wireRgba[3]);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.wireIbo);
+            g.drawElements(g.LINES, entry.gpuMesh.wireIndexCount, g.UNSIGNED_INT, 0);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.triIbo);
+          }
+        }
+      }
+
+      // 2. Vertical Curtain Layers (seismic / GPR / resistivity cross-sections with GPU liveMask)
+      if (curtainLayers.size > 0) {
+        g.useProgram(res.subsurfaceCurtainProg);
+        g.uniformMatrix4fv(g.getUniformLocation(res.subsurfaceCurtainProg, "uViewProj"), false, vp);
+        g.uniformMatrix3fv(g.getUniformLocation(res.subsurfaceCurtainProg, "uNormalMat"), false, normalMat);
+        g.uniform3f(g.getUniformLocation(res.subsurfaceCurtainProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+        g.uniform1i(g.getUniformLocation(res.subsurfaceCurtainProg, "uCurtainTex"), 0);
+        applyDepthClipUniforms(g, res.subsurfaceCurtainProg);
+
+        const uModelRtcLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uModelRtc");
+        const uColorLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uColor");
+        const uOpacityLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uOpacity");
+        const uHasTexLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uHasTex");
+        const uLiveMaskEnabledLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uLiveMaskEnabled");
+        const uMaskMinAlphaLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskMinAlpha");
+        const uMaskLumaMinLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskLumaMin");
+        const uMaskLumaMaxLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskLumaMax");
+        const uMaskInvertLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskInvert");
+        const uMaskURangeLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskURange");
+        const uMaskVRangeLoc = g.getUniformLocation(res.subsurfaceCurtainProg, "uMaskVRange");
+
+        for (const entry of curtainLayers.values()) {
+          if (entry.spec.visible === false || !entry.buffers || !entry.gpuMesh) continue;
+          if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+          const opacity = Math.max(0, Math.min(1, entry.spec.opacity ?? 0.92));
+          if (opacity <= 0.002) continue;
+          const isTrans = opacity < 0.99 || entry.texture !== null;
+          if (isTrans !== translucentPass) continue;
+
+          const modelRtc = buildSubsurfaceModelRtcMatrix(entry.buffers.anchorLocalKm, bodyPosKm, basis, frame.eyeKm);
+          const colRgba = parseRgbaColor(entry.spec.color, entry.texture ? [1, 1, 1, 1] : [0.22, 0.78, 0.96, 1]);
+          const mask = normalizeCurtainLiveMask(entry.spec.liveMask);
+
+          g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+          g.uniform4f(uColorLoc, colRgba[0], colRgba[1], colRgba[2], colRgba[3]);
+          g.uniform1f(uOpacityLoc, opacity);
+          g.uniform1i(uLiveMaskEnabledLoc, mask.enabled ? 1 : 0);
+          g.uniform1f(uMaskMinAlphaLoc, mask.minAlpha);
+          g.uniform1f(uMaskLumaMinLoc, mask.lumaMin);
+          g.uniform1f(uMaskLumaMaxLoc, mask.lumaMax);
+          g.uniform1i(uMaskInvertLoc, mask.invert ? 1 : 0);
+          g.uniform2f(uMaskURangeLoc, mask.uRange[0], mask.uRange[1]);
+          g.uniform2f(uMaskVRangeLoc, mask.vRange[0], mask.vRange[1]);
+
+          if (entry.texture) {
+            g.activeTexture(g.TEXTURE0);
+            g.bindTexture(g.TEXTURE_2D, entry.texture);
+            g.uniform1i(uHasTexLoc, 1);
+          } else {
+            g.uniform1i(uHasTexLoc, 0);
+          }
+
+          g.bindVertexArray(entry.gpuMesh.vao);
+          g.drawElements(g.TRIANGLES, entry.gpuMesh.indexCount, g.UNSIGNED_INT, 0);
+        }
+      }
+
+      // 3. 3D Parallel-Transport Tubular Paths (boreholes, wells, tunnels, directional pipelines)
+      if (tubularPaths.size > 0) {
+        g.useProgram(res.subsurfaceMeshProg);
+        g.uniformMatrix4fv(g.getUniformLocation(res.subsurfaceMeshProg, "uViewProj"), false, vp);
+        g.uniformMatrix3fv(g.getUniformLocation(res.subsurfaceMeshProg, "uNormalMat"), false, normalMat);
+        g.uniform3f(g.getUniformLocation(res.subsurfaceMeshProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+        applyDepthClipUniforms(g, res.subsurfaceMeshProg);
+
+        const uModelRtcLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uModelRtc");
+        const uOpacityLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uOpacity");
+        const uIsWireLoc = g.getUniformLocation(res.subsurfaceMeshProg, "uIsWireframe");
+
+        for (const entry of tubularPaths.values()) {
+          if (entry.spec.visible === false || !entry.buffers || !entry.gpuMesh) continue;
+          if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+          const opacity = Math.max(0, Math.min(1, entry.spec.opacity ?? 1.0));
+          if (opacity <= 0.002) continue;
+          const isTrans = opacity < 0.99;
+          if (isTrans !== translucentPass) continue;
+
+          const modelRtc = buildSubsurfaceModelRtcMatrix(entry.buffers.anchorLocalKm, bodyPosKm, basis, frame.eyeKm);
+          g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+          g.uniform1f(uOpacityLoc, opacity);
+          g.uniform1i(uIsWireLoc, 0);
+
+          g.bindVertexArray(entry.gpuMesh.vao);
+          g.drawElements(g.TRIANGLES, entry.gpuMesh.indexCount, g.UNSIGNED_INT, 0);
+        }
+      }
+    };
+
+    drawPass(false);
+    drawPass(true);
+    g.depthMask(true);
+    g.bindVertexArray(null);
+  }
+
   function drawProceduralBody(
     g: WebGL2RenderingContext,
     res: GpuResources,
@@ -3565,6 +4429,7 @@ export function createDigitalTwinRenderer(
       styleId === 2 && subsolarPaintEnabled && subsolarTrailIsYearSweep ? 1 : 0,
     );
     g.uniform1f(g.getUniformLocation(res.planetProg, "uTime"), pulsePhase);
+    applySurfaceCutoutUniforms(g, res.planetProg, styleId === 2);
 
     g.bindVertexArray(res.sphereVao);
     g.drawElements(g.TRIANGLES, res.sphereIndexCount, g.UNSIGNED_SHORT, 0);
@@ -3610,7 +4475,7 @@ export function createDigitalTwinRenderer(
     sunDir: Vec3d,
     frame: TwinCameraFrame,
   ): void {
-    const maxZ = getMaxTileZoom(bodyId, basemapMode);
+    const maxZ = Math.min(MAX_TILE_ZOOM, getMaxTileZoom(bodyId, basemapMode));
     const tileFrame: TwinCameraFrame = {
       ...frame,
       focusBodyId: bodyId,
@@ -3618,6 +4483,7 @@ export function createDigitalTwinRenderer(
       focusRadiusKm: radiusKm,
       focusBasis: basis,
     };
+    const hasEarthDem = bodyId === "earth" && demSampler.getConfig() !== null;
     const tiles = selectVisibleQuadtreeTiles({
       frame: tileFrame,
       bodyPosKm,
@@ -3626,6 +4492,12 @@ export function createDigitalTwinRenderer(
       viewportHeight: cssHeight,
       maxZoom: maxZ,
       maxTiles: 64,
+      ...(hasEarthDem
+        ? {
+            sampleElevationM: (latDeg: number, lonDeg: number) => demSampler.sampleElevationM(latDeg, lonDeg),
+            verticalExaggeration: demSampler.getVerticalExaggeration(),
+          }
+        : {}),
     });
     res.tileManager.ensureTilesQueued(bodyId, basemapMode, utcImageryDate, tiles);
     const useNightLights = bodyId === "earth" && basemapMode === "satellite";
@@ -3697,6 +4569,7 @@ export function createDigitalTwinRenderer(
       );
       g.uniform1i(g.getUniformLocation(res.tileProg, "uTileTex"), 0);
       g.uniform1i(g.getUniformLocation(res.tileProg, "uNightTex"), 1);
+      applySurfaceCutoutUniforms(g, res.tileProg, bodyId === "earth");
 
       const uBoundsLoc = g.getUniformLocation(res.tileProg, "uBounds");
       const uUvRectLoc = g.getUniformLocation(res.tileProg, "uUvRect");
@@ -3758,6 +4631,7 @@ export function createDigitalTwinRenderer(
     );
     g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uTileTex"), 0);
     g.uniform1i(g.getUniformLocation(res.terrainPatchProg, "uNightTex"), 1);
+    applySurfaceCutoutUniforms(g, res.terrainPatchProg, bodyId === "earth");
 
     const uPatchLiftLoc = g.getUniformLocation(res.terrainPatchProg, "uPatchLiftKm");
     const uUvRectLoc = g.getUniformLocation(res.terrainPatchProg, "uUvRect");
@@ -3878,6 +4752,7 @@ export function createDigitalTwinRenderer(
     const meshVerts: number[] = [];
     const pointVerts: number[] = [];
     const lineBatches: Array<{ readonly pts: Float32Array; readonly color: readonly [number, number, number, number] }> = [];
+    const subsurfaceLineBatches: Array<{ readonly pts: Float32Array; readonly color: readonly [number, number, number, number] }> = [];
 
     const pushMeshTri = (
       a: Vec3d,
@@ -3970,12 +4845,15 @@ export function createDigitalTwinRenderer(
 
       if (geom.type === "LineString" || geom.type === "MultiLineString") {
         const lines = geom.type === "LineString" ? [geom.coordinates] : geom.coordinates;
+        const isTrue3dLine = altMode === "absolute" || altMode === "relativeToGround";
         for (const line of lines) {
           if (line.length < 2) continue;
           const rtcPts: number[] = [];
+          const rtcElevPts: number[] = [];
           const screenPts: [number, number][] = [];
           let sumLon = 0;
           let sumLat = 0;
+          let sumElevM = 0;
           let validCount = 0;
           let minDepth = Number.POSITIVE_INFINITY;
           for (const pos of line) {
@@ -3984,12 +4862,27 @@ export function createDigitalTwinRenderer(
             if (typeof lon !== "number" || typeof lat !== "number" || !Number.isFinite(lon) || !Number.isFinite(lat)) {
               continue;
             }
-            const altKm = resolveEffectiveAltitudeKm(lat, lon, pos[2], altMode) + surfaceBaseLiftKm + overlayClearanceKm;
+            const rawZ = typeof pos[2] === "number" && Number.isFinite(pos[2]) ? pos[2] : undefined;
+            const groundM = demSampler.sampleElevationM(lat, lon) ?? 0;
+            const resolvedElevM =
+              altMode === "absolute"
+                ? (rawZ ?? 0)
+                : altMode === "relativeToGround"
+                  ? groundM + (rawZ ?? 0)
+                  : groundM;
+            const altKm = isTrue3dLine
+              ? resolveEffectiveAltitudeKm(lat, lon, rawZ, altMode)
+              : resolveEffectiveAltitudeKm(lat, lon, rawZ, altMode) + surfaceBaseLiftKm + overlayClearanceKm;
             const worldPt = surfaceLatLonToWorldKm(bodyPosKm, basis, radiusKm, lon, lat, altKm);
             const rtc = vec3Sub(worldPt, frame.eyeKm);
-            rtcPts.push(rtc.x, rtc.y, rtc.z);
+            if (isTrue3dLine) {
+              rtcElevPts.push(rtc.x, rtc.y, rtc.z, resolvedElevM);
+            } else {
+              rtcPts.push(rtc.x, rtc.y, rtc.z);
+            }
             sumLon += lon;
             sumLat += lat;
+            sumElevM += resolvedElevM;
             validCount += 1;
             const proj = projectWorldKmToScreen(worldPt, frame, cssWidth, cssHeight);
             if (proj.visible) {
@@ -3997,15 +4890,27 @@ export function createDigitalTwinRenderer(
               if (proj.depthKm < minDepth) minDepth = proj.depthKm;
             }
           }
-          if (rtcPts.length >= 6) {
+          const lineColor: readonly [number, number, number, number] = [
+            strokeRgba[0],
+            strokeRgba[1],
+            strokeRgba[2],
+            Math.min(1, strokeRgba[3] * opacity + 0.15),
+          ];
+          if (isTrue3dLine && rtcElevPts.length >= 8) {
+            subsurfaceLineBatches.push({
+              pts: new Float32Array(rtcElevPts),
+              color: lineColor,
+            });
+          } else if (rtcPts.length >= 6) {
             lineBatches.push({
               pts: new Float32Array(rtcPts),
-              color: [strokeRgba[0], strokeRgba[1], strokeRgba[2], Math.min(1, strokeRgba[3] * opacity + 0.15)],
+              color: lineColor,
             });
           }
           if (pickable && validCount > 0 && screenPts.length >= 2) {
             const avgLon = sumLon / validCount;
             const avgLat = sumLat / validCount;
+            const avgElev = isTrue3dLine ? sumElevM / validCount : demSampler.sampleElevationM(avgLat, avgLon);
             fabricPicksOut.push({
               kind: "line",
               screenX: screenPts[0]![0],
@@ -4019,7 +4924,8 @@ export function createDigitalTwinRenderer(
                 kind: "geojson",
                 properties: props,
                 lngLat: [avgLon, avgLat],
-                elevationM: demSampler.sampleElevationM(avgLat, avgLon),
+                elevationM: avgElev,
+                ...(isTrue3dLine ? { elevM: avgElev } : {}),
               },
             });
           }
@@ -4196,6 +5102,9 @@ export function createDigitalTwinRenderer(
 
     for (const batch of lineBatches) {
       drawLineStripRtc(g, res, vp, batch.pts, batch.color);
+    }
+    for (const batch of subsurfaceLineBatches) {
+      drawSubsurfaceLineStripRtc(g, res, vp, batch.pts, batch.color);
     }
 
     if (pointVerts.length > 0) {
@@ -5370,17 +6279,37 @@ export function createDigitalTwinRenderer(
         latDeg: clampLatDeg(latestSubsolarPoint.latDeg),
       };
     }
+    const localGroundElevKm =
+      camera.focusBodyId === "earth" && demSampler.getConfig() !== null
+        ? sampleScaledElevationKm(camera.latDeg, camera.lonDeg)
+        : undefined;
     if (!activeFlight && Math.abs(targetDistanceKm - camera.distanceKm) > camera.distanceKm * 1e-4) {
       const lerp = dtSec > 0 ? 1 - Math.exp(-Math.min(0.12, dtSec) * 11) : 1;
       const logCur = Math.log(Math.max(1, camera.distanceKm));
       const logDst = Math.log(Math.max(1, targetDistanceKm));
       camera = {
         ...camera,
-        distanceKm: clampCameraDistanceKm(camera.focusBodyId, Math.exp(logCur + (logDst - logCur) * lerp)),
+        distanceKm: clampCameraDistanceKm(
+          camera.focusBodyId,
+          Math.exp(logCur + (logDst - logCur) * lerp),
+          subsurfaceMode.allowUndergroundCamera,
+          localGroundElevKm,
+        ),
       };
     }
 
-    const frame = computeTwinCameraFrame(camera, latestSnapshot, simDate, cssWidth, cssHeight, overrideFocusPosKm);
+    const frame = computeTwinCameraFrame(
+      camera,
+      latestSnapshot,
+      simDate,
+      cssWidth,
+      cssHeight,
+      overrideFocusPosKm,
+      {
+        allowUnderground: subsurfaceMode.allowUndergroundCamera,
+        ...(localGroundElevKm !== undefined ? { minGroundElevKm: localGroundElevKm } : {}),
+      },
+    );
     latestFrame = frame;
 
     const pickedBodies: ProjectedBodyPick[] = [];
@@ -5549,7 +6478,10 @@ export function createDigitalTwinRenderer(
       }
 
       // Determine near pass boundary: focused body & any body within nearFarKm render at high-precision Pass 2!
-      const nearNearKm = Math.max(0.04, Math.min(frame.altitudeKm * 0.015, frame.focusRadiusKm * 0.08));
+      const isCloseOrUnderground = frame.signedAltitudeKm < 2.0 || subsurfaceMode.enabled;
+      const nearNearKm = isCloseOrUnderground
+        ? Math.max(0.004, Math.min(Math.max(0.02, Math.abs(frame.signedAltitudeKm)) * 0.015, frame.focusRadiusKm * 0.08))
+        : Math.max(0.04, Math.min(frame.altitudeKm * 0.015, frame.focusRadiusKm * 0.08));
       const nearFarKm = Math.max(frame.focusRadiusKm * 80, frame.distanceKm * 8);
       const isNearPassBody = (b: SolarBodyState, distToEyeKm: number): boolean => {
         if (b.id === frame.focusBodyId && frame.focusBodyId !== "sun") {
@@ -5880,25 +6812,56 @@ export function createDigitalTwinRenderer(
             pushTrueScaleSubpixelIndicator(state, meta, rel, distToEyeKm, nearGlintPoints, nearCrosshairSegs);
           }
 
-          // 2a. Base sunlit 3D sphere (with polygon offset when tiled surface renders so displaced DEM sits at exact radius + elev)
+          // 2a-2b. Planetary Surface + Unified Surface-to-Subsurface 4D Depth & Cutaway Compositing
           const willDrawTiles =
             isTiledSurfaceBody(state.id) && distToEyeKm < visR * (state.id === "earth" ? 90 : 45);
-          if (willDrawTiles) {
-            gl.enable(gl.POLYGON_OFFSET_FILL);
-            gl.polygonOffset(2, 2);
-          }
-          drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
-          if (willDrawTiles) {
-            gl.disable(gl.POLYGON_OFFSET_FILL);
-          }
+          const hasSubsurfaceLayers =
+            state.id === "earth" &&
+            state.id === frame.focusBodyId &&
+            distToEyeKm < visR * 25 &&
+            (surfaceMeshes.size > 0 || curtainLayers.size > 0 || tubularPaths.size > 0);
+          const earthSubsurfaceActive = state.id === "earth" && subsurfaceMode.enabled;
+          const surfaceTranslucent = earthSubsurfaceActive && subsurfaceMode.surfaceOpacity < 0.999;
 
-          if (state.id === "sun" && trueScale) {
-            drawSunCorona(gl, res, vpNear, rel, frame, visR);
-          }
+          if (surfaceTranslucent) {
+            // X-ray / translucent surface mode: render subsurface layers FIRST with full depth test so
+            // underground geometry depth-sorts cleanly without sphere occlusion, then blend surface over top!
+            if (hasSubsurfaceLayers) {
+              drawSubsurfaceLayers(gl, res, vpNear, worldPos, basis, sunDir, frame);
+            }
+            if (subsurfaceMode.surfaceOpacity > 0.004) {
+              gl.enable(gl.BLEND);
+              gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+              gl.depthMask(false);
+              if (willDrawTiles) {
+                drawTiledPlanetarySurface(gl, res, vpNear, state.id, worldPos, rel, visR, basis, sunDir, frame);
+              } else {
+                drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
+              }
+              gl.depthMask(true);
+            }
+          } else {
+            // Standard opaque surface OR punched cutaway window (discard in surface shader clears depth in hole!)
+            if (willDrawTiles) {
+              gl.enable(gl.POLYGON_OFFSET_FILL);
+              gl.polygonOffset(2, 2);
+            }
+            drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
+            if (willDrawTiles) {
+              gl.disable(gl.POLYGON_OFFSET_FILL);
+            }
 
-          // 2b. Streaming WebGL2 Spherical Quadtree Tiles + DEM Terrain Displacement + Custom Raster Layers!
-          if (willDrawTiles) {
-            drawTiledPlanetarySurface(gl, res, vpNear, state.id, worldPos, rel, visR, basis, sunDir, frame);
+            if (state.id === "sun" && trueScale) {
+              drawSunCorona(gl, res, vpNear, rel, frame, visR);
+            }
+
+            if (willDrawTiles) {
+              drawTiledPlanetarySurface(gl, res, vpNear, state.id, worldPos, rel, visR, basis, sunDir, frame);
+            }
+
+            if (hasSubsurfaceLayers) {
+              drawSubsurfaceLayers(gl, res, vpNear, worldPos, basis, sunDir, frame);
+            }
           }
 
           // 2b-ii. Translucent Golden Painted Subsolar Exposure Trail directly on Earth's curved surface
@@ -5907,12 +6870,12 @@ export function createDigitalTwinRenderer(
           }
 
           // 2b-iii. Subtle 3D Orbital Cloud Veil on Earth Satellite Mode (fades cleanly out below 2,000 km altitude!)
-          if (state.id === "earth" && basemapMode === "satellite") {
+          if (state.id === "earth" && basemapMode === "satellite" && (!earthSubsurfaceActive || frame.signedAltitudeKm > 400)) {
             drawEarthCloudDeck(gl, res, vpNear, rel, visR, basis, sunDir, Math.max(0, distToEyeKm - visR));
           }
 
           // 2c. Physically-Based Rayleigh + Mie Atmospheric Limb Halo (zero hard outer cutoff, pitch-dark night limb)
-          if (state.id === "earth") {
+          if (state.id === "earth" && !(earthSubsurfaceActive && frame.signedAltitudeKm < 120)) {
             drawAtmosphereRim(
               gl,
               res,
@@ -6265,6 +7228,8 @@ export function createDigitalTwinRenderer(
   let lastPinchDist = 0;
   let lastTapMs = 0;
   let lastTapTarget = "";
+  let panAnchorLatLon: { readonly lonDeg: number; readonly latDeg: number; readonly radiusKm: number } | null = null;
+  let orbitPivotLatLon: { readonly lonDeg: number; readonly latDeg: number; readonly rangeKm: number } | null = null;
 
   function computePinchDist(): number {
     const pts = [...activePointers.values()];
@@ -6275,6 +7240,35 @@ export function createDigitalTwinRenderer(
   const onContextMenu = (ev: MouseEvent): void => {
     ev.preventDefault();
   };
+
+  function getActiveGroundElevKm(latDeg: number, lonDeg: number): number {
+    if (camera.focusBodyId !== "earth" || demSampler.getConfig() === null) {
+      return 0;
+    }
+    return sampleScaledElevationKm(latDeg, lonDeg);
+  }
+
+  function raycastSphereAtRadiusLatLon(
+    sx: number,
+    sy: number,
+    radiusKm: number,
+    frameOverride: TwinCameraFrame = latestFrame,
+  ): { readonly lonDeg: number; readonly latDeg: number; readonly tKm: number } | null {
+    const rayDir = screenPixelToWorldRay(sx, sy, cssWidth, cssHeight, frameOverride);
+    const oc = vec3Sub(frameOverride.eyeKm, frameOverride.focusPosKm);
+    const b = vec3Dot(oc, rayDir);
+    const c = vec3Dot(oc, oc) - radiusKm * radiusKm;
+    const disc = b * b - c;
+    if (disc < 0) return null;
+    const t = -b - Math.sqrt(disc);
+    if (t <= 0) return null;
+    const hitWorld = vec3Add(frameOverride.eyeKm, vec3Scale(rayDir, t));
+    const radialWorld = vec3Normalize(vec3Sub(hitWorld, frameOverride.focusPosKm));
+    const local = worldToLocalDirection(radialWorld, frameOverride.focusBasis);
+    const latDeg = Math.asin(Math.max(-1, Math.min(1, local.z))) * (180 / Math.PI);
+    const lonDeg = Math.atan2(local.y, local.x) * (180 / Math.PI);
+    return { lonDeg, latDeg, tKm: t };
+  }
 
   const onPointerDown = (ev: PointerEvent): void => {
     if (ev.button !== 0 && ev.button !== 2 && ev.pointerType === "mouse") return;
@@ -6293,32 +7287,33 @@ export function createDigitalTwinRenderer(
       lastDragY = ev.clientY;
       pointerMovedPx = 0;
       tiltMode = ev.button === 2 || ev.shiftKey;
+      panAnchorLatLon = null;
+      orbitPivotLatLon = null;
+      const rect = canvas.getBoundingClientRect();
+      const sx = ev.clientX - rect.left;
+      const sy = ev.clientY - rect.top;
+      if (isTiledSurfaceBody(camera.focusBodyId) && latestFrame.distanceKm < latestFrame.focusRadiusKm * 3.0) {
+        const groundElevKm = getActiveGroundElevKm(camera.latDeg, camera.lonDeg);
+        const surfR = latestFrame.focusRadiusKm + groundElevKm;
+        if (tiltMode) {
+          const centerHit = raycastSphereAtRadiusLatLon(cssWidth * 0.5, cssHeight * 0.5, surfR);
+          if (centerHit) {
+            orbitPivotLatLon = { lonDeg: centerHit.lonDeg, latDeg: centerHit.latDeg, rangeKm: centerHit.tKm };
+          }
+        } else {
+          const hit = raycastSphereAtRadiusLatLon(sx, sy, surfR);
+          if (hit) {
+            panAnchorLatLon = { lonDeg: hit.lonDeg, latDeg: hit.latDeg, radiusKm: surfR };
+          }
+        }
+      }
     } else if (activePointers.size === 2) {
       lastPinchDist = computePinchDist();
       pointerMovedPx = 999;
+      panAnchorLatLon = null;
+      orbitPivotLatLon = null;
     }
   };
-
-  function raycastSphereAtRadiusLatLon(
-    sx: number,
-    sy: number,
-    radiusKm: number,
-  ): { readonly lonDeg: number; readonly latDeg: number; readonly tKm: number } | null {
-    const rayDir = screenPixelToWorldRay(sx, sy, cssWidth, cssHeight, latestFrame);
-    const oc = vec3Sub(latestFrame.eyeKm, latestFrame.focusPosKm);
-    const b = vec3Dot(oc, rayDir);
-    const c = vec3Dot(oc, oc) - radiusKm * radiusKm;
-    const disc = b * b - c;
-    if (disc < 0) return null;
-    const t = -b - Math.sqrt(disc);
-    if (t <= 0) return null;
-    const hitWorld = vec3Add(latestFrame.eyeKm, vec3Scale(rayDir, t));
-    const radialWorld = vec3Normalize(vec3Sub(hitWorld, latestFrame.focusPosKm));
-    const local = worldToLocalDirection(radialWorld, latestFrame.focusBasis);
-    const latDeg = Math.asin(Math.max(-1, Math.min(1, local.z))) * (180 / Math.PI);
-    const lonDeg = Math.atan2(local.y, local.x) * (180 / Math.PI);
-    return { lonDeg, latDeg, tKm: t };
-  }
 
   function testModel3dRayHit(sx: number, sy: number, cand: FabricPickCandidate): number | null {
     const m = cand.modelWorldRtc;
@@ -6384,7 +7379,112 @@ export function createDigitalTwinRenderer(
     return null;
   }
 
+  function pickSubsurfaceFeatureAtScreen(sx: number, sy: number): FeatureSelectEvent | null {
+    if (
+      latestFrame.focusBodyId !== "earth" ||
+      (surfaceMeshes.size === 0 && curtainLayers.size === 0 && tubularPaths.size === 0)
+    ) {
+      return null;
+    }
+    const rayDirWorld = screenPixelToWorldRay(sx, sy, cssWidth, cssHeight, latestFrame);
+    let bestEvent: FeatureSelectEvent | null = null;
+    let bestT = Number.POSITIVE_INFINITY;
+
+    // 1. Tubular paths (prioritize thin borehole tubes with screen-adaptive minimum radius)
+    const minTubePickRadiusKm = Math.max(0.008, Math.abs(latestFrame.signedAltitudeKm) * 0.006);
+    for (const entry of tubularPaths.values()) {
+      if (entry.spec.visible === false || entry.spec.pickable === false || !entry.buffers) continue;
+      if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+      const localRay = worldRayToAnchorLocalRay(
+        latestFrame.eyeKm,
+        rayDirWorld,
+        latestFrame.focusPosKm,
+        latestFrame.focusBasis,
+        entry.buffers.anchorLocalKm,
+      );
+      const hit = pickTubularPathRay(localRay.origin, localRay.dir, entry.buffers, minTubePickRadiusKm, depthClip);
+      if (hit && hit.tKm < bestT) {
+        bestT = hit.tKm;
+        bestEvent = {
+          layerId: entry.spec.id,
+          featureId: entry.spec.id,
+          kind: "tubular-path",
+          properties: entry.spec.properties ? { ...entry.spec.properties } : {},
+          lngLat: [hit.lonDeg, hit.latDeg],
+          elevationM: hit.elevM,
+          elevM: hit.elevM,
+          ...(hit.measuredDepthM !== undefined ? { measuredDepthM: hit.measuredDepthM } : {}),
+        };
+      }
+    }
+
+    // 2. Vertical curtain cross-sections
+    for (const entry of curtainLayers.values()) {
+      if (entry.spec.visible === false || entry.spec.pickable === false || !entry.buffers) continue;
+      if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+      const localRay = worldRayToAnchorLocalRay(
+        latestFrame.eyeKm,
+        rayDirWorld,
+        latestFrame.focusPosKm,
+        latestFrame.focusBasis,
+        entry.buffers.anchorLocalKm,
+      );
+      const mask = normalizeCurtainLiveMask(entry.spec.liveMask);
+      const hit = pickCurtainRay(localRay.origin, localRay.dir, entry.buffers, depthClip, mask);
+      if (hit && hit.tKm < bestT) {
+        bestT = hit.tKm;
+        bestEvent = {
+          layerId: entry.spec.id,
+          featureId: entry.spec.id,
+          kind: "curtain",
+          properties: entry.spec.properties ? { ...entry.spec.properties } : {},
+          lngLat: [hit.lonDeg, hit.latDeg],
+          elevationM: hit.elevM,
+          elevM: hit.elevM,
+          ...(hit.distanceM !== undefined ? { distanceM: hit.distanceM } : {}),
+        };
+      }
+    }
+
+    // 3. Subsurface surface meshes (exact double-sided Möller-Trumbore ray-triangle)
+    for (const entry of surfaceMeshes.values()) {
+      if (entry.spec.visible === false || entry.spec.pickable === false || !entry.data || !entry.buffers) continue;
+      if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+      const localRay = worldRayToAnchorLocalRay(
+        latestFrame.eyeKm,
+        rayDirWorld,
+        latestFrame.focusPosKm,
+        latestFrame.focusBasis,
+        entry.buffers.anchorLocalKm,
+      );
+      const hit = pickSurfaceMeshRay(localRay.origin, localRay.dir, entry.data, entry.buffers, depthClip);
+      if (hit && hit.tKm < bestT) {
+        bestT = hit.tKm;
+        bestEvent = {
+          layerId: entry.spec.id,
+          featureId: entry.spec.id,
+          kind: "surface-mesh",
+          properties: {
+            ...(entry.spec.properties ?? {}),
+            ...(hit.value !== null && hit.value !== undefined ? { value: hit.value } : {}),
+          },
+          lngLat: [hit.lonDeg, hit.latDeg],
+          elevationM: hit.elevM,
+          elevM: hit.elevM,
+        };
+      }
+    }
+
+    return bestEvent;
+  }
+
   function pickFabricFeatureAtScreen(sx: number, sy: number): FeatureSelectEvent | null {
+    // 0. Subsurface 3D meshes, curtains, and tubular paths (exact ray-triangle / ray-quad / ray-segment picking)
+    const subsurfaceHit = pickSubsurfaceFeatureAtScreen(sx, sy);
+    if (subsurfaceHit) {
+      return subsurfaceHit;
+    }
+
     // 1. 3D GLB models (closest 3D Ray-AABB or projected screen bounding sphere)
     let bestModel: FeatureSelectEvent | null = null;
     let bestModelDepth = Number.POSITIVE_INFINITY;
@@ -6538,7 +7638,13 @@ export function createDigitalTwinRenderer(
 
   const onPointerMove = (ev: PointerEvent): void => {
     if (!activePointers.has(ev.pointerId)) {
-      if (callbacks.onFeatureHover || latestFabricPicks.length > 0) {
+      if (
+        callbacks.onFeatureHover ||
+        latestFabricPicks.length > 0 ||
+        surfaceMeshes.size > 0 ||
+        curtainLayers.size > 0 ||
+        tubularPaths.size > 0
+      ) {
         const rect = canvas.getBoundingClientRect();
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
@@ -6561,30 +7667,81 @@ export function createDigitalTwinRenderer(
       pointerMovedPx = Math.max(pointerMovedPx, Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY));
 
       if (tiltMode) {
-        camera = {
-          ...camera,
-          bearingRad: camera.bearingRad - dx * 0.0055,
-          tiltRad: clampTiltRad(camera.tiltRad - dy * 0.0055),
-        };
+        const nextBearing = camera.bearingRad - dx * 0.0055;
+        const nextTilt = clampTiltRad(camera.tiltRad - dy * 0.0055, subsurfaceMode.allowUndergroundCamera);
+        if (orbitPivotLatLon && isTiledSurfaceBody(camera.focusBodyId)) {
+          // Ground-pivot 360-degree orbit/tilt keeping the looked-at target centered!
+          const r = latestFrame.focusRadiusKm;
+          const horizKm = Math.min(r * 0.35, Math.abs(latestFrame.signedAltitudeKm) * Math.tan(Math.min(1.38, nextTilt)));
+          const shiftDeg = (horizKm / Math.max(1, r)) * RAD2DEG;
+          const nextLat = clampLatDeg(orbitPivotLatLon.latDeg - shiftDeg * Math.cos(nextBearing));
+          const cosLat = Math.max(0.15, Math.cos(orbitPivotLatLon.latDeg * DEG2RAD));
+          const nextLon = wrapLonDeg(orbitPivotLatLon.lonDeg - (shiftDeg * Math.sin(nextBearing)) / cosLat);
+          camera = {
+            ...camera,
+            lonDeg: nextLon,
+            latDeg: nextLat,
+            bearingRad: nextBearing,
+            tiltRad: nextTilt,
+          };
+        } else {
+          camera = {
+            ...camera,
+            bearingRad: nextBearing,
+            tiltRad: nextTilt,
+          };
+        }
       } else {
-        // Scale angular pan speed cleanly to current altitude ratio so both street-level and Solar-System orbits feel effortless!
-        const altRatio = Math.min(1, Math.max(0.0015, latestFrame.altitudeKm / Math.max(100, latestFrame.focusRadiusKm)));
-        const degPerPx = 0.24 * Math.pow(altRatio, 0.72);
-        const cosB = Math.cos(camera.bearingRad);
-        const sinB = Math.sin(camera.bearingRad);
-        const dLon = (-dx * cosB - dy * sinB) * degPerPx / Math.max(0.25, Math.cos(camera.latDeg * DEG2RAD));
-        const dLat = (dy * cosB - dx * sinB) * degPerPx;
-        camera = {
-          ...camera,
-          lonDeg: wrapLonDeg(camera.lonDeg + dLon),
-          latDeg: clampLatDeg(camera.latDeg + dLat),
-        };
+        let pannedByRay = false;
+        if (panAnchorLatLon && isTiledSurfaceBody(camera.focusBodyId)) {
+          const rect = canvas.getBoundingClientRect();
+          const curHit = raycastSphereAtRadiusLatLon(ev.clientX - rect.left, ev.clientY - rect.top, panAnchorLatLon.radiusKm);
+          if (curHit) {
+            let dLon = panAnchorLatLon.lonDeg - curHit.lonDeg;
+            if (dLon > 180) dLon -= 360;
+            if (dLon < -180) dLon += 360;
+            const dLat = panAnchorLatLon.latDeg - curHit.latDeg;
+            // Guard against grazing horizon singularities while keeping 1:1 ground lock under the cursor
+            const maxStepDeg = Math.max(0.2, Math.min(25, (Math.max(0.05, latestFrame.altitudeKm) / latestFrame.focusRadiusKm) * RAD2DEG * 2.5));
+            if (Math.abs(dLon) <= maxStepDeg && Math.abs(dLat) <= maxStepDeg) {
+              camera = {
+                ...camera,
+                lonDeg: wrapLonDeg(camera.lonDeg + dLon),
+                latDeg: clampLatDeg(camera.latDeg + dLat),
+              };
+              pannedByRay = true;
+            }
+          }
+        }
+        if (!pannedByRay) {
+          // Scale angular pan speed cleanly to current altitude ratio so both site-level and Solar-System orbits feel effortless!
+          const altRatio = Math.min(
+            1,
+            Math.max(0.00015, Math.abs(latestFrame.signedAltitudeKm) / Math.max(100, latestFrame.focusRadiusKm)),
+          );
+          const degPerPx = 0.24 * Math.pow(altRatio, 0.72);
+          const cosB = Math.cos(camera.bearingRad);
+          const sinB = Math.sin(camera.bearingRad);
+          const dLon = ((-dx * cosB - dy * sinB) * degPerPx) / Math.max(0.25, Math.cos(camera.latDeg * DEG2RAD));
+          const dLat = (dy * cosB - dx * sinB) * degPerPx;
+          camera = {
+            ...camera,
+            lonDeg: wrapLonDeg(camera.lonDeg + dLon),
+            latDeg: clampLatDeg(camera.latDeg + dLat),
+          };
+        }
       }
     } else if (activePointers.size === 2) {
       const nextDist = computePinchDist();
       if (lastPinchDist > 10 && nextDist > 10) {
         const ratio = lastPinchDist / nextDist;
-        targetDistanceKm = clampCameraDistanceKm(camera.focusBodyId, targetDistanceKm * ratio);
+        const groundKm = getActiveGroundElevKm(camera.latDeg, camera.lonDeg);
+        targetDistanceKm = clampCameraDistanceKm(
+          camera.focusBodyId,
+          targetDistanceKm * ratio,
+          subsurfaceMode.allowUndergroundCamera,
+          demSampler.getConfig() !== null && camera.focusBodyId === "earth" ? groundKm : undefined,
+        );
       }
       lastPinchDist = nextDist;
     }
@@ -6685,22 +7842,144 @@ export function createDigitalTwinRenderer(
     }
   };
 
+  function zoomBy(factor: number, screenAnchor?: { readonly x: number; readonly y: number }): void {
+    if (!Number.isFinite(factor) || factor <= 0) {
+      return;
+    }
+    activeFlight = null;
+    const focusR = latestFrame.focusRadiusKm;
+    const groundKm = getActiveGroundElevKm(camera.latDeg, camera.lonDeg);
+    const minGroundArg =
+      demSampler.getConfig() !== null && camera.focusBodyId === "earth" ? groundKm : undefined;
+
+    let beforeHit: { readonly lonDeg: number; readonly latDeg: number } | null = null;
+    const anchorSurfR = focusR + groundKm;
+    if (
+      screenAnchor &&
+      isTiledSurfaceBody(camera.focusBodyId) &&
+      latestFrame.distanceKm < focusR * 4.5 &&
+      Number.isFinite(screenAnchor.x) &&
+      Number.isFinite(screenAnchor.y)
+    ) {
+      beforeHit = raycastSphereAtRadiusLatLon(screenAnchor.x, screenAnchor.y, anchorSurfR, latestFrame);
+    }
+
+    let nextDistKm: number;
+    if (camera.focusBodyId !== "sun" && targetDistanceKm < focusR * 4.5) {
+      const signedAlt = targetDistanceKm - (focusR + groundKm);
+      if (subsurfaceMode.allowUndergroundCamera && signedAlt <= 0.05 && factor < 1) {
+        // Smooth descent below surface when underground camera is unlocked!
+        const stepKm = Math.max(0.05, Math.abs(signedAlt) * (1 - factor) + 0.15 * (1 - factor));
+        nextDistKm = targetDistanceKm - stepKm;
+      } else if (subsurfaceMode.allowUndergroundCamera && signedAlt < 0 && factor > 1) {
+        const stepKm = Math.max(0.05, Math.abs(signedAlt) * (factor - 1) + 0.15 * (factor - 1));
+        nextDistKm = targetDistanceKm + stepKm;
+      } else {
+        const aglKm = Math.max(0.025, signedAlt);
+        nextDistKm = focusR + groundKm + aglKm * factor;
+      }
+    } else {
+      nextDistKm = targetDistanceKm * factor;
+    }
+
+    targetDistanceKm = clampCameraDistanceKm(
+      camera.focusBodyId,
+      nextDistKm,
+      subsurfaceMode.allowUndergroundCamera,
+      minGroundArg,
+    );
+
+    // Zoom-to-cursor: keep the geographic point under `screenAnchor` pinned smoothly!
+    if (beforeHit && screenAnchor) {
+      const tentativeCam: TwinCameraState = { ...camera, distanceKm: targetDistanceKm };
+      const tentativeFrame = computeTwinCameraFrame(
+        tentativeCam,
+        latestSnapshot,
+        new Date(simTimeMs),
+        cssWidth,
+        cssHeight,
+        undefined,
+        {
+          allowUnderground: subsurfaceMode.allowUndergroundCamera,
+          ...(minGroundArg !== undefined ? { minGroundElevKm: minGroundArg } : {}),
+        },
+      );
+      const afterHit = raycastSphereAtRadiusLatLon(screenAnchor.x, screenAnchor.y, anchorSurfR, tentativeFrame);
+      if (afterHit) {
+        let dLon = beforeHit.lonDeg - afterHit.lonDeg;
+        if (dLon > 180) dLon -= 360;
+        if (dLon < -180) dLon += 360;
+        const dLat = beforeHit.latDeg - afterHit.latDeg;
+        if (Math.abs(dLon) < 20 && Math.abs(dLat) < 20) {
+          camera = {
+            ...camera,
+            lonDeg: wrapLonDeg(camera.lonDeg + dLon),
+            latDeg: clampLatDeg(camera.latDeg + dLat),
+          };
+        }
+      }
+    }
+    if (!running) {
+      camera = { ...camera, distanceKm: targetDistanceKm };
+      renderFrame(0);
+    }
+  }
+
+  function setOrientation(orientation: CameraOrientationInput): void {
+    activeFlight = null;
+    const nextBearing =
+      typeof orientation.headingDeg === "number" && Number.isFinite(orientation.headingDeg)
+        ? orientation.headingDeg * DEG2RAD
+        : camera.bearingRad;
+    const nextTilt =
+      typeof orientation.tiltDeg === "number" && Number.isFinite(orientation.tiltDeg)
+        ? clampTiltRad(orientation.tiltDeg * DEG2RAD, subsurfaceMode.allowUndergroundCamera)
+        : camera.tiltRad;
+    const nextRoll =
+      typeof orientation.rollDeg === "number" && Number.isFinite(orientation.rollDeg)
+        ? orientation.rollDeg * DEG2RAD
+        : (camera.rollRad ?? 0);
+    camera = {
+      ...camera,
+      bearingRad: nextBearing,
+      tiltRad: nextTilt,
+      rollRad: nextRoll,
+    };
+    if (!running) {
+      renderFrame(0);
+    }
+  }
+
+  function getCameraView(): PactGlobeCameraView {
+    const focusR = getBodyPhysicalRadiusKm(camera.focusBodyId);
+    const distKm = camera.distanceKm;
+    const altM = (distKm - focusR) * 1000;
+    const groundM = camera.focusBodyId === "earth" ? demSampler.sampleElevationM(camera.latDeg, camera.lonDeg) : null;
+    const aglM = groundM !== null ? altM - groundM : altM;
+    const headingDeg = (((camera.bearingRad * RAD2DEG) % 360) + 360) % 360;
+    const tiltDeg = camera.tiltRad * RAD2DEG;
+    const rollDeg = (camera.rollRad ?? 0) * RAD2DEG;
+    const underground = altM < (groundM ?? 0);
+    return {
+      body: camera.focusBodyId,
+      lat: camera.latDeg,
+      lon: camera.lonDeg,
+      altM,
+      aglM,
+      distanceKm: distKm,
+      headingDeg,
+      tiltDeg,
+      rollDeg,
+      underground,
+    };
+  }
+
   const onWheel = (ev: WheelEvent): void => {
     ev.preventDefault();
-    activeFlight = null;
-    // Continuous logarithmic zoom from 500 m altitude all the way out to 210 AU — ZERO hard walls!
     const clampedDelta = Math.max(-240, Math.min(240, ev.deltaY));
     const factor = Math.exp(clampedDelta * 0.0022);
-    const focusR = latestFrame.focusRadiusKm;
-    const altKm = Math.max(0.4, targetDistanceKm - focusR);
-
-    // Near planetary surface: scale altitude logarithmically for buttery-smooth street <-> orbit zoom!
-    if (camera.focusBodyId !== "sun" && targetDistanceKm < focusR * 4.5) {
-      const nextAlt = altKm * factor;
-      targetDistanceKm = clampCameraDistanceKm(camera.focusBodyId, focusR + nextAlt);
-    } else {
-      targetDistanceKm = clampCameraDistanceKm(camera.focusBodyId, targetDistanceKm * factor);
-    }
+    const rect = canvas.getBoundingClientRect();
+    zoomBy(factor, { x: ev.clientX - rect.left, y: ev.clientY - rect.top });
   };
 
   canvas.addEventListener("contextmenu", onContextMenu);
@@ -6756,6 +8035,27 @@ export function createDigitalTwinRenderer(
       disposeModelGpuPrims(entry.gpuPrims);
     }
     mountedModels.clear();
+    for (const entry of surfaceMeshes.values()) {
+      entry.abort?.abort();
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+    }
+    surfaceMeshes.clear();
+    for (const entry of curtainLayers.values()) {
+      entry.abort?.abort();
+      disposeGpuCurtainMesh(entry.gpuMesh);
+      if (entry.texture && gl) {
+        try {
+          gl.deleteTexture(entry.texture);
+        } catch {
+          // Ignore if context lost.
+        }
+      }
+    }
+    curtainLayers.clear();
+    for (const entry of tubularPaths.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+    }
+    tubularPaths.clear();
     canvas.removeEventListener("contextmenu", onContextMenu);
     canvas.removeEventListener("pointerdown", onPointerDown);
     canvas.removeEventListener("pointermove", onPointerMove);
@@ -6903,6 +8203,337 @@ export function createDigitalTwinRenderer(
     mountedModels.delete(modelId);
   }
 
+  // --- Unified Surface-to-Subsurface 4D Engine Controllers ---
+
+  function setSubsurfaceMode(opts: SubsurfaceModeConfig): void {
+    const prev = subsurfaceMode;
+    subsurfaceMode = normalizeSubsurfaceMode(opts);
+    hostContainer.dataset["subsurface"] = subsurfaceMode.enabled ? "on" : "off";
+    hostContainer.dataset["subsurfaceOpacity"] = subsurfaceMode.surfaceOpacity.toFixed(2);
+    if (
+      prev.verticalExaggeration !== subsurfaceMode.verticalExaggeration ||
+      prev.datumOffsetM !== subsurfaceMode.datumOffsetM
+    ) {
+      rebuildAllSubsurfaceGeometry();
+    }
+    if (!subsurfaceMode.allowUndergroundCamera) {
+      const groundKm = getActiveGroundElevKm(camera.latDeg, camera.lonDeg);
+      const minGroundArg = demSampler.getConfig() !== null && camera.focusBodyId === "earth" ? groundKm : undefined;
+      camera = {
+        ...camera,
+        distanceKm: clampCameraDistanceKm(camera.focusBodyId, camera.distanceKm, false, minGroundArg),
+        tiltRad: clampTiltRad(camera.tiltRad, false),
+      };
+      targetDistanceKm = clampCameraDistanceKm(camera.focusBodyId, targetDistanceKm, false, minGroundArg);
+    }
+    if (!running) {
+      renderFrame(0);
+    }
+  }
+
+  function getSubsurfaceMode(): SubsurfaceModeState {
+    return {
+      ...subsurfaceMode,
+      clipBounds: subsurfaceMode.clipBounds ? [...subsurfaceMode.clipBounds] : null,
+      clipPolygon: subsurfaceMode.clipPolygon ? subsurfaceMode.clipPolygon.map((pt) => [pt[0], pt[1]] as const) : null,
+    };
+  }
+
+  async function loadSurfaceMeshPayload(entry: MountedSurfaceMeshEntry): Promise<void> {
+    entry.abort?.abort();
+    const mySeq = ++entry.loadSeq;
+    const spec = entry.spec;
+    const earthR = getBodyPhysicalRadiusKm("earth");
+
+    if (Array.isArray(spec.vertices) && Array.isArray(spec.indices) && spec.vertices.length >= 3 && spec.indices.length >= 3) {
+      try {
+        const parsed = parseSurfaceMeshJson({
+          vertices: spec.vertices,
+          indices: spec.indices,
+          ...(spec.values ? { values: spec.values } : {}),
+        });
+        disposeGpuSubsurfaceMesh(entry.gpuMesh);
+        entry.data = parsed;
+        entry.buffers = buildSurfaceMeshBuffers(parsed, spec, subsurfaceMode, earthR);
+        entry.gpuMesh = uploadSurfaceMeshToGpu(entry.buffers);
+      } catch {
+        // Ignore malformed inline mesh without crashing render loop.
+      }
+      return;
+    }
+
+    if (typeof spec.url !== "string" || spec.url.trim().length === 0) {
+      return;
+    }
+
+    const ac = new AbortController();
+    entry.abort = ac;
+    try {
+      const res = await fetch(spec.url, { mode: "cors", signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || disposed || entry.loadSeq !== mySeq) {
+        return;
+      }
+      const lowerUrl = spec.url.toLowerCase();
+      const fmt =
+        spec.format ??
+        (lowerUrl.endsWith(".glb") ? "glb" : lowerUrl.endsWith(".bin") || lowerUrl.endsWith(".pmes") ? "binary" : "json");
+
+      let parsed: ParsedSurfaceMeshData;
+      if (fmt === "glb") {
+        const bytes = await res.arrayBuffer();
+        if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq) return;
+        parsed = parseSurfaceMeshGlb(bytes, spec.anchor, earthR);
+      } else if (fmt === "binary") {
+        const bytes = await res.arrayBuffer();
+        if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq) return;
+        parsed = parseSurfaceMeshBinary(bytes);
+      } else {
+        const contentType = res.headers?.get("content-type") ?? "";
+        if (contentType.includes("octet-stream")) {
+          const bytes = await res.arrayBuffer();
+          if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq) return;
+          const view = bytes.byteLength >= 4 ? new DataView(bytes) : null;
+          if (view && view.getUint32(0, true) === SURFACE_MESH_BINARY_MAGIC) {
+            parsed = parseSurfaceMeshBinary(bytes);
+          } else {
+            parsed = parseSurfaceMeshGlb(bytes, spec.anchor, earthR);
+          }
+        } else {
+          const json: unknown = await res.json();
+          if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq) return;
+          parsed = parseSurfaceMeshJson(json);
+        }
+      }
+
+      if (disposed || entry.loadSeq !== mySeq) return;
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+      entry.data = parsed;
+      entry.buffers = buildSurfaceMeshBuffers(parsed, entry.spec, subsurfaceMode, earthR);
+      entry.gpuMesh = uploadSurfaceMeshToGpu(entry.buffers);
+      if (!running) {
+        renderFrame(0);
+      }
+    } catch {
+      // Gracefully ignore fetch/parse errors without crashing the WebGL2 render loop.
+    } finally {
+      if (entry.abort === ac) {
+        entry.abort = null;
+      }
+    }
+  }
+
+  async function setSurfaceMesh(spec: SurfaceMeshSpec): Promise<void> {
+    if (!spec || !spec.id) return;
+    const existing = surfaceMeshes.get(spec.id);
+    if (existing) {
+      existing.abort?.abort();
+      disposeGpuSubsurfaceMesh(existing.gpuMesh);
+    }
+    const entry: MountedSurfaceMeshEntry = {
+      spec: { ...spec },
+      data: null,
+      buffers: null,
+      gpuMesh: null,
+      abort: null,
+      loadSeq: existing ? existing.loadSeq + 1 : 1,
+    };
+    surfaceMeshes.set(spec.id, entry);
+    await loadSurfaceMeshPayload(entry);
+  }
+
+  function removeSurfaceMesh(id: string): void {
+    const entry = surfaceMeshes.get(id);
+    if (!entry) return;
+    entry.abort?.abort();
+    disposeGpuSubsurfaceMesh(entry.gpuMesh);
+    surfaceMeshes.delete(id);
+  }
+
+  async function loadCurtainTexture(entry: MountedCurtainEntry): Promise<void> {
+    entry.abort?.abort();
+    const mySeq = ++entry.loadSeq;
+    const texUrl = entry.spec.textureUrl;
+    if (!texUrl || typeof texUrl !== "string" || texUrl.trim().length === 0 || !gl || gl.isContextLost()) {
+      return;
+    }
+    const ac = new AbortController();
+    entry.abort = ac;
+    try {
+      const res = await fetch(texUrl, { mode: "cors", signal: ac.signal });
+      if (!res.ok || ac.signal.aborted || disposed || entry.loadSeq !== mySeq) {
+        return;
+      }
+      const blob = await res.blob();
+      if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq || typeof createImageBitmap !== "function") {
+        return;
+      }
+      const bitmap = await createImageBitmap(blob);
+      if (ac.signal.aborted || disposed || entry.loadSeq !== mySeq || !gl || gl.isContextLost()) {
+        bitmap.close();
+        return;
+      }
+      if (entry.texture) {
+        try {
+          gl.deleteTexture(entry.texture);
+        } catch {
+          // Ignore if context lost.
+        }
+        entry.texture = null;
+      }
+      const tex = gl.createTexture();
+      if (tex) {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        if (anisoFilter) {
+          gl.texParameterf(gl.TEXTURE_2D, anisoFilter.param, anisoFilter.level);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        entry.texture = tex;
+      }
+      bitmap.close();
+      if (!running) {
+        renderFrame(0);
+      }
+    } catch {
+      // Fall back to solid curtain color cleanly if texture fails to load.
+    } finally {
+      if (entry.abort === ac) {
+        entry.abort = null;
+      }
+    }
+  }
+
+  async function setCurtainLayer(spec: CurtainLayerSpec): Promise<void> {
+    if (!spec || !spec.id) return;
+    const existing = curtainLayers.get(spec.id);
+    const sameTex = existing && existing.spec.textureUrl === spec.textureUrl && existing.texture !== null;
+    if (existing) {
+      if (!sameTex) {
+        existing.abort?.abort();
+        if (existing.texture && gl) {
+          try {
+            gl.deleteTexture(existing.texture);
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+      disposeGpuCurtainMesh(existing.gpuMesh);
+    }
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    const buffers = buildCurtainBuffers(spec, subsurfaceMode, earthR);
+    const gpuMesh = uploadCurtainToGpu(buffers);
+    const entry: MountedCurtainEntry = {
+      spec: { ...spec },
+      buffers,
+      gpuMesh,
+      texture: sameTex ? existing.texture : null,
+      abort: null,
+      loadSeq: existing ? existing.loadSeq + 1 : 1,
+    };
+    curtainLayers.set(spec.id, entry);
+    if (!sameTex && spec.textureUrl) {
+      await loadCurtainTexture(entry);
+    }
+  }
+
+  function removeCurtainLayer(id: string): void {
+    const entry = curtainLayers.get(id);
+    if (!entry) return;
+    entry.abort?.abort();
+    disposeGpuCurtainMesh(entry.gpuMesh);
+    if (entry.texture && gl) {
+      try {
+        gl.deleteTexture(entry.texture);
+      } catch {
+        // Ignore.
+      }
+    }
+    curtainLayers.delete(id);
+  }
+
+  function setTubularPaths(paths: readonly TubularPathSpec[]): void {
+    const nextIds = new Set<string>();
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    for (const p of paths) {
+      if (!p || !p.id) continue;
+      nextIds.add(p.id);
+      const existing = tubularPaths.get(p.id);
+      if (existing) {
+        disposeGpuTubularMesh(existing.gpuMesh);
+      }
+      const buffers = buildTubularPathBuffers(
+        p,
+        subsurfaceMode,
+        (lat, lon) => demSampler.sampleElevationM(lat, lon),
+        earthR,
+      );
+      const gpuMesh = uploadTubularToGpu(buffers);
+      tubularPaths.set(p.id, { spec: { ...p }, buffers, gpuMesh });
+    }
+    for (const [id, entry] of [...tubularPaths.entries()]) {
+      if (!nextIds.has(id)) {
+        disposeGpuTubularMesh(entry.gpuMesh);
+        tubularPaths.delete(id);
+      }
+    }
+  }
+
+  function removeTubularPath(id: string): void {
+    const entry = tubularPaths.get(id);
+    if (!entry) return;
+    disposeGpuTubularMesh(entry.gpuMesh);
+    tubularPaths.delete(id);
+  }
+
+  function setDepthClip(clip: DepthClipConfig | null): void {
+    if (!clip) {
+      depthClip = null;
+    } else {
+      const minElevM = typeof clip.minElevM === "number" && Number.isFinite(clip.minElevM) ? clip.minElevM : undefined;
+      const maxElevM = typeof clip.maxElevM === "number" && Number.isFinite(clip.maxElevM) ? clip.maxElevM : undefined;
+      depthClip =
+        minElevM === undefined && maxElevM === undefined
+          ? null
+          : {
+              ...(minElevM !== undefined ? { minElevM } : {}),
+              ...(maxElevM !== undefined ? { maxElevM } : {}),
+            };
+    }
+    if (!running) {
+      renderFrame(0);
+    }
+  }
+
+  function getDepthClip(): DepthClipConfig | null {
+    return depthClip ? { ...depthClip } : null;
+  }
+
+  function sampleSubsurface(lat: number, lon: number): SubsurfaceSampleResult {
+    const surfaceElevM = demSampler.sampleElevationM(lat, lon);
+    const meshes = [...surfaceMeshes.values()].map((e) => ({
+      spec: e.spec,
+      data: e.data,
+      ...(e.buffers ? { geoBounds: e.buffers.geoBounds } : {}),
+    }));
+    const curtains = [...curtainLayers.values()].map((e) => ({ spec: e.spec, buffers: e.buffers }));
+    const tubes = [...tubularPaths.values()].map((e) => ({ spec: e.spec, buffers: e.buffers }));
+    return sampleSubsurfaceAtLatLon(lat, lon, {
+      surfaceMeshes: meshes,
+      curtains,
+      tubularPaths: tubes,
+      surfaceElevM,
+      currentTimeMs: simTimeMs,
+      depthClip,
+    });
+  }
+
   function computeSunlitLonDegForBody(bodyId: string, fallbackLon: number, phaseOffsetDeg = 24): number {
     const body = latestSnapshot.find((b) => b.id === bodyId);
     const earth = latestSnapshot.find((b) => b.id === "earth");
@@ -6945,17 +8576,45 @@ export function createDigitalTwinRenderer(
       subsolarTracking = false;
     }
     const defaults = defaultLonLatForBody(bodyId);
+    const nextLon = options?.lonDeg ?? defaults.lonDeg;
+    const nextLat = options?.latDeg ?? defaults.latDeg;
+    const targetGroundKm =
+      bodyId === "earth" && demSampler.getConfig() !== null ? sampleScaledElevationKm(nextLat, nextLon) : undefined;
     const nextState: TwinCameraState = {
       focusBodyId: bodyId,
-      lonDeg: options?.lonDeg ?? defaults.lonDeg,
-      latDeg: options?.latDeg ?? defaults.latDeg,
-      distanceKm: clampCameraDistanceKm(bodyId, options?.distanceKm ?? getDefaultFocusDistanceKm(bodyId)),
-      tiltRad: clampTiltRad(options?.tiltRad ?? defaults.tiltRad),
+      lonDeg: nextLon,
+      latDeg: nextLat,
+      distanceKm: clampCameraDistanceKm(
+        bodyId,
+        options?.distanceKm ?? getDefaultFocusDistanceKm(bodyId),
+        subsurfaceMode.allowUndergroundCamera,
+        targetGroundKm,
+      ),
+      tiltRad: clampTiltRad(options?.tiltRad ?? defaults.tiltRad, subsurfaceMode.allowUndergroundCamera),
       bearingRad: options?.bearingRad ?? 0,
     };
 
     if (isTiledSurfaceBody(bodyId)) {
       gpu?.tileManager.warmBaseTiles(bodyId, basemapMode, utcImageryDate);
+    }
+    // Prefetch target DEM tiles immediately on flyTo so terrain elevation is warm on arrival!
+    if (bodyId === "earth") {
+      const demCfg = demSampler.getConfig();
+      if (demCfg) {
+        const earthR = getBodyPhysicalRadiusKm("earth");
+        const arrivalAltKm = Math.max(0.05, Math.abs(nextState.distanceKm - earthR));
+        const demTiles = computeFlyToDemPrefetchTiles(
+          nextState.latDeg,
+          nextState.lonDeg,
+          arrivalAltKm,
+          demCfg.minZoom ?? 0,
+          demCfg.maxZoom ?? 14,
+          earthR,
+        );
+        for (const t of demTiles) {
+          void demSampler.prefetchTile(t.z, t.x, t.y);
+        }
+      }
     }
 
     const reducedMotion =
@@ -7256,6 +8915,20 @@ export function createDigitalTwinRenderer(
     mountModel,
     setModelState,
     removeModel,
+    setSubsurfaceMode,
+    getSubsurfaceMode,
+    setSurfaceMesh,
+    removeSurfaceMesh,
+    setCurtainLayer,
+    removeCurtainLayer,
+    setTubularPaths,
+    removeTubularPath,
+    setDepthClip,
+    getDepthClip,
+    sampleSubsurface,
+    zoomBy,
+    setOrientation,
+    getCameraView,
     getFocusBodyId: () => camera.focusBodyId,
     getCameraState: () => camera,
     getLatestSnapshot: () => latestSnapshot,
@@ -7273,6 +8946,10 @@ export function createDigitalTwinRenderer(
         overlayCount: geoJsonOverlays.size,
         modelCount: mountedModels.size,
         loadedModelCount,
+        surfaceMeshCount: surfaceMeshes.size,
+        curtainLayerCount: curtainLayers.size,
+        tubularPathCount: tubularPaths.size,
+        subsurfaceEnabled: subsurfaceMode.enabled,
       };
     },
   };

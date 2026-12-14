@@ -62,7 +62,11 @@ import {
 // Re-export all Fabric Overlay types, DEM decoders/sampler, and GLB loader/ENU math
 export type {
   AltitudeMode,
+  CameraOrientationInput,
+  CurtainLayerSpec,
+  CurtainLiveMaskSpec,
   CustomRasterLayerSpec,
+  DepthClipConfig,
   FeatureSelectEvent,
   FeatureSelectKind,
   GeoJsonFeature,
@@ -81,6 +85,7 @@ export type {
   Model3dSpec,
   Model3dStatePatch,
   PactGlobeBasemap,
+  PactGlobeCameraView,
   PactGlobeConfig,
   PactGlobeFlyToTarget,
   PactGlobeHandle,
@@ -89,6 +94,15 @@ export type {
   PublicFeedsConfig,
   QldPublicFeedsConfig,
   SubsolarPointState,
+  SubsurfaceColorRamp,
+  SubsurfaceColorStop,
+  SubsurfaceModeConfig,
+  SubsurfaceModeState,
+  SubsurfaceSampleHit,
+  SubsurfaceSampleResult,
+  SurfaceMeshAnchor,
+  SurfaceMeshFormat,
+  SurfaceMeshSpec,
   TerrainDemConfig,
   TerrainDemEncoding,
   Timeline4dConfig,
@@ -96,7 +110,52 @@ export type {
   TimelineMilestone,
   TimelineMilestoneKind,
   TimelineMilestoneSeverity,
+  TubularPathSpec,
 } from "./fabric-overlay-types.js";
+
+export {
+  barycentricInTriangle2D,
+  bodyFixedKmToGeo,
+  buildCurtainBuffers,
+  buildSubsurfaceModelRtcMatrix,
+  buildSubsurfaceNormalMatrix,
+  buildSurfaceMeshBuffers,
+  buildTubularPathBuffers,
+  closestRaySegmentDistance,
+  computeEffectiveSubsurfaceElevM,
+  computeFlyToDemPrefetchTiles,
+  computeParallelTransportFrames,
+  DEFAULT_SUBSURFACE_MODE_STATE,
+  encodeSurfaceMeshBinary,
+  geoToBodyFixedKm,
+  haversineDistanceM,
+  intersectRayTriangle,
+  isElevationWithinDepthClip,
+  isPointCutOut,
+  isPointInClipPolygon,
+  MAX_CLIP_POLYGON_VERTICES,
+  normalizeClipPolygon,
+  normalizeCurtainLiveMask,
+  normalizeSubsurfaceMode,
+  parseSurfaceMeshBinary,
+  parseSurfaceMeshGlb,
+  parseSurfaceMeshJson,
+  pickCurtainRay,
+  pickSurfaceMeshRay,
+  pickTubularPathRay,
+  sampleColorRamp,
+  sampleSubsurfaceAtLatLon,
+  SURFACE_MESH_BINARY_MAGIC,
+  SURFACE_MESH_BINARY_VERSION,
+  worldRayToAnchorLocalRay,
+  type AnchorRelativeMeshBuffers,
+  type CurtainMeshBuffers,
+  type NormalizedCurtainLiveMask,
+  type ParsedSurfaceMeshData,
+  type SubsurfaceRayHit,
+  type SubsurfaceSampleLayerInputs,
+  type TubularPathBuffers,
+} from "./subsurface-math.js";
 
 export {
   buildDemTileUrl,
@@ -141,6 +200,7 @@ export {
   filterOverlaysAtTime,
   interpolateScheduleIso,
   isWithinTemporalWindow,
+  MAX_TILE_ZOOM,
   normalizePublicTruthBaseUrl,
   resolvePublicFeedsFlags,
   resolveTimelineState,
@@ -183,14 +243,16 @@ function resolveInitialSdkCamera(config: PactGlobeConfig): TwinCameraState {
   const focusBodyId = initialBody === "system" ? "sun" : initialBody;
   if (config.initialView && isTiledSurfaceBody(focusBodyId)) {
     const r = getBodyPhysicalRadiusKm(focusBodyId);
+    const allowUnderground = config.subsurfaceMode?.enabled === true && config.subsurfaceMode?.allowUndergroundCamera === true;
+    const minAltKm = allowUnderground ? -50 : 0.025;
     const altKm =
       typeof config.initialView.altitudeKm === "number" && Number.isFinite(config.initialView.altitudeKm)
-        ? Math.max(0.25, config.initialView.altitudeKm)
+        ? Math.max(minAltKm, config.initialView.altitudeKm)
         : Math.max(25, r * 0.6);
-    const tiltRad = clampTiltRad((config.initialView.pitchDeg ?? 20) * DEG2RAD);
+    const tiltRad = clampTiltRad((config.initialView.pitchDeg ?? 20) * DEG2RAD, allowUnderground);
     const bearingRad = (config.initialView.bearingDeg ?? 0) * DEG2RAD;
     // Offset sub-camera point backward along -bearing so pitched initialView frames target (lat, lon) dead center
-    const groundShiftKm = Math.min(r * 0.35, altKm * Math.tan(tiltRad));
+    const groundShiftKm = Math.min(r * 0.35, Math.max(0, altKm) * Math.tan(Math.min(1.38, tiltRad)));
     const shiftDeg = (groundShiftKm / r) * (180 / Math.PI);
     const latDeg = Math.max(-84, Math.min(84, config.initialView.lat - shiftDeg * Math.cos(bearingRad)));
     const cosLat = Math.max(0.15, Math.cos(config.initialView.lat * DEG2RAD));
@@ -558,6 +620,25 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
       void twin.mountModel(model);
     }
   }
+  if (config.subsurfaceMode) {
+    twin.setSubsurfaceMode(config.subsurfaceMode);
+  }
+  if (config.depthClip !== undefined) {
+    twin.setDepthClip(config.depthClip);
+  }
+  if (config.surfaceMeshes) {
+    for (const mesh of config.surfaceMeshes) {
+      void twin.setSurfaceMesh(mesh);
+    }
+  }
+  if (config.curtainLayers) {
+    for (const curtain of config.curtainLayers) {
+      void twin.setCurtainLayer(curtain);
+    }
+  }
+  if (config.tubularPaths) {
+    twin.setTubularPaths(config.tubularPaths);
+  }
   applyTimelineMode(timelineState.mode, false);
 
   // --- Read-Only Public 4D Feed Pass-Through ---
@@ -852,13 +933,14 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
 
   function handleFlyTo(target: PactGlobeFlyToTarget): void {
     const bodyId = target.bodyId ?? twin.getFocusBodyId();
+    const minAltKm = twin.getSubsurfaceMode().allowUndergroundCamera ? -50 : 0.025;
     if (isTiledSurfaceBody(bodyId) && target.lat !== undefined && target.lon !== undefined) {
       const r = getBodyPhysicalRadiusKm(bodyId);
       const altKm = target.altitudeKm ?? Math.max(5, twin.getCameraState().distanceKm - r);
       twin.flyToBody(bodyId, {
         lonDeg: target.lon,
         latDeg: target.lat,
-        distanceKm: r + Math.max(0.25, altKm),
+        distanceKm: r + Math.max(minAltKm, altKm),
         ...(target.durationMs !== undefined ? { durationMs: target.durationMs } : {}),
         instant: target.durationMs === 0,
       });
@@ -869,7 +951,7 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
         ...(target.lat !== undefined ? { latDeg: target.lat } : {}),
         ...(target.lon !== undefined ? { lonDeg: target.lon } : {}),
         ...(target.altitudeKm !== undefined
-          ? { distanceKm: getBodyPhysicalRadiusKm(bodyId) + Math.max(0.25, target.altitudeKm) }
+          ? { distanceKm: getBodyPhysicalRadiusKm(bodyId) + Math.max(minAltKm, target.altitudeKm) }
           : {}),
         ...(target.durationMs !== undefined ? { durationMs: target.durationMs } : {}),
         instant: target.durationMs === 0,
@@ -894,6 +976,20 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     setModelState: (modelId, patch) => twin.setModelState(modelId, patch),
     removeModel: (modelId) => twin.removeModel(modelId),
     setTerrainDem: (demConfig) => twin.setTerrainDem(demConfig),
+    setSubsurfaceMode: (opts) => twin.setSubsurfaceMode(opts),
+    getSubsurfaceMode: () => twin.getSubsurfaceMode(),
+    setSurfaceMesh: (spec) => twin.setSurfaceMesh(spec),
+    removeSurfaceMesh: (id) => twin.removeSurfaceMesh(id),
+    setCurtainLayer: (spec) => twin.setCurtainLayer(spec),
+    removeCurtainLayer: (id) => twin.removeCurtainLayer(id),
+    setTubularPaths: (paths) => twin.setTubularPaths(paths),
+    removeTubularPath: (id) => twin.removeTubularPath(id),
+    setDepthClip: (clip) => twin.setDepthClip(clip),
+    getDepthClip: () => twin.getDepthClip(),
+    sampleSubsurface: (lat, lon) => twin.sampleSubsurface(lat, lon),
+    zoomBy: (factor, screenAnchor) => twin.zoomBy(factor, screenAnchor),
+    setOrientation: (orientation) => twin.setOrientation(orientation),
+    getCameraView: () => twin.getCameraView(),
     setTimelineConfig: (tlConfig) => {
       timelineState = resolveTimelineState(tlConfig);
       hasScheduleCapability =

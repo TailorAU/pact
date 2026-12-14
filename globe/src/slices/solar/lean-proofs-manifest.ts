@@ -9,7 +9,55 @@
 
 export type LeanProofDomain = "foundation" | "orbital" | "frames" | "causality";
 
+export type PactPhysicsDomain =
+  | "codata"
+  | "elements"
+  | "materials"
+  | "mass"
+  | "thermo"
+  | "mechanics"
+  | "electromag"
+  | "geometry4d";
+
 export type StandardLeanAxiom = "propext" | "Classical.choice" | "Quot.sound";
+
+export interface PactPhysicsTheoremEntry {
+  readonly id: string;
+  readonly domain: PactPhysicsDomain;
+  readonly module: string;
+  readonly theoremName: string;
+  readonly challengeSpecName: string | null;
+  readonly physicalLawStatement: string;
+  readonly leanFilePath: string;
+  readonly challengeFilePath: string | null;
+  readonly kernelStatus: "verified";
+  readonly axioms: readonly StandardLeanAxiom[];
+  readonly sorryCount: 0;
+  readonly nativeDecideCount: 0;
+  readonly leanVersion: "4.36.0";
+}
+
+export interface PactPhysicsSuiteManifest {
+  readonly suite: "PactPhysics";
+  readonly leanVersion: "4.36.0";
+  readonly lakeVersion: "5.0.0";
+  readonly toolchain: "leanprover/lean4:v4.36.0";
+  readonly stdlibOnly: true;
+  readonly auditFilePath: "globe/proofs/PactPhysics/Audit.lean";
+  readonly allowedAxioms: readonly StandardLeanAxiom[];
+  readonly elementCount: 118;
+  readonly codataConstantCount: 11;
+  readonly certifiedMaterialCount: 19;
+  readonly conservationModules: readonly ["Mass", "Thermo", "Mechanics", "ElectroMag", "Geometry4D"];
+  readonly totalTheorems: number;
+  readonly verifiedTheorems: number;
+  readonly sorryCount: 0;
+  readonly admitCount: 0;
+  readonly nativeDecideCount: 0;
+  readonly customAxiomCount: 0;
+  readonly domains: Readonly<Record<PactPhysicsDomain, number>>;
+  readonly theorems: readonly PactPhysicsTheoremEntry[];
+}
 
 export interface LeanProofTheoremEntry {
   readonly id: string;
@@ -43,7 +91,19 @@ export interface LeanProofSuiteManifest {
   readonly customAxiomCount: 0;
   readonly domains: Readonly<Record<LeanProofDomain, number>>;
   readonly theorems: readonly LeanProofTheoremEntry[];
+  readonly pactPhysics: PactPhysicsSuiteManifest;
 }
+
+export const PACT_PHYSICS_DOMAINS: readonly PactPhysicsDomain[] = [
+  "codata",
+  "elements",
+  "materials",
+  "mass",
+  "thermo",
+  "mechanics",
+  "electromag",
+  "geometry4d",
+] as const;
 
 export const LEAN_PROOF_DOMAINS: readonly LeanProofDomain[] = [
   "foundation",
@@ -653,6 +713,434 @@ export const LEAN_PROOF_THEOREMS: readonly LeanProofTheoremEntry[] = [
   },
 ] as const;
 
+export const PACT_PHYSICS_THEOREMS: readonly PactPhysicsTheoremEntry[] = [
+  // ── CODATA 2022 & SI-2019 Exact Rational Foundation ──
+  {
+    id: "lean4:physics:codata:gas_constant_identity",
+    domain: "codata",
+    module: "PactPhysics.Foundation.CODATA",
+    theoremName: "codata_gas_constant_identity",
+    challengeSpecName: null,
+    physicalLawStatement: "Exact SI-2019 CODATA identity: molar gas constant R ∈ N_A · k_B.",
+    leanFilePath: "globe/proofs/PactPhysics/Foundation/CODATA.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:codata:faraday_identity",
+    domain: "codata",
+    module: "PactPhysics.Foundation.CODATA",
+    theoremName: "codata_faraday_identity",
+    challengeSpecName: null,
+    physicalLawStatement: "Exact SI-2019 CODATA identity: Faraday constant F ∈ N_A · e.",
+    leanFilePath: "globe/proofs/PactPhysics/Foundation/CODATA.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:codata:em_wave_speed_identity",
+    domain: "codata",
+    module: "PactPhysics.Foundation.CODATA",
+    theoremName: "codata_em_wave_speed_identity",
+    challengeSpecName: null,
+    physicalLawStatement: "Electromagnetic vacuum wave-speed closure: 1 ∈ c² · μ_0 · ε_0.",
+    leanFilePath: "globe/proofs/PactPhysics/Foundation/CODATA.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── All 118 IUPAC Periodic Table Elements (Z = 1..118) ──
+  {
+    id: "lean4:physics:elements:iupac_118_complete",
+    domain: "elements",
+    module: "PactPhysics.Matter.Elements",
+    theoremName: "iupac_118_complete",
+    challengeSpecName: null,
+    physicalLawStatement: "Complete IUPAC periodic table contains exactly 118 unique sequential elements (Z = 1..118) with strictly positive atomic masses.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Elements.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:elements:galvanic_cu_al_risk",
+    domain: "elements",
+    module: "PactPhysics.Matter.Elements",
+    theoremName: "galvanic_cu_al_exceeds_threshold",
+    challengeSpecName: null,
+    physicalLawStatement: "Galvanic potential ordering: |E°(Cu) - E°(Al)| > 0.30 V (bimetallic corrosion risk) while |E°(Cu) - E°(Cu)| = 0.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Elements.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:elements:metal_resistivity_monotone",
+    domain: "elements",
+    module: "PactPhysics.Matter.Elements",
+    theoremName: "metal_resistivity_temp_monotone",
+    challengeSpecName: null,
+    physicalLawStatement: "Electrical resistivity ρ_e(T) = ρ_0(1 + α(T - T_0)) is strictly increasing with temperature for Cu, Al, and Fe.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Elements.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Certified Engineering Molecules, Alloys & Soil/Rock Materials ──
+  {
+    id: "lean4:physics:materials:stoichiometric_closure",
+    domain: "materials",
+    module: "PactPhysics.Matter.Materials",
+    theoremName: "all_compounds_stoichiometric_closure",
+    challengeSpecName: null,
+    physicalLawStatement: "Exact stoichiometric mass-fraction closure ∑ w_i = 1 across H2O, CO2, H2, CH4, NH3, LiFePO4, SiC, SiO2, alloys, concretes, and geological media.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Materials.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:materials:lifepo4_faraday_capacity",
+    domain: "materials",
+    module: "PactPhysics.Matter.Materials",
+    theoremName: "lifepo4_faraday_specific_capacity",
+    challengeSpecName: null,
+    physicalLawStatement: "Faraday theoretical specific capacity of LiFePO4 (F / (3.6 · M)) lies strictly within [169, 171] mAh/g.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Materials.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:materials:paschen_air_breakdown_margin",
+    domain: "materials",
+    module: "PactPhysics.Matter.Materials",
+    theoremName: "paschen_air_breakdown_margin",
+    challengeSpecName: null,
+    physicalLawStatement: "Paschen/Peek air dielectric breakdown clearance envelope with coastal salinity derating.",
+    leanFilePath: "globe/proofs/PactPhysics/Matter/Materials.lean",
+    challengeFilePath: null,
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Conservation Law 1: Mass & Stoichiometry ──
+  {
+    id: "lean4:physics:mass:conservation_closure",
+    domain: "mass",
+    module: "PactPhysics.Laws.Mass",
+    theoremName: "mass_conservation_closure",
+    challengeSpecName: "mass_conservation_closure_spec",
+    physicalLawStatement: "Multi-component mass conservation ∑ m_in = ∑ m_out and stoichiometric mass-fraction closure ∑ w_i = 1.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mass/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mass/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:mass:zero_water_cooling_balance",
+    domain: "mass",
+    module: "PactPhysics.Laws.Mass",
+    theoremName: "zero_water_cooling_balance",
+    challengeSpecName: "zero_water_cooling_balance_spec",
+    physicalLawStatement: "Closed-loop dry cooling with zero makeup and zero evaporation discharges exactly zero water (m_discharge = 0).",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mass/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mass/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:mass:stormwater_containment_balance",
+    domain: "mass",
+    module: "PactPhysics.Laws.Mass",
+    theoremName: "stormwater_containment_balance",
+    challengeSpecName: "stormwater_containment_balance_spec",
+    physicalLawStatement: "Bunded containment volume V_bund >= V_runoff guarantees zero overflow release across a Fabric-to-Fabric seam.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mass/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mass/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Conservation Law 2: Thermodynamics ──
+  {
+    id: "lean4:physics:thermo:clausius_dry_cooling_approach",
+    domain: "thermo",
+    module: "PactPhysics.Laws.Thermo",
+    theoremName: "clausius_dry_cooling_approach",
+    challengeSpecName: "clausius_dry_cooling_approach_spec",
+    physicalLawStatement: "Second Law of Thermodynamics (Clausius): spontaneous dry heat rejection requires T_amb < T_fluid with strictly positive approach margin.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:thermo:carnot_efficiency_bound",
+    domain: "thermo",
+    module: "PactPhysics.Laws.Thermo",
+    theoremName: "carnot_efficiency_bound",
+    challengeSpecName: "carnot_efficiency_bound_spec",
+    physicalLawStatement: "Carnot upper bound: any cyclic heat engine operating between T_c < T_h satisfies η <= 1 - T_c / T_h < 1.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:thermo:stefan_boltzmann_flux_bound",
+    domain: "thermo",
+    module: "PactPhysics.Laws.Thermo",
+    theoremName: "stefan_boltzmann_flux_bound",
+    challengeSpecName: "stefan_boltzmann_flux_bound_spec",
+    physicalLawStatement: "Stefan-Boltzmann radiant heat flux q'' = ε · F · σ_SB · (T⁴ - T_amb⁴) bounded below safe boundary radiation threshold.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Thermo/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Conservation Law 3: Structural Mechanics & Acoustics ──
+  {
+    id: "lean4:physics:mechanics:euler_buckling_bound",
+    domain: "mechanics",
+    module: "PactPhysics.Laws.Mechanics",
+    theoremName: "euler_buckling_bound",
+    challengeSpecName: "euler_buckling_bound_spec",
+    physicalLawStatement: "Euler critical buckling load P_cr = π² E I / L_eff² certified rational envelope with structural factor of safety.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:mechanics:von_mises_yield_margin",
+    domain: "mechanics",
+    module: "PactPhysics.Laws.Mechanics",
+    theoremName: "von_mises_yield_margin",
+    challengeSpecName: "von_mises_yield_margin_spec",
+    physicalLawStatement: "Von Mises equivalent stress margin σ_vm <= σ_y / FOS under static equilibrium ∑ F = 0, ∑ M = 0.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:mechanics:rankine_active_pressure",
+    domain: "mechanics",
+    module: "PactPhysics.Laws.Mechanics",
+    theoremName: "rankine_active_pressure",
+    challengeSpecName: "rankine_active_pressure_spec",
+    physicalLawStatement: "Rankine active earth pressure coefficient K_a = (1 - sin φ)/(1 + sin φ) ∈ [1/4, 1/2] (exact 1/3 at φ = 30°).",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:mechanics:iso9613_spherical_attenuation",
+    domain: "mechanics",
+    module: "PactPhysics.Laws.Mechanics",
+    theoremName: "iso9613_spherical_attenuation",
+    challengeSpecName: "iso9613_spherical_attenuation_spec",
+    physicalLawStatement: "Acoustic inverse-square spherical spreading L_p = L_w - 20 log10(r) - 11 bounded against boundary dB(A) limit.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Mechanics/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Conservation Law 4: Electromagnetism & Power ──
+  {
+    id: "lean4:physics:electromag:joule_loss_voltage_scaling",
+    domain: "electromag",
+    module: "PactPhysics.Laws.ElectroMag",
+    theoremName: "joule_loss_voltage_scaling",
+    challengeSpecName: "joule_loss_voltage_scaling_spec",
+    physicalLawStatement: "1/V² Joule-loss scaling theorem: raising bus voltage by ratio k reduces I²R loss by exact factor 1/k² at equal power and conductor.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:electromag:ieee80_epr_bound",
+    domain: "electromag",
+    module: "PactPhysics.Laws.ElectroMag",
+    theoremName: "ieee80_epr_bound",
+    challengeSpecName: "ieee80_epr_bound_spec",
+    physicalLawStatement: "IEEE 80 Earth Potential Rise EPR = I_f · R_g and conservative boundary step/touch voltage limit.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:electromag:kirchhoff_node_balance",
+    domain: "electromag",
+    module: "PactPhysics.Laws.ElectroMag",
+    theoremName: "kirchhoff_node_balance",
+    challengeSpecName: "kirchhoff_node_balance_spec",
+    physicalLawStatement: "Kirchhoff current/power conservation: P_in = P_out + P_loss with strictly non-negative resistive dissipation.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/ElectroMag/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  // ── Conservation Law 5: 4D Geometry & Confidential Seam Clearance ──
+  {
+    id: "lean4:physics:geometry4d:sat_3d_separated_implies_disjoint",
+    domain: "geometry4d",
+    module: "PactPhysics.Laws.Geometry4D",
+    theoremName: "sat_3d_separated_implies_disjoint",
+    challengeSpecName: "sat_3d_separated_implies_disjoint_spec",
+    physicalLawStatement: "3D Separating Axis Theorem (SAT): strict axis separation on X, Y, or Z implies empty spatial intersection.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:geometry4d:time_window_corridor_non_overlap",
+    domain: "geometry4d",
+    module: "PactPhysics.Laws.Geometry4D",
+    theoremName: "time_window_corridor_non_overlap",
+    challengeSpecName: "time_window_corridor_non_overlap_spec",
+    physicalLawStatement: "4D Spacetime Corridor Sweep: two assets sharing a 3D zone with disjoint [t_0, t_1] windows never collide.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+  {
+    id: "lean4:physics:geometry4d:cross_seam_boundary_clearance",
+    domain: "geometry4d",
+    module: "PactPhysics.Laws.Geometry4D",
+    theoremName: "cross_seam_boundary_clearance",
+    challengeSpecName: "cross_seam_boundary_clearance_spec",
+    physicalLawStatement: "Cross-Seam Confidential Clearance: disjoint outer Fabric boundary envelopes certify zero clash for all interior sub-volumes without disclosing interior geometry.",
+    leanFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Proof.lean",
+    challengeFilePath: "globe/proofs/PactPhysics/Laws/Geometry4D/Challenge.lean",
+    kernelStatus: "verified",
+    axioms: STANDARD_LEAN_AXIOMS,
+    sorryCount: 0,
+    nativeDecideCount: 0,
+    leanVersion: "4.36.0",
+  },
+] as const;
+
+export function buildPactPhysicsSuiteManifest(domain?: PactPhysicsDomain): PactPhysicsSuiteManifest {
+  const filtered = domain
+    ? PACT_PHYSICS_THEOREMS.filter((t) => t.domain === domain)
+    : PACT_PHYSICS_THEOREMS;
+
+  const domainCounts: Record<PactPhysicsDomain, number> = {
+    codata: 0,
+    elements: 0,
+    materials: 0,
+    mass: 0,
+    thermo: 0,
+    mechanics: 0,
+    electromag: 0,
+    geometry4d: 0,
+  };
+  for (const t of filtered) {
+    domainCounts[t.domain] += 1;
+  }
+
+  return {
+    suite: "PactPhysics",
+    leanVersion: "4.36.0",
+    lakeVersion: "5.0.0",
+    toolchain: "leanprover/lean4:v4.36.0",
+    stdlibOnly: true,
+    auditFilePath: "globe/proofs/PactPhysics/Audit.lean",
+    allowedAxioms: STANDARD_LEAN_AXIOMS,
+    elementCount: 118,
+    codataConstantCount: 11,
+    certifiedMaterialCount: 19,
+    conservationModules: ["Mass", "Thermo", "Mechanics", "ElectroMag", "Geometry4D"],
+    totalTheorems: filtered.length,
+    verifiedTheorems: filtered.length,
+    sorryCount: 0,
+    admitCount: 0,
+    nativeDecideCount: 0,
+    customAxiomCount: 0,
+    domains: domainCounts,
+    theorems: filtered,
+  };
+}
+
 export function buildLeanProofSuiteManifest(domain?: LeanProofDomain): LeanProofSuiteManifest {
   const filtered = domain
     ? LEAN_PROOF_THEOREMS.filter((t) => t.domain === domain)
@@ -684,5 +1172,6 @@ export function buildLeanProofSuiteManifest(domain?: LeanProofDomain): LeanProof
     customAxiomCount: 0,
     domains: domainCounts,
     theorems: filtered,
+    pactPhysics: buildPactPhysicsSuiteManifest(),
   };
 }

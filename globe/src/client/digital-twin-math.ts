@@ -1230,9 +1230,12 @@ export function computeSolarHemisphereCameraLonLat(
   side: SunHemisphereView,
 ): { readonly lonDeg: number; readonly latDeg: number } {
   const offsetDeg = side === "earth-facing" ? 0 : side === "limb" ? 90 : 180;
+  // Earth-facing sits squarely on the Sun->Earth GOES-19 line of sight (0 deg elevation offset)
+  // so 100% of the visible silhouette is observed Earth-facing disk; limb/far-side keep a gentle +6 deg tilt.
+  const latOffsetDeg = side === "earth-facing" ? 0 : 6;
   return {
     lonDeg: wrapLonDeg(basis.observerEclipticLonDeg + offsetDeg),
-    latDeg: clampLatDeg(basis.observerEclipticLatDeg + 6),
+    latDeg: clampLatDeg(basis.observerEclipticLatDeg + latOffsetDeg),
   };
 }
 

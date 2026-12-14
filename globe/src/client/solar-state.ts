@@ -855,21 +855,29 @@ export function formatSunHemisphereViewLabel(
   side: LiveSunHemisphereSide,
   channel: LiveSunChannel,
   subEarthLatDeg?: number,
+  mode: LiveSunMode = "live",
 ): string {
-  if (channel === "off") {
+  if (channel === "off" || mode === "off") {
     return "Procedural 360° photosphere (Live EUV off)";
   }
   const b0Suffix =
     typeof subEarthLatDeg === "number" && Number.isFinite(subEarthLatDeg)
       ? ` · B₀ ${subEarthLatDeg >= 0 ? "+" : ""}${subEarthLatDeg.toFixed(1)}°`
       : "";
+  if (side === "far-side") {
+    return `Viewing: Far side (unobserved by GOES-19)${b0Suffix}`;
+  }
+  const sideLabel = side === "earth-facing" ? "Earth-facing" : "Earth limb";
+  if (mode === "loading") {
+    return `Viewing: ${sideLabel} (loading GOES-19...)${b0Suffix}`;
+  }
+  if (mode === "fallback") {
+    return `Viewing: ${sideLabel} (GOES-19 unavailable · procedural)${b0Suffix}`;
+  }
   if (side === "earth-facing") {
     return `Viewing: Earth-facing (GOES-19 live)${b0Suffix}`;
   }
-  if (side === "limb") {
-    return `Viewing: Earth limb (GOES-19 horizon)${b0Suffix}`;
-  }
-  return `Viewing: Far side (unobserved by GOES-19)${b0Suffix}`;
+  return `Viewing: Earth limb (GOES-19 horizon)${b0Suffix}`;
 }
 
 export interface LiveSunCropRect {

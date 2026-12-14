@@ -2821,10 +2821,10 @@ void main() {
     midTint = vec3(1.0, 0.88, 0.38);
     coreTint = vec3(1.0, 0.98, 0.80);
   } else if (uSunChannelId == 3) {
-    // 195 A warm amber-emerald
-    outerTint = vec3(0.22, 0.70, 0.36);
-    midTint = vec3(0.76, 0.94, 0.48);
-    coreTint = vec3(0.94, 1.0, 0.82);
+    // 195 A warm copper-amber corona (matches NOAA GOES-19 SUVI 195 A composite colormap)
+    outerTint = vec3(0.76, 0.40, 0.10);
+    midTint = vec3(0.96, 0.68, 0.28);
+    coreTint = vec3(1.0, 0.90, 0.66);
   }
 
   if (uSunChannelId > 0) {
@@ -2891,11 +2891,18 @@ void main() {
   vec3 sEqY = normalize(cross(sPole, sEqX));
   vec3 helioP = vec3(dot(n, sEqX), dot(n, sEqY), dot(n, sPole));
 
-  // Animated 3D heliographic solar convection granulation (zero pole pinching)
-  float g1 = sin(helioP.x * 18.0 + uTime * 0.25) * cos(helioP.y * 19.0 - uTime * 0.20) * sin(helioP.z * 17.0 + uTime * 0.16);
-  float g2 = sin(helioP.x * 37.0 - helioP.y * 29.0 + uTime * 0.36) * cos(helioP.z * 34.0 + helioP.x * 23.0 - uTime * 0.30);
-  float g3 = cos(helioP.y * 62.0 + helioP.z * 54.0 + uTime * 0.48);
-  float gran = clamp(0.52 + 0.26 * g1 + 0.14 * g2 + 0.08 * g3, 0.0, 1.0);
+  // Organic 3D heliographic solar convection granulation (rotated multi-octave waves, zero plaid/pole pinching)
+  vec3 gp = helioP;
+  vec3 gw = vec3(
+    sin(dot(gp, vec3(7.3, 11.1, -5.9)) + uTime * 0.14),
+    cos(dot(gp, vec3(-9.7, 6.4, 10.3)) - uTime * 0.12),
+    sin(dot(gp, vec3(6.1, -10.8, 8.7)) + uTime * 0.10)
+  );
+  vec3 q = gp + gw * 0.11;
+  float g1 = sin(dot(q, vec3(14.2, -11.6, 8.9)) + uTime * 0.22) * cos(dot(q, vec3(9.4, 15.1, -10.7)) - uTime * 0.18);
+  float g2 = sin(dot(q, vec3(-24.5, 19.3, 21.8)) + uTime * 0.32) * cos(dot(q, vec3(18.7, 26.2, 14.9)) - uTime * 0.26);
+  float g3 = sin(dot(q, vec3(41.0, -33.0, 29.0)) + uTime * 0.42) * 0.5 + cos(dot(q, vec3(-29.0, -37.0, 44.0)) - uTime * 0.36) * 0.5;
+  float gran = clamp(0.52 + 0.25 * g1 + 0.15 * g2 + 0.08 * g3, 0.0, 1.0);
 
   if (uLiveSunEnabled == 0) {
     float limb = pow(ndotv, 0.45);
@@ -2932,8 +2939,8 @@ void main() {
     chanEdgeCol = vec3(0.92, 0.58, 0.08);
     chanHotCol = vec3(1.00, 0.92, 0.50);
   } else if (uSunChannelId == 3) {
-    chanEdgeCol = vec3(0.24, 0.72, 0.36);
-    chanHotCol = vec3(0.80, 0.96, 0.56);
+    chanEdgeCol = vec3(0.78, 0.44, 0.14);
+    chanHotCol = vec3(0.98, 0.80, 0.44);
   }
 
   float limbBright = pow(1.0 - ndotv, 2.2) * (0.18 + 0.10 * gran);
@@ -9653,8 +9660,11 @@ export function createDigitalTwinRenderer(
     setLiveSunChannel: (nextChannel) => {
       const safeChannel: LiveSunChannel = isLiveSunChannel(nextChannel) ? nextChannel : "304";
       liveSunChannel = safeChannel;
-      hostContainer.dataset["sunChannel"] = safeChannel;
       gpu?.liveSunManager.setChannel(safeChannel);
+      const nextState = gpu?.liveSunManager.getState() ?? createInitialLiveSunState(safeChannel);
+      hostContainer.dataset["sunChannel"] = nextState.channel;
+      hostContainer.dataset["sunMode"] = nextState.mode;
+      hostContainer.dataset["sunFramesLoaded"] = String(nextState.loadedFrames);
       if (!running) {
         renderFrame(0);
       }

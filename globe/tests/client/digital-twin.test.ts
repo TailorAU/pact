@@ -716,6 +716,12 @@ test("Heliocentric Earth-locked GOES-19 solar projection: 7.25° pole, seasonal 
     const camPos = vec3Scale(camDir, getBodyPhysicalRadiusKm("sun") * 4.5);
     const classified = classifySunCameraHemisphere(camPos, sunOrigin, decBasis);
     assert.equal(classified.side, expectedSide);
+    if (expectedSide === "earth-facing") {
+      assert.ok(
+        classified.facingDot > 0.9999,
+        `Expected Earth-facing camera squarely on Sun->Earth line of sight (facingDot > 0.9999), got ${classified.facingDot}`,
+      );
+    }
   }
 
   // 6. Extensibility: future spacecraft viewpoint (e.g. STEREO-A 55 deg ahead of Earth) & degenerate edge cases
@@ -744,10 +750,15 @@ test("Heliocentric Earth-locked GOES-19 solar projection: 7.25° pole, seasonal 
   assert.ok(Math.abs(vec3Length(polarFallback.north) - 1) < 1e-12);
   assert.ok(Math.abs(vec3Dot(polarFallback.dir, polarFallback.right)) < 1e-12);
 
-  // 7. Honest Sun inspector copy helpers
+  // 7. Honest Sun inspector copy helpers across live, loading, fallback, and off modes
   assert.equal(LIVE_SUN_HEMISPHERE_NOTICE, "Earth-facing hemisphere (GOES-19) · Far side unobserved");
-  assert.match(formatSunHemisphereViewLabel("earth-facing", "304", -0.9), /Earth-facing.*GOES-19.*-0\.9°/);
-  assert.match(formatSunHemisphereViewLabel("limb", "171", 7.2), /Earth limb.*\+7\.2°/);
-  assert.match(formatSunHemisphereViewLabel("far-side", "195"), /Far side.*unobserved/i);
+  assert.match(formatSunHemisphereViewLabel("earth-facing", "304", -0.9, "live"), /Earth-facing.*GOES-19 live.*-0\.9°/);
+  assert.match(formatSunHemisphereViewLabel("limb", "171", 7.2, "live"), /Earth limb.*\+7\.2°/);
+  assert.match(formatSunHemisphereViewLabel("earth-facing", "195", -0.8, "loading"), /loading GOES-19/);
+  assert.doesNotMatch(formatSunHemisphereViewLabel("earth-facing", "195", -0.8, "loading"), /GOES-19 live/);
+  assert.match(formatSunHemisphereViewLabel("earth-facing", "195", -0.8, "fallback"), /unavailable.*procedural/i);
+  assert.doesNotMatch(formatSunHemisphereViewLabel("earth-facing", "195", -0.8, "fallback"), /GOES-19 live/);
+  assert.match(formatSunHemisphereViewLabel("far-side", "195", -0.8, "live"), /Far side.*unobserved/i);
+  assert.match(formatSunHemisphereViewLabel("far-side", "195", -0.8, "loading"), /Far side.*unobserved/i);
   assert.match(formatSunHemisphereViewLabel("far-side", "off"), /Procedural/);
 });

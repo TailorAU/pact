@@ -469,11 +469,11 @@ export function verifyOobEnvelope(input, options) {
     if (recipientJwk.status === 'revoked' || recipientJwk.revoked === true) {
       return { ok: false, code: 'oob.kid_revoked', reason: `Recipient rkid is revoked: ${rkid}` };
     }
-    if (recipientJwk.use && recipientJwk.use !== 'enc') {
-      return { ok: false, code: 'oob.alg_disallowed', reason: `Recipient key ${rkid} is not authorized for enc` };
+    if (recipientJwk.use !== 'enc') {
+      return { ok: false, code: 'oob.alg_disallowed', reason: `Recipient key ${rkid} must declare use="enc" (got ${String(recipientJwk.use)})` };
     }
-    if (recipientJwk.alg && recipientJwk.alg !== ALLOWED_E2E_ENC) {
-      return { ok: false, code: 'oob.alg_disallowed', reason: `Recipient key ${rkid} alg mismatch` };
+    if (recipientJwk.alg !== ALLOWED_E2E_ENC) {
+      return { ok: false, code: 'oob.alg_disallowed', reason: `Recipient key ${rkid} must declare alg="${ALLOWED_E2E_ENC}" (got ${String(recipientJwk.alg)})` };
     }
     const validatedRecipient = validateP256Jwk(recipientJwk);
     if (!validatedRecipient.ok) {
@@ -567,11 +567,11 @@ export function verifyOobEnvelope(input, options) {
   if (jwk.status === 'revoked' || jwk.revoked === true) {
     return { ok: false, code: 'oob.kid_revoked', reason: `Signer kid is revoked: ${kid}` };
   }
-  if (jwk.use && jwk.use !== 'sig') {
-    return { ok: false, code: 'oob.alg_disallowed', reason: `Key ${kid} is not authorized for signing (use=${String(jwk.use)})` };
+  if (jwk.use !== 'sig') {
+    return { ok: false, code: 'oob.alg_disallowed', reason: `Key ${kid} must declare use="sig" (got ${String(jwk.use)})` };
   }
-  if (jwk.alg && jwk.alg !== ALLOWED_SIG_ALG) {
-    return { ok: false, code: 'oob.alg_disallowed', reason: `JWKS key ${kid} has disallowed alg: ${String(jwk.alg)}` };
+  if (jwk.alg !== ALLOWED_SIG_ALG) {
+    return { ok: false, code: 'oob.alg_disallowed', reason: `JWKS key ${kid} must declare alg="${ALLOWED_SIG_ALG}" (got ${String(jwk.alg)})` };
   }
 
   const validatedKey = validateP256Jwk(jwk);

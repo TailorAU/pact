@@ -426,6 +426,59 @@ runCheck('14-non-canonical-cbor', () => {
   return `${v.cases.length}/${v.cases.length} RFC 8949 §4.2 violations rejected fail-closed`;
 });
 
+// --- Regression: Pinned JWK missing/empty use or alg MUST fail closed (no key cross-use) ---
+runCheck('REG-01-jwk-use-alg-fail-closed', () => {
+  const v02 = loadVector('02-decide-res-signed.json');
+  const v06 = loadVector('06-e2e-encrypted-roundtrip.json');
+
+  const cloneJwksWithMutatedKey = (targetKid, mutator) => ({
+    ...jwks,
+    keys: jwks.keys.map((k) => {
+      if (k.kid !== targetKid) return k;
+      const copy = { ...k };
+      mutator(copy);
+      return copy;
+    }),
+  });
+
+  // mode=1: missing use, empty use, missing alg, empty alg, wrong use="enc"
+  for (const [label, mutator] of [
+    ['mode1-missing-use', (k) => { delete k.use; }],
+    ['mode1-empty-use', (k) => { k.use = ''; }],
+    ['mode1-missing-alg', (k) => { delete k.alg; }],
+    ['mode1-empty-alg', (k) => { k.alg = ''; }],
+    ['mode1-cross-use-enc', (k) => { k.use = 'enc'; }],
+  ]) {
+    const res = verifyOobEnvelope(hexToBytes(v02.cbor_hex), {
+      jwks: cloneJwksWithMutatedKey('node-alpha-sig-1', mutator),
+      now: v02.now,
+      clockSkewSeconds: v02.clock_skew_seconds,
+    });
+    assert.equal(res.ok, false, `${label} MUST fail closed`);
+    assert.equal(res.code, 'oob.alg_disallowed', `${label}: expected oob.alg_disallowed, got ${res.code}`);
+  }
+
+  // mode=2: missing use, empty use, missing alg, empty alg, wrong use="sig"
+  for (const [label, mutator] of [
+    ['mode2-missing-use', (k) => { delete k.use; }],
+    ['mode2-empty-use', (k) => { k.use = ''; }],
+    ['mode2-missing-alg', (k) => { delete k.alg; }],
+    ['mode2-empty-alg', (k) => { k.alg = ''; }],
+    ['mode2-cross-use-sig', (k) => { k.use = 'sig'; }],
+  ]) {
+    const res = verifyOobEnvelope(hexToBytes(v06.outer_e2e_cbor_hex), {
+      jwks: cloneJwksWithMutatedKey('node-beta-enc-1', mutator),
+      recipientPrivateKeys,
+      now: v06.now,
+      clockSkewSeconds: v06.clock_skew_seconds,
+    });
+    assert.equal(res.ok, false, `${label} MUST fail closed`);
+    assert.equal(res.code, 'oob.alg_disallowed', `${label}: expected oob.alg_disallowed, got ${res.code}`);
+  }
+
+  return '10/10 missing/empty/cross-use JWK use & alg cases rejected with oob.alg_disallowed';
+});
+
 // --- Zero-Drift Check ---
 runCheck('DRIFT-01-generate-vectors-check', () => {
   execFileSync(process.execPath, [path.join(__dirname, 'generate-vectors.mjs'), '--check'], {

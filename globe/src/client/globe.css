@@ -428,6 +428,41 @@ body {
   box-shadow: 0 0 10px rgba(232, 121, 249, 0.3);
 }
 
+.pg-sunlive-pill-btn {
+  border-color: rgba(251, 146, 60, 0.44);
+  color: #ffedd5;
+  font-family: var(--pg-mono);
+  letter-spacing: -0.01em;
+}
+
+.pg-sunlive-pill-btn[data-sun-channel="304"] {
+  background: linear-gradient(135deg, rgba(185, 28, 28, 0.72), rgba(194, 65, 12, 0.64));
+  border-color: #fb923c;
+  color: #fff7ed;
+  box-shadow: 0 0 11px rgba(249, 115, 22, 0.38);
+}
+
+.pg-sunlive-pill-btn[data-sun-channel="171"] {
+  background: linear-gradient(135deg, rgba(161, 98, 7, 0.76), rgba(202, 138, 4, 0.64));
+  border-color: #fde047;
+  color: #fefce8;
+  box-shadow: 0 0 11px rgba(250, 204, 21, 0.36);
+}
+
+.pg-sunlive-pill-btn[data-sun-channel="195"] {
+  background: linear-gradient(135deg, rgba(21, 128, 61, 0.72), rgba(101, 163, 13, 0.60));
+  border-color: #86efac;
+  color: #f0fdf4;
+  box-shadow: 0 0 11px rgba(74, 222, 128, 0.34);
+}
+
+.pg-sunlive-pill-btn[data-sun-channel="off"] {
+  background: rgba(30, 41, 59, 0.56);
+  border-color: rgba(148, 163, 184, 0.38);
+  color: #cbd5e1;
+  box-shadow: none;
+}
+
 .pg-truescale-pill-btn {
   border-color: rgba(52, 211, 153, 0.38);
   color: #d1fae5;

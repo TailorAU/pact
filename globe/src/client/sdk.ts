@@ -82,6 +82,9 @@ export type {
   GeoJsonPoint,
   GeoJsonPolygon,
   GeoJsonPosition,
+  LiveSunChannel,
+  LiveSunMode,
+  LiveSunState,
   Model3dSpec,
   Model3dStatePatch,
   PactGlobeBasemap,
@@ -331,7 +334,12 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   let activeTooltipEl: HTMLElement | null = null;
   const basemapButtons = new Map<PactGlobeBasemap, HTMLButtonElement>();
 
+  const baseUrl = normalizePublicTruthBaseUrl(config.publicTruthBaseUrl);
+  const initialLiveSunChannel = config.liveSunChannel ?? "304";
+
   const twin: DigitalTwinController = createDigitalTwinRenderer(canvasHost, initialCamera, {
+    initialLiveSunChannel,
+    liveSunApiBaseUrl: baseUrl,
     onSelectBody: () => {
       // Handled smoothly inside the single-canvas Digital Twin.
     },
@@ -642,7 +650,6 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   applyTimelineMode(timelineState.mode, false);
 
   // --- Read-Only Public 4D Feed Pass-Through ---
-  const baseUrl = normalizePublicTruthBaseUrl(config.publicTruthBaseUrl);
   const feedFlags = resolvePublicFeedsFlags(config);
   const qldFeeds = resolveQldPublicFeeds(feedFlags.qld);
   const feedAbort = new AbortController();
@@ -1017,6 +1024,11 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     setBasemap: handleSetBasemap,
     setTrueScale: handleSetTrueScale,
     isTrueScale: () => twin.isTrueScale(),
+    setLiveSunChannel: (channel) => {
+      twin.setLiveSunChannel(channel);
+      root.dataset["sunChannel"] = twin.getLiveSunState().channel;
+    },
+    getLiveSunState: () => twin.getLiveSunState(),
     setSubsolarSpotlight: (enabled) => twin.setSubsolarSpotlight(enabled),
     getSubsolarPoint: () => twin.getSubsolarPoint(),
     setSubsolarPaintEnabled: (enabled) => twin.setSubsolarPaintEnabled(enabled),

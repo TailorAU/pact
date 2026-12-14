@@ -1498,3 +1498,109 @@ test("Public-truth subsurface & site HTTP endpoints: live DEM tiles/profile, Esr
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test("Same-origin NOAA GOES-19 SUVI solar imagery proxy: manifest single-flight cache, stale-grace, PNG LRU cache, and SSRF validation", async () => {
+  let nowMs = Date.UTC(2026, 11, 14, 18, 10, 0);
+  let manifestFetchCount = 0;
+  let frameFetchCount = 0;
+  let failUpstream = false;
+  let serveCorruptFrame = false;
+
+  const samplePng = encodeConstantTerrariumPng(8, 8, 120);
+  const startMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const mockManifest: { readonly url: string }[] = [];
+  for (let i = 0; i < 90; i += 1) {
+    const s = new Date(startMs + i * 4 * 60_000);
+    const e = new Date(startMs + (i + 1) * 4 * 60_000);
+    const fmt = (d: Date): string =>
+      `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}T${String(d.getUTCHours()).padStart(2, "0")}${String(d.getUTCMinutes()).padStart(2, "0")}${String(d.getUTCSeconds()).padStart(2, "0")}Z`;
+    mockManifest.push({
+      url: `/images/animations/suvi/primary/304/or_suvi-l2-ci304_g19_s${fmt(s)}_e${fmt(e)}_v1-0-2.png`,
+    });
+  }
+
+  const handlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 2_000,
+    fetchImpl: async (input) => {
+      if (failUpstream) {
+        return makeStreamingMockResponse(503, "noaa down");
+      }
+      const u = new URL(input);
+      if (u.hostname === "services.swpc.noaa.gov" && u.pathname === "/products/animations/suvi-primary-304.json") {
+        manifestFetchCount += 1;
+        return makeStreamingMockResponse(200, JSON.stringify(mockManifest));
+      }
+      if (u.hostname === "services.swpc.noaa.gov" && u.pathname.startsWith("/images/animations/suvi/primary/304/")) {
+        frameFetchCount += 1;
+        return makeStreamingMockResponse(200, serveCorruptFrame ? "not-a-png" : samplePng);
+      }
+      return makeStreamingMockResponse(404, "not found");
+    },
+  });
+
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG, telemetryHandlers: handlers });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Live manifest fetch returns 12 evenly-spaced frames with latest frame included
+    const m1 = await fetch(`${base}/api/globe/solar/imagery?channel=304&count=12`);
+    assert.equal(m1.status, 200);
+    assert.equal(m1.headers.get("x-pact-feed-mode"), "live");
+    assert.equal(m1.headers.get("access-control-allow-origin"), "*");
+    const j1 = (await m1.json()) as {
+      mode: string;
+      channel: string;
+      latestObservedAt: string;
+      frames: readonly { file: string; observedAt: string; url: string }[];
+    };
+    assert.equal(j1.mode, "live");
+    assert.equal(j1.channel, "304");
+    assert.equal(j1.frames.length, 12);
+    assert.equal(manifestFetchCount, 1);
+
+    // 2. Second request within 120s TTL hits single-flight cache (0 new upstream fetches)
+    const m2 = await fetch(`${base}/api/globe/solar/imagery?channel=304&count=6`);
+    assert.equal(m2.status, 200);
+    const j2 = (await m2.json()) as { frames: readonly unknown[] };
+    assert.equal(j2.frames.length, 6);
+    assert.equal(manifestFetchCount, 1);
+
+    // 3. Past 120s TTL while upstream fails -> stale-grace serves cached live frames cleanly
+    nowMs += 130_000;
+    failUpstream = true;
+    const m3 = await fetch(`${base}/api/globe/solar/imagery?channel=304&count=12`);
+    assert.equal(m3.status, 200);
+    const j3 = (await m3.json()) as { mode: string; frames: readonly unknown[] };
+    assert.equal(j3.mode, "live");
+    assert.equal(j3.frames.length, 12);
+    assert.equal(manifestFetchCount, 1);
+
+    // 4. Proxy frame endpoint returns PNG with immutable cache headers & LRU hit on second request
+    failUpstream = false;
+    const latestUrl = j1.frames[j1.frames.length - 1]!.url;
+    const f1 = await fetch(`${base}${latestUrl}`);
+    assert.equal(f1.status, 200);
+    assert.equal(f1.headers.get("content-type"), "image/png");
+    assert.equal(f1.headers.get("cache-control"), "public, max-age=86400, immutable");
+    assert.equal(f1.headers.get("x-pact-feed-mode"), "live");
+    const pngBytes = new Uint8Array(await f1.arrayBuffer());
+    assert.deepEqual([...pngBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+    assert.equal(frameFetchCount, 1);
+
+    const f2 = await fetch(`${base}${latestUrl}`);
+    assert.equal(f2.status, 200);
+    assert.equal(frameFetchCount, 1);
+
+    // 5. Corrupt non-PNG upstream payload rejected cleanly (503, never cached)
+    serveCorruptFrame = true;
+    const firstUrl = j1.frames[0]!.url;
+    const corruptRes = await fetch(`${base}${firstUrl}`);
+    assert.equal(corruptRes.status, 503);
+    assert.equal(frameFetchCount, 2);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});

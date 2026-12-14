@@ -66,17 +66,24 @@ import {
 } from "./map-helpers.js";
 import {
   applyUtcDatePreservingTimeOfDay,
+  createInitialLiveSunState,
   describePactAutonomyTier,
   extractSpaceWeatherFromSolarEnvelope,
   formatEarthDistance,
   formatHeliocentricAu,
   formatLightTimeSeconds,
+  formatLiveSunButtonLabel,
+  formatLiveSunReadout,
   formatLocalTimeHm,
   formatSpaceWeatherPill,
   formatUtcAndLocalClockTimestamp,
   formatUtcClockTimestamp,
+  LIVE_SUN_CHANNEL_ORDER,
+  nextLiveSunChannel,
   resolveVisualParentId,
   SOLAR_TIME_WARP_PRESETS,
+  type LiveSunChannel,
+  type LiveSunState,
   type SolarApiEnvelopeLike,
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
@@ -319,6 +326,7 @@ function bootGlobeApp(): void {
   let solarInspectorOpen = false;
   let solarInspectorMode: "body" | "weather" | "subsolar" | "deepsky" = "body";
   let trueScaleOn = false;
+  let liveSunState: LiveSunState = createInitialLiveSunState("304");
   let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let deepSkyVisible = true;
   let selectedDeepSkyId: string | null = null;
@@ -602,6 +610,19 @@ function bootGlobeApp(): void {
   btnDeepSky.setAttribute("aria-label", "Toggle Nancy Grace Roman Dec 7, 2026 First-Light deep-sky targets");
   btnDeepSky.title = "Toggle Roman Space Telescope Dec 7, 2026 First-Light deep-sky targets on celestial sphere";
 
+  // Live GOES-19 SUVI Solar EUV wavelength cycler (visible in System / Sun view, hidden on Earth/Moon/Mars)
+  const btnSunLive = createTextElement(
+    "button",
+    "pg-btn pg-btn-compact pg-sunlive-pill-btn pg-btn-active",
+    formatLiveSunButtonLabel(liveSunState.channel),
+  );
+  btnSunLive.id = "pg-sun-live-btn";
+  btnSunLive.type = "button";
+  btnSunLive.dataset["sunChannel"] = liveSunState.channel;
+  btnSunLive.setAttribute("aria-pressed", "true");
+  btnSunLive.setAttribute("aria-label", "Cycle live NOAA GOES-19 SUVI solar EUV wavelength");
+  btnSunLive.title = formatLiveSunReadout(liveSunState);
+
   const btnSearch = createTextElement("button", "pg-btn pg-btn-compact", "Search /");
   btnSearch.type = "button";
 
@@ -649,6 +670,7 @@ function bootGlobeApp(): void {
     btnRadar,
     btnSolarOrbits,
     btnDeepSky,
+    btnSunLive,
     btnSearch,
   );
 
@@ -1455,6 +1477,8 @@ function bootGlobeApp(): void {
     }
     btnSolarOrbits.hidden = isNearEarth;
     btnDeepSky.hidden = isNearEarth;
+    btnSunLive.hidden = activeFocusBodyId !== "sun" || nearSurfaceBody !== null;
+    syncLiveSunButtonUi();
     btnRadar.setAttribute("aria-pressed", String(radarEnabled));
     btnRadar.classList.toggle("pg-btn-active", radarEnabled);
     btnDeepSky.setAttribute("aria-pressed", String(deepSkyVisible));
@@ -2333,6 +2357,43 @@ function bootGlobeApp(): void {
   let inspectorLightTimeValue: HTMLElement | null = null;
   let inspectorVelocityValue: HTMLElement | null = null;
   let inspectorCoordsLine: HTMLElement | null = null;
+  let inspectorLiveSunReadout: HTMLElement | null = null;
+  let inspectorLiveSunFrames: HTMLElement | null = null;
+  let weatherLiveSunValue: HTMLElement | null = null;
+  const inspectorLiveSunChips = new Map<LiveSunChannel, HTMLButtonElement>();
+
+  function syncLiveSunButtonUi(): void {
+    const ch = liveSunState.channel;
+    btnSunLive.textContent = formatLiveSunButtonLabel(ch);
+    btnSunLive.dataset["sunChannel"] = ch;
+    btnSunLive.setAttribute("aria-pressed", String(ch !== "off"));
+    btnSunLive.classList.toggle("pg-btn-active", ch !== "off");
+    btnSunLive.title = formatLiveSunReadout(liveSunState);
+    document.body.dataset["sunChannel"] = ch;
+
+    const readout = formatLiveSunReadout(liveSunState);
+    if (inspectorLiveSunReadout) {
+      inspectorLiveSunReadout.textContent = readout;
+    }
+    if (inspectorLiveSunFrames) {
+      inspectorLiveSunFrames.textContent =
+        ch === "off"
+          ? "Procedural photosphere"
+          : liveSunState.totalFrames > 0
+            ? `${liveSunState.loadedFrames}/${liveSunState.totalFrames} live frames`
+            : liveSunState.mode === "loading"
+              ? "Connecting to NOAA SWPC..."
+              : "Procedural fallback";
+    }
+    for (const [chipCh, chipBtn] of inspectorLiveSunChips.entries()) {
+      const active = chipCh === ch;
+      chipBtn.classList.toggle("pg-btn-active", active);
+      chipBtn.setAttribute("aria-pressed", String(active));
+    }
+    if (weatherLiveSunValue) {
+      weatherLiveSunValue.textContent = readout;
+    }
+  }
 
   let subsolarLatVal: HTMLElement | null = null;
   let subsolarLonVal: HTMLElement | null = null;
@@ -2534,6 +2595,9 @@ function bootGlobeApp(): void {
   function renderSolarSpaceWeatherInspector(): void {
     solarInspectorMode = "weather";
     inspectorRenderedBodyId = null;
+    inspectorLiveSunReadout = null;
+    inspectorLiveSunFrames = null;
+    inspectorLiveSunChips.clear();
     clearSubsolarInspectorRefs();
     solarInspectorSwatch.style.background = "#fbbf24";
     solarInspectorTitle.textContent = "NOAA SWPC Space Weather";
@@ -2552,6 +2616,11 @@ function bootGlobeApp(): void {
       badgeRow,
       createTextElement("div", "pg-meta-row", `Source: ${w?.source ?? "NOAA SWPC /api/globe/solar"}`),
     );
+
+    const suviRow = createTextElement("div", "pg-meta-row", formatLiveSunReadout(liveSunState));
+    suviRow.id = "pg-weather-live-sun-readout";
+    weatherLiveSunValue = suviRow;
+    statusCard.append(suviRow);
 
     const grid = createTextElement("div", "pg-telemetry-grid");
     const cells: readonly [string, string][] = [
@@ -2604,6 +2673,9 @@ function bootGlobeApp(): void {
           ? ` · ${Math.round(body.parentDistanceKm).toLocaleString("en-US")} km from ${body.parentId}`
           : "";
       inspectorCoordsLine.textContent = `J2000 (${body.xAu.toFixed(3)}, ${body.yAu.toFixed(3)}, ${body.zAu.toFixed(3)}) AU${parentSuffix}`;
+      if (body.id === "sun") {
+        syncLiveSunButtonUi();
+      }
       if (openPanel && !solarInspectorOpen) {
         solarInspectorOpen = true;
         datePopoverOpen = false;
@@ -2613,6 +2685,10 @@ function bootGlobeApp(): void {
     }
 
     inspectorRenderedBodyId = body.id;
+    inspectorLiveSunReadout = null;
+    inspectorLiveSunFrames = null;
+    weatherLiveSunValue = null;
+    inspectorLiveSunChips.clear();
     clearSubsolarInspectorRefs();
     solarInspectorSwatch.style.background = meta?.color ?? "#38bdf8";
     solarInspectorTitle.textContent = body.name;
@@ -2673,6 +2749,51 @@ function bootGlobeApp(): void {
     tierCard.append(tierHead, createTextElement("div", "pg-meta-row", tierInfo.explanation));
 
     solarInspectorBody.append(headerCard, grid, tierCard);
+
+    if (body.id === "sun") {
+      const liveSunCard = createTextElement("div", "pg-card");
+      liveSunCard.id = "pg-sun-imagery-card";
+      liveSunCard.append(createTextElement("span", "pg-telemetry-label", "Live Solar EUV Imagery"));
+      const readoutEl = createTextElement("div", "pg-meta-row", formatLiveSunReadout(liveSunState));
+      readoutEl.id = "pg-sun-live-readout";
+      const framesEl = createTextElement(
+        "div",
+        "pg-meta-row",
+        liveSunState.channel === "off"
+          ? "Procedural photosphere"
+          : liveSunState.totalFrames > 0
+            ? `${liveSunState.loadedFrames}/${liveSunState.totalFrames} live frames`
+            : liveSunState.mode === "loading"
+              ? "Connecting to NOAA SWPC..."
+              : "Procedural fallback",
+      );
+      inspectorLiveSunReadout = readoutEl;
+      inspectorLiveSunFrames = framesEl;
+      const chipRow = createTextElement("div", "pg-chip-row");
+      for (const ch of LIVE_SUN_CHANNEL_ORDER) {
+        const label = ch === "off" ? "Off" : `${ch} Å`;
+        const active = liveSunState.channel === ch;
+        const chip = createTextElement(
+          "button",
+          active ? "pg-btn pg-btn-compact pg-btn-active" : "pg-btn pg-btn-compact",
+          label,
+        );
+        chip.type = "button";
+        chip.dataset["sunChannelChip"] = ch;
+        chip.setAttribute("aria-pressed", String(active));
+        chip.addEventListener("click", () => {
+          twinController?.setLiveSunChannel(ch);
+          if (twinController) {
+            liveSunState = twinController.getLiveSunState();
+          }
+          syncLiveSunButtonUi();
+        });
+        inspectorLiveSunChips.set(ch, chip);
+        chipRow.append(chip);
+      }
+      liveSunCard.append(readoutEl, framesEl, chipRow);
+      solarInspectorBody.append(liveSunCard);
+    }
 
     // Child moons / spacecraft orbiting this body OR parent link
     const children = SOLAR_SYSTEM_BODIES.filter((m) => resolveVisualParentId(m) === body.id);
@@ -3417,9 +3538,9 @@ function bootGlobeApp(): void {
     onSelectBody: (body, meta, userInitiated) => {
       activeFocusBodyId = body.id;
       const keepSubsolarOpen = body.id === "earth" && solarInspectorOpen && solarInspectorMode === "subsolar";
-      if (userInitiated && body.id !== "sun" && !qldDrawerOpen && !keepSubsolarOpen) {
+      if (userInitiated && !qldDrawerOpen && !keepSubsolarOpen) {
         renderSolarBodyInspector(body, meta, true);
-      } else if (body.id === "sun") {
+      } else if (body.id === "sun" && !userInitiated) {
         solarInspectorOpen = false;
         syncPanels();
       }
@@ -3488,6 +3609,16 @@ function bootGlobeApp(): void {
         btnTrueScale.dataset["trueScale"] = trueScaleOn ? "on" : "off";
         btnTrueScale.classList.toggle("pg-btn-active", trueScaleOn);
         document.body.dataset["trueScale"] = trueScaleOn ? "on" : "off";
+      }
+      if (
+        liveSunState.channel !== telemetry.liveSun.channel ||
+        liveSunState.mode !== telemetry.liveSun.mode ||
+        liveSunState.loadedFrames !== telemetry.liveSun.loadedFrames ||
+        liveSunState.totalFrames !== telemetry.liveSun.totalFrames ||
+        liveSunState.currentFrameObservedAt !== telemetry.liveSun.currentFrameObservedAt
+      ) {
+        liveSunState = telemetry.liveSun;
+        syncLiveSunButtonUi();
       }
       btnSubsolar.setAttribute("aria-pressed", String(subsolarSpotlightOn));
       btnSubsolar.classList.toggle("pg-btn-active", subsolarSpotlightOn);
@@ -3707,7 +3838,7 @@ function bootGlobeApp(): void {
 
   solarJumpSelect.addEventListener("change", () => {
     if (solarJumpSelect.value === "sun") {
-      twinController?.flyToOverview();
+      twinController?.flyToBody("sun", { distanceKm: 696_340 * 4.5, lonDeg: 0, latDeg: 8, tiltRad: 0 });
     } else if (solarJumpSelect.value) {
       twinController?.flyToBody(solarJumpSelect.value);
     }
@@ -3805,6 +3936,14 @@ function bootGlobeApp(): void {
       solarInspectorOpen = false;
       syncPanels();
     }
+  });
+
+  btnSunLive.addEventListener("click", () => {
+    if (!twinController) return;
+    const next = nextLiveSunChannel(twinController.getLiveSunState().channel);
+    twinController.setLiveSunChannel(next);
+    liveSunState = twinController.getLiveSunState();
+    syncLiveSunButtonUi();
   });
 
   btnSolarOverview.addEventListener("click", () => {

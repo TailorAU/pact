@@ -782,6 +782,49 @@ test("QLD routes and /api/globe/catalog enforce strict query validation, public 
     assert.equal(energyFallbackJson.nem, null);
     assert.equal(energyFallbackJson.pipelines.length, 7);
     assert.equal((await fetch(`${base}/api/globe/au/energy?layer=unknown`)).status, 400);
+
+    // 5. Catalog registers solarImagery + fallback/validation on /api/globe/solar/imagery* (never 500s)
+    assert.equal(ids.has("solarImagery"), true, "Catalog missing solarImagery feed");
+    assert.equal(paths.has("/api/globe/solar/imagery"), true);
+
+    const solarImgFallback = await fetch(`${base}/api/globe/solar/imagery?channel=304&count=12`);
+    assert.equal(solarImgFallback.status, 200);
+    assert.equal(solarImgFallback.headers.get("access-control-allow-origin"), "*");
+    assert.equal(solarImgFallback.headers.get("x-pact-feed-mode"), "fallback");
+    const solarImgJson = (await solarImgFallback.json()) as {
+      mode: string;
+      channel: string;
+      wavelengthAngstrom: number;
+      instrument: string;
+      diskCenterUv: number[];
+      diskRadiusUv: number;
+      frames: unknown[];
+    };
+    assert.equal(solarImgJson.mode, "fallback");
+    assert.equal(solarImgJson.channel, "304");
+    assert.equal(solarImgJson.wavelengthAngstrom, 304);
+    assert.equal(solarImgJson.instrument, "GOES-19 SUVI");
+    assert.deepEqual(solarImgJson.diskCenterUv, [0.5, 0.5]);
+    assert.equal(solarImgJson.diskRadiusUv, 0.31);
+    assert.deepEqual(solarImgJson.frames, []);
+
+    const badChannel = await fetch(`${base}/api/globe/solar/imagery?channel=999`);
+    assert.equal(badChannel.status, 400);
+    const badChannelErr = (await badChannel.json()) as { errors: readonly { code: string }[] };
+    assert.equal(badChannelErr.errors[0]?.code, "solar_imagery.invalid_query");
+    assert.equal((await fetch(`${base}/api/globe/solar/imagery`, { method: "POST" })).status, 405);
+
+    const badFrameTraversal = await fetch(`${base}/api/globe/solar/imagery/frame?channel=304&file=..%2Fsecret.png`);
+    assert.equal(badFrameTraversal.status, 400);
+    const badFrameMismatch = await fetch(
+      `${base}/api/globe/solar/imagery/frame?channel=304&file=or_suvi-l2-ci171_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.png`,
+    );
+    assert.equal(badFrameMismatch.status, 400);
+    const disabledFrame = await fetch(
+      `${base}/api/globe/solar/imagery/frame?channel=304&file=or_suvi-l2-ci304_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.png`,
+    );
+    assert.equal(disabledFrame.status, 503);
+    assert.equal(disabledFrame.headers.get("x-pact-feed-mode"), "fallback");
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

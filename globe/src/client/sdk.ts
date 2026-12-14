@@ -33,8 +33,20 @@ import type {
   PactGlobeConfig,
   PactGlobeFlyToTarget,
   PactGlobeHandle,
+  PhysicsInspectorOptions,
   Timeline4dMode,
 } from "./fabric-overlay-types.js";
+import {
+  fetchOrEvaluateConservationLedger,
+  fetchPhysicsBoundary,
+  fetchStandardsPhysics,
+  postPhysicsCounterfactual,
+  postSeamProof,
+} from "./physics-client.js";
+import {
+  createPhysicsProvenancePanel,
+  type PhysicsProvenancePanelController,
+} from "./physics-drawer.js";
 import {
   parseQldAirQualityEnvelope,
   parseQldEmergenciesEnvelope,
@@ -59,16 +71,26 @@ import {
   resolveTimelineState,
 } from "./tile-quadtree.js";
 
-// Re-export all Fabric Overlay types, DEM decoders/sampler, and GLB loader/ENU math
+// Re-export all Fabric Overlay types, DEM decoders/sampler, GLB loader/ENU math, and First-Principles Physics SDK
 export type {
+  Aabb3D,
   AltitudeMode,
   CameraOrientationInput,
+  ConservationLedgerRequest,
+  ConservationLedgerResponse,
+  ConservationViolation,
+  CorridorReference,
+  CounterfactualCheckResult,
+  CounterfactualParameters,
   CurtainLayerSpec,
   CurtainLiveMaskSpec,
   CustomRasterLayerSpec,
   DepthClipConfig,
+  FabricBoundaryEnvelope,
   FeatureSelectEvent,
   FeatureSelectKind,
+  FluxDomain,
+  FluxOverlaySpec,
   GeoJsonFeature,
   GeoJsonFeatureCollection,
   GeoJsonGeometry,
@@ -82,6 +104,13 @@ export type {
   GeoJsonPoint,
   GeoJsonPolygon,
   GeoJsonPosition,
+  Iso9223CorrosionClass,
+  LedgerAssetInput,
+  LedgerAssetVerification,
+  LedgerCircularityInput,
+  LedgerEnergyStreamsInput,
+  LedgerMaterialInput,
+  LedgerWaterStreamsInput,
   LiveSunChannel,
   LiveSunMode,
   LiveSunState,
@@ -94,8 +123,28 @@ export type {
   PactGlobeHandle,
   PactGlobeInitialBody,
   PactGlobeInitialView,
+  PermittedQuantum,
+  PhysicsAssetClass,
+  PhysicsCounterfactualRequest,
+  PhysicsCounterfactualResponse,
+  PhysicsInspectorOptions,
+  PhysicsOpenHoldPoint,
+  PhysicsResolveRequest,
+  PhysicsResolveResponse,
   PublicFeedsConfig,
   QldPublicFeedsConfig,
+  Sat3dClashResult,
+  SatVolumeSpec,
+  SatVolumeStatus,
+  SeamCheckResult,
+  SeamProofCheckKind,
+  SeamProofReceipt,
+  SeamProofRequest,
+  SerializedQInterval,
+  SerializedRational,
+  StandardPhysicsBinding,
+  StandardsPhysicsQuery,
+  StandardsPhysicsResponse,
   SubsolarPointState,
   SubsurfaceColorRamp,
   SubsurfaceColorStop,
@@ -108,6 +157,7 @@ export type {
   SurfaceMeshSpec,
   TerrainDemConfig,
   TerrainDemEncoding,
+  TimeWindow4D,
   Timeline4dConfig,
   Timeline4dMode,
   TimelineMilestone,
@@ -115,6 +165,35 @@ export type {
   TimelineMilestoneSeverity,
   TubularPathSpec,
 } from "./fabric-overlay-types.js";
+
+export {
+  buildFluxOverlayBuffers,
+  buildSatVolumeBuffers,
+  checkSat3dClash,
+  filterFluxOverlaysAtTime,
+  filterSatVolumesAtTime,
+  FLUX_DOMAIN_PROFILES,
+  getFluxDomainProfile,
+  getSatStatusStyle,
+  pickFluxOverlayRay,
+  pickSatVolumeRay,
+  SAT_STATUS_STYLES,
+  type FluxDomainProfile,
+  type FluxOverlayBuffers,
+  type SatStatusStyle,
+  type SatVolumeBuffers,
+} from "./physics-visuals.js";
+
+export {
+  fetchOrEvaluateConservationLedger,
+  fetchPhysicsBoundary,
+  fetchStandardsPhysics,
+  PactPhysicsApiError,
+  postPhysicsCounterfactual,
+  postSeamProof,
+  type PhysicsClientCallOptions,
+  type PhysicsFetchLike,
+} from "./physics-client.js";
 
 export {
   barycentricInTriangle2D,
@@ -647,7 +726,52 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
   if (config.tubularPaths) {
     twin.setTubularPaths(config.tubularPaths);
   }
+  if (config.fluxOverlays) {
+    twin.setFluxOverlays(config.fluxOverlays);
+  }
+  if (config.satVolumes) {
+    twin.setSatVolumes(config.satVolumes);
+  }
   applyTimelineMode(timelineState.mode, false);
+
+  // Lazy on-demand Physics Provenance Inspector drawer (ZERO top-bar tab)
+  let physicsDrawerEl: HTMLElement | null = null;
+  let physicsPanel: PhysicsProvenancePanelController | null = null;
+
+  function openPhysicsInspector(opts?: PhysicsInspectorOptions): void {
+    if (disposed) return;
+    if (!physicsDrawerEl || !physicsPanel) {
+      physicsDrawerEl = createEl("aside", "pg-surface pg-drawer-left pg-sdk-physics-drawer");
+      physicsDrawerEl.dataset["hud"] = "sdk-physics-inspector";
+      physicsDrawerEl.setAttribute("aria-label", "Physics Provenance Inspector");
+
+      const head = createEl("div", "pg-drawer-head");
+      const title = createEl("h2", "pg-drawer-title", "Physics Provenance & Axioms");
+      const closeBtn = createEl("button", "pg-btn pg-btn-compact", "Close");
+      closeBtn.type = "button";
+      closeBtn.addEventListener("click", () => {
+        if (physicsDrawerEl) {
+          physicsDrawerEl.hidden = true;
+        }
+      });
+      head.append(title, closeBtn);
+
+      const body = createEl("div", "pg-drawer-body");
+      physicsPanel = createPhysicsProvenancePanel({
+        apiBaseUrl: baseUrl,
+        includeProofsSuite: true,
+        getLocation: () => {
+          const cam = twin.getCameraView();
+          return Number.isFinite(cam.lat) && Number.isFinite(cam.lon) ? { lat: cam.lat, lon: cam.lon } : null;
+        },
+      });
+      body.append(physicsPanel.element);
+      physicsDrawerEl.append(head, body);
+      root.append(physicsDrawerEl);
+    }
+    physicsDrawerEl.hidden = false;
+    physicsPanel.hydrate(opts);
+  }
 
   // --- Read-Only Public 4D Feed Pass-Through ---
   const feedFlags = resolvePublicFeedsFlags(config);
@@ -991,6 +1115,16 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     removeCurtainLayer: (id) => twin.removeCurtainLayer(id),
     setTubularPaths: (paths) => twin.setTubularPaths(paths),
     removeTubularPath: (id) => twin.removeTubularPath(id),
+    setFluxOverlays: (overlays) => twin.setFluxOverlays(overlays),
+    removeFluxOverlay: (id) => twin.removeFluxOverlay(id),
+    setSatVolumes: (volumes) => twin.setSatVolumes(volumes),
+    removeSatVolume: (id) => twin.removeSatVolume(id),
+    resolvePhysicsBoundary: (req) => fetchPhysicsBoundary(baseUrl, req, { signal: feedAbort.signal }),
+    verifyPhysicsCounterfactual: (req) => postPhysicsCounterfactual(baseUrl, req, { signal: feedAbort.signal }),
+    verifySeamProof: (req) => postSeamProof(baseUrl, req, { signal: feedAbort.signal }),
+    fetchStandardsPhysicsBindings: (query) => fetchStandardsPhysics(baseUrl, query, { signal: feedAbort.signal }),
+    evaluateConservationLedger: (req) => fetchOrEvaluateConservationLedger(baseUrl, req, { signal: feedAbort.signal }),
+    openPhysicsInspector,
     setDepthClip: (clip) => twin.setDepthClip(clip),
     getDepthClip: () => twin.getDepthClip(),
     sampleSubsurface: (lat, lon) => twin.sampleSubsurface(lat, lon),
@@ -1046,6 +1180,10 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
         window.clearInterval(qldTransitTimer);
         qldTransitTimer = null;
       }
+      physicsPanel?.dispose();
+      physicsPanel = null;
+      physicsDrawerEl?.remove();
+      physicsDrawerEl = null;
       activeQldPlanningOverlays = [];
       resizeObserver?.disconnect();
       if (typeof window !== "undefined") {

@@ -1423,6 +1423,324 @@ body {
   gap: 6px;
 }
 
+/* --- First-Principles Physics Provenance, Counterfactual Sandbox, Standards & Conservation Ledger --- */
+.pg-axioms-drawer,
+.pg-sdk-physics-drawer {
+  width: min(410px, calc(100vw - 24px));
+  z-index: 26;
+}
+
+.pg-axioms-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pg-axioms-nodes-host {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pg-physics-provenance {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pg-physics-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.pg-physics-statutory-banner {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.pg-physics-select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pg-physics-asset-select {
+  flex: 1 1 auto;
+  max-width: 210px;
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 7px;
+  border: 1px solid var(--pg-border);
+  background: rgba(2, 6, 23, 0.78);
+  color: var(--pg-text);
+}
+
+.pg-physics-sliders {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.pg-physics-slider-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pg-physics-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.pg-physics-slider-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--pg-muted);
+}
+
+.pg-physics-slider-val {
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #e0f2fe;
+}
+
+.pg-physics-range {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--pg-accent);
+  cursor: pointer;
+}
+
+.pg-badge-physics-proved {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
+.pg-badge-physics-rejected {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.62);
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.pg-badge-physics-pending {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.36);
+  color: var(--pg-muted);
+}
+
+.pg-badge-rpeq,
+.pg-badge-rpeq-mini {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.52);
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.pg-badge-rpeq-mini {
+  font-size: 9px;
+  padding: 1px 6px;
+}
+
+.pg-badge-holdpoint {
+  background: rgba(251, 146, 60, 0.18);
+  border-color: rgba(251, 146, 60, 0.48);
+  color: #fed7aa;
+  font-family: var(--pg-mono);
+  font-size: 9px;
+}
+
+.pg-physics-checks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pg-physics-check-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(2, 6, 23, 0.56);
+}
+
+.pg-check-proved {
+  border-left: 3px solid #10b981;
+}
+
+.pg-check-rejected {
+  border-left: 3px solid #ef4444;
+  background: rgba(127, 29, 29, 0.26);
+}
+
+.pg-physics-check-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pg-physics-check-law {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--pg-text);
+  line-height: 1.3;
+}
+
+.pg-physics-check-metrics {
+  font-family: var(--pg-mono);
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.pg-physics-theorem-id {
+  font-family: var(--pg-mono);
+  font-size: 9.5px;
+  color: #7dd3fc;
+  word-break: break-word;
+}
+
+.pg-physics-unmodelled {
+  font-size: 10px;
+  color: #fcd34d;
+  line-height: 1.3;
+}
+
+.pg-physics-holdpoints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pg-physics-ledger-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pg-physics-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(2, 6, 23, 0.5);
+}
+
+.pg-physics-metric-label {
+  font-size: 9.5px;
+  color: var(--pg-muted);
+}
+
+.pg-physics-metric-val {
+  font-family: var(--pg-mono);
+  font-size: 11px;
+  color: #f8fafc;
+}
+
+.pg-physics-standards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pg-standard-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pg-standard-code {
+  font-family: var(--pg-mono);
+  font-size: 11px;
+  color: #f8fafc;
+}
+
+.pg-standard-jurisdiction {
+  font-size: 9.5px;
+  color: var(--pg-muted);
+}
+
+.pg-standard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.pg-standard-subtitle {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pg-text);
+}
+
+.pg-standard-law {
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.pg-standard-fos {
+  font-size: 10px;
+  color: var(--pg-muted);
+  line-height: 1.35;
+}
+
+.pg-standard-ufm {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+}
+
+.pg-standard-ufm-label {
+  font-size: 10px;
+  color: #fde68a;
+}
+
+.pg-standard-ufm-list {
+  margin: 0;
+  padding-left: 14px;
+  font-size: 10px;
+  color: #fef3c7;
+  line-height: 1.35;
+}
+
+.pg-standard-signoff {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #fbbf24;
+}
+
+.pg-pact-physics-section {
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
 /* Teleop POV camera preview & reticle */
 .pg-pov-box {
   position: relative;
@@ -1647,12 +1965,18 @@ body[data-surface="pact-globe-embed"] .maplibregl-ctrl-bottom-right {
   }
 
   .pg-drawer-left,
-  .pg-drawer-right {
+  .pg-drawer-right,
+  .pg-axioms-drawer,
+  .pg-sdk-physics-drawer {
     top: 56px;
     bottom: 96px;
     left: 8px;
     right: 8px;
     width: calc(100vw - 16px);
+  }
+
+  .pg-physics-sliders {
+    grid-template-columns: 1fr;
   }
 
   .pg-solar-inspector {

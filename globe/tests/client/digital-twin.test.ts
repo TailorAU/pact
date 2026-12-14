@@ -184,7 +184,7 @@ test("WebGL2 Spherical Quadtree Tile Engine: verified tile URLs, Mercator bounds
   assert.equal(isTiledSurfaceBody("saturn"), false);
 
   assert.equal(getMaxTileZoom("earth", "dark"), 15);
-  assert.equal(getMaxTileZoom("earth", "satellite"), 16);
+  assert.equal(getMaxTileZoom("earth", "satellite"), 18);
   assert.equal(getMaxTileZoom("moon", "dark"), 7);
   assert.equal(getMaxTileZoom("mars", "dark"), 7);
 

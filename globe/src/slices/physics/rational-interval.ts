@@ -547,7 +547,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "m/s",
     exact: true,
     interval: CODATA_2022.c,
-    theoremId: "lean4:physics:codata:c_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
   {
     symbol: "h",
@@ -555,7 +555,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "J·s",
     exact: true,
     interval: CODATA_2022.h,
-    theoremId: "lean4:physics:codata:h_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
   {
     symbol: "e",
@@ -563,7 +563,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "C",
     exact: true,
     interval: CODATA_2022.e,
-    theoremId: "lean4:physics:codata:e_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
   {
     symbol: "k_B",
@@ -571,7 +571,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "J/K",
     exact: true,
     interval: CODATA_2022.kB,
-    theoremId: "lean4:physics:codata:kB_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
   {
     symbol: "N_A",
@@ -579,7 +579,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "mol^-1",
     exact: true,
     interval: CODATA_2022.NA,
-    theoremId: "lean4:physics:codata:NA_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
   {
     symbol: "R",
@@ -587,7 +587,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "J/(mol·K)",
     exact: true,
     interval: CODATA_2022.R,
-    theoremId: "lean4:physics:codata:gas_constant_identity",
+    theoremId: "lean4:physics:codata:molar_gas_identity",
   },
   {
     symbol: "F",
@@ -603,7 +603,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "W/(m^2·K^4)",
     exact: false,
     interval: CODATA_2022.sigmaSB,
-    theoremId: "lean4:physics:codata:stefan_boltzmann_bound",
+    theoremId: "lean4:physics:codata:stefan_boltzmann_certified",
   },
   {
     symbol: "epsilon_0",
@@ -611,7 +611,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "F/m",
     exact: false,
     interval: CODATA_2022.epsilon0,
-    theoremId: "lean4:physics:codata:em_wave_speed_identity",
+    theoremId: "lean4:physics:codata:maxwell_c2_mu0_eps0",
   },
   {
     symbol: "mu_0",
@@ -619,7 +619,7 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "H/m",
     exact: false,
     interval: CODATA_2022.mu0,
-    theoremId: "lean4:physics:codata:em_wave_speed_identity",
+    theoremId: "lean4:physics:codata:maxwell_c2_mu0_eps0",
   },
   {
     symbol: "g",
@@ -627,6 +627,6 @@ export const CODATA_2022_CATALOG: readonly CodataConstantEntry[] = [
     unit: "m/s^2",
     exact: true,
     interval: CODATA_2022.g,
-    theoremId: "lean4:physics:codata:standard_gravity_exact",
+    theoremId: "lean4:physics:codata:constants_positive",
   },
 ] as const;

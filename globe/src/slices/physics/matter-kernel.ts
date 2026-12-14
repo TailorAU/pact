@@ -403,7 +403,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(10, 180000),
     embodiedCo2eKgPerKg: qiFromNumbers(0.0003, 0.001),
     holdPoints: [],
-    theoremId: "lean4:physics:materials:h2o_stoichiometry",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "CO2",
@@ -421,7 +421,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: null,
     embodiedCo2eKgPerKg: qiFromNumbers(1, 1),
     holdPoints: [],
-    theoremId: "lean4:physics:materials:co2_stoichiometry",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "H2",
@@ -439,7 +439,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: null,
     embodiedCo2eKgPerKg: qiFromNumbers(0.5, 11.0),
     holdPoints: ["HP-MATERIAL-CERT"],
-    theoremId: "lean4:physics:materials:h2_flammability_enthalpy",
+    theoremId: "lean4:physics:materials:fire_flammability_enthalpy_bounds",
   },
   {
     id: "CH4",
@@ -457,7 +457,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: null,
     embodiedCo2eKgPerKg: qiFromNumbers(2.75, 3.2),
     holdPoints: ["HP-MATERIAL-CERT"],
-    theoremId: "lean4:physics:materials:ch4_stoichiometry",
+    theoremId: "lean4:physics:materials:fire_flammability_enthalpy_bounds",
   },
   {
     id: "NH3",
@@ -475,7 +475,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: null,
     embodiedCo2eKgPerKg: qiFromNumbers(0.4, 2.4),
     holdPoints: ["HP-MATERIAL-CERT"],
-    theoremId: "lean4:physics:materials:nh3_stoichiometry",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "LiFePO4",
@@ -493,7 +493,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(1e5, 1e9),
     embodiedCo2eKgPerKg: qiFromNumbers(6.0, 10.0),
     holdPoints: ["HP-MATERIAL-CERT"],
-    theoremId: "lean4:physics:materials:lifepo4_faraday_capacity",
+    theoremId: "lean4:physics:materials:lifepo4_faraday_capacity_certified",
   },
   {
     id: "SiC",
@@ -511,7 +511,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(0.01, 100),
     embodiedCo2eKgPerKg: qiFromNumbers(12, 20),
     holdPoints: [],
-    theoremId: "lean4:physics:materials:sic_stoichiometry",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "SiO2",
@@ -529,7 +529,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(1e14, 1e18),
     embodiedCo2eKgPerKg: qiFromNumbers(0.6, 1.2),
     holdPoints: [],
-    theoremId: "lean4:physics:materials:sio2_stoichiometry",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
 
   // ── Structural & Electrical Alloys / Metals ──
@@ -554,7 +554,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(1.4e-7, 1.8e-7),
     embodiedCo2eKgPerKg: qiFromNumbers(1.5, 2.3),
     holdPoints: ["HP-EMPIRICAL-MACROSCOPIC", "HP-COAST-CORR"],
-    theoremId: "lean4:physics:materials:carbon_steel_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "Stainless316L",
@@ -579,7 +579,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(7.2e-7, 7.6e-7),
     embodiedCo2eKgPerKg: qiFromNumbers(4.2, 6.2),
     holdPoints: ["HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:stainless_316l_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "CopperETP",
@@ -600,7 +600,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(1.678e-8, 1.724e-8),
     embodiedCo2eKgPerKg: qiFromNumbers(3.2, 4.8),
     holdPoints: [],
-    theoremId: "lean4:physics:materials:copper_etp_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "Aluminium6061",
@@ -624,7 +624,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(3.8e-8, 4.3e-8),
     embodiedCo2eKgPerKg: qiFromNumbers(6.5, 12.5),
     holdPoints: ["HP-COAST-CORR"],
-    theoremId: "lean4:physics:materials:aluminium_6061_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "CuNi9010",
@@ -647,7 +647,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(1.8e-7, 2.0e-7),
     embodiedCo2eKgPerKg: qiFromNumbers(4.5, 6.5),
     holdPoints: ["HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:cuni_9010_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
 
   // ── Structural Concretes ──
@@ -674,7 +674,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(50, 500),
     embodiedCo2eKgPerKg: qiFromNumbers(0.13, 0.19),
     holdPoints: ["HP-EMPIRICAL-MACROSCOPIC", "HP-COAST-CORR"],
-    theoremId: "lean4:physics:materials:concrete_n40_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
   {
     id: "ConcreteN50",
@@ -699,7 +699,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(100, 1000),
     embodiedCo2eKgPerKg: qiFromNumbers(0.15, 0.22),
     holdPoints: ["HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:concrete_n50_envelope",
+    theoremId: "lean4:physics:materials:all_compounds_stoichiometric_closure",
   },
 
   // ── Soil & Rock Classes (Explicitly Tagged with Open Geotechnical Hold Points!) ──
@@ -727,7 +727,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(300, 5000),
     embodiedCo2eKgPerKg: qiFromNumbers(0.01, 0.03),
     holdPoints: ["HP-SOIL-RHO", "HP-GEOTECH-PGA", "HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:soil_rock_hold_point",
+    theoremId: "lean4:physics:materials:soil_geotech_hold_points_and_ordering",
   },
   {
     id: "ClayCoastal",
@@ -753,7 +753,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(5, 60),
     embodiedCo2eKgPerKg: qiFromNumbers(0.005, 0.02),
     holdPoints: ["HP-SOIL-RHO", "HP-GEOTECH-PGA", "HP-COAST-CORR", "HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:soil_rock_hold_point",
+    theoremId: "lean4:physics:materials:soil_geotech_hold_points_and_ordering",
   },
   {
     id: "SandDry",
@@ -776,7 +776,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(200, 3000),
     embodiedCo2eKgPerKg: qiFromNumbers(0.005, 0.015),
     holdPoints: ["HP-SOIL-RHO", "HP-GEOTECH-PGA", "HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:soil_rock_hold_point",
+    theoremId: "lean4:physics:materials:soil_geotech_hold_points_and_ordering",
   },
   {
     id: "AlluvialSilt",
@@ -801,7 +801,7 @@ export const CERTIFIED_MATERIALS: readonly CertifiedMaterialSpec[] = [
     resistivityOhmM: qiFromNumbers(30, 300),
     embodiedCo2eKgPerKg: qiFromNumbers(0.005, 0.02),
     holdPoints: ["HP-SOIL-RHO", "HP-GEOTECH-PGA", "HP-EMPIRICAL-MACROSCOPIC"],
-    theoremId: "lean4:physics:materials:soil_rock_hold_point",
+    theoremId: "lean4:physics:materials:soil_geotech_hold_points_and_ordering",
   },
 ] as const;
 

@@ -522,8 +522,8 @@ function evalSat3dClash(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope): S
     check: "sat_3d_clash",
     status: proved ? "PROVED" : "REJECTED",
     theoremId: temporalDisjoint && !spatialDisjoint
-      ? "lean4:physics:geometry4d:time_window_corridor_non_overlap"
-      : "lean4:physics:geometry4d:cross_seam_boundary_clearance",
+      ? "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision"
+      : "lean4:physics:geometry4d:cross_seam_confidential_boundary_clearance",
     lhsInterval: serializeQInterval(lhsIv),
     rhsInterval: serializeQInterval(rhsIv),
     marginInterval: serializeQInterval(marginIv),
@@ -551,7 +551,7 @@ function evalEprStepTouch(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope):
   return {
     check: "epr_step_touch",
     status: proved ? "PROVED" : "REJECTED",
-    theoremId: "lean4:physics:electromag:ieee80_epr_bound",
+    theoremId: "lean4:physics:electromag:ieee80_epr_step_touch_bound",
     lhsInterval: serializeQInterval(boundaryTouchV),
     rhsInterval: serializeQInterval(limitIv),
     marginInterval: serializeQInterval(qiMargin(limitIv, boundaryTouchV)),
@@ -573,7 +573,7 @@ function evalStormwaterContainment(a: FabricBoundaryEnvelope, b: FabricBoundaryE
   return {
     check: "stormwater_containment",
     status: proved ? "PROVED" : "REJECTED",
-    theoremId: "lean4:physics:mass:stormwater_containment_balance",
+    theoremId: "lean4:physics:mass:multi_component_mass_conservation",
     lhsInterval: serializeQInterval(requiredIv),
     rhsInterval: serializeQInterval(capacityIv),
     marginInterval: serializeQInterval(qiMargin(capacityIv, requiredIv)),
@@ -599,7 +599,7 @@ function evalNoiseContour(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope):
   return {
     check: "noise_contour",
     status: proved ? "PROVED" : "REJECTED",
-    theoremId: "lean4:physics:mechanics:iso9613_spherical_attenuation",
+    theoremId: "lean4:physics:codata:qinterval_le_implies_le",
     lhsInterval: serializeQInterval(lpIv),
     rhsInterval: serializeQInterval(limitIv),
     marginInterval: serializeQInterval(qiMargin(limitIv, lpIv)),
@@ -625,7 +625,7 @@ function evalThermalPlume(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope):
   return {
     check: "thermal_plume",
     status: proved ? "PROVED" : "REJECTED",
-    theoremId: "lean4:physics:thermo:clausius_dry_cooling_approach",
+    theoremId: "lean4:physics:thermo:second_law_clausius_dry_cooling",
     lhsInterval: serializeQInterval(deltaTIv),
     rhsInterval: serializeQInterval(limitIv),
     marginInterval: serializeQInterval(qiMargin(limitIv, deltaTIv)),
@@ -663,7 +663,7 @@ function evalRadiantHeatFlux(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelop
   return {
     check: "radiant_heat_flux",
     status: proved ? "PROVED" : "REJECTED",
-    theoremId: "lean4:physics:thermo:stefan_boltzmann_flux_bound",
+    theoremId: "lean4:physics:thermo:stefan_boltzmann_radiant_flux",
     lhsInterval: serializeQInterval(fluxKwM2),
     rhsInterval: serializeQInterval(limitIv),
     marginInterval: serializeQInterval(qiMargin(limitIv, fluxKwM2)),

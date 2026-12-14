@@ -61,7 +61,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Bernoulli Dynamic Wind Pressure & Momentum Drag",
       equation: "q = (1/2) * rho_air * V_gust^2; F_d = q * C_d * A",
-      theoremId: "lean4:physics:mechanics:euler_buckling_bound",
+      theoremId: "lean4:physics:mechanics:euler_buckling_certified_interval",
       leanModule: "PactPhysics.Laws.Mechanics",
     },
     empiricalSafetyFactor: {
@@ -113,7 +113,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Static Equilibrium & Rankine Earth/Bearing Stress Envelope",
       equation: "sum(F) = 0; sum(M) = 0; K_a = (1 - sin(phi)) / (1 + sin(phi))",
-      theoremId: "lean4:physics:mechanics:rankine_active_pressure",
+      theoremId: "lean4:physics:mechanics:rankine_active_earth_pressure",
       leanModule: "PactPhysics.Laws.Mechanics",
     },
     empiricalSafetyFactor: {
@@ -139,7 +139,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Ohm's Law, 1/V^2 Joule Dissipation & IEEE 80 Earth Potential Rise",
       equation: "EPR = I_f * R_g; P_loss = (P / V)^2 * R",
-      theoremId: "lean4:physics:electromag:ieee80_epr_bound",
+      theoremId: "lean4:physics:electromag:ieee80_epr_step_touch_bound",
       leanModule: "PactPhysics.Laws.ElectroMag",
     },
     empiricalSafetyFactor: {
@@ -165,7 +165,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Paschen/Peek Air Dielectric Breakdown & Joule Heating Balance",
       equation: "d_clearance >= d_min(V, rho_air, salinity); P_loss = I^2 * R(T)",
-      theoremId: "lean4:physics:materials:paschen_air_breakdown_margin",
+      theoremId: "lean4:physics:materials:paschen_peek_coastal_breakdown_margin",
       leanModule: "PactPhysics.Matter.Materials",
     },
     empiricalSafetyFactor: {
@@ -190,8 +190,8 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Inverse-Square Spherical Acoustic Wave Energy Conservation",
       equation: "L_p = L_w - 20 * log10(r) - 11 - A_atm - A_gr",
-      theoremId: "lean4:physics:mechanics:iso9613_spherical_attenuation",
-      leanModule: "PactPhysics.Laws.Mechanics",
+      theoremId: "lean4:physics:codata:qinterval_le_implies_le",
+      leanModule: "PactPhysics.Foundation.QInterval",
     },
     empiricalSafetyFactor: {
       symbol: "sigma_met",
@@ -215,7 +215,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Stefan-Boltzmann Radiant Heat Flux & Mass Conservation Bunding",
       equation: "q'' = epsilon * F * sigma_SB * (T^4 - T_amb^4); V_bund >= 1.10 * V_spill",
-      theoremId: "lean4:physics:thermo:stefan_boltzmann_flux_bound",
+      theoremId: "lean4:physics:thermo:stefan_boltzmann_radiant_flux",
       leanModule: "PactPhysics.Laws.Thermo",
     },
     empiricalSafetyFactor: {
@@ -240,7 +240,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Kirchhoff Node Power Conservation & 1/V^2 Transmission Loss",
       equation: "P_in = P_out + P_loss; P_loss = I^2 * R",
-      theoremId: "lean4:physics:electromag:kirchhoff_node_balance",
+      theoremId: "lean4:physics:electromag:ohm_kirchhoff_node_loop",
       leanModule: "PactPhysics.Laws.ElectroMag",
     },
     empiricalSafetyFactor: {
@@ -265,7 +265,7 @@ export const STANDARDS_PHYSICS_BINDINGS: readonly StandardPhysicsBinding[] = [
     physicalLaw: {
       name: "Closed-Loop Mass Conservation & Second Law Heat Rejection",
       equation: "sum(m_in) = sum(m_out); T_amb < T_fluid",
-      theoremId: "lean4:physics:mass:zero_water_cooling_balance",
+      theoremId: "lean4:physics:mass:zero_water_cooling_closed_loop",
       leanModule: "PactPhysics.Laws.Mass",
     },
     empiricalSafetyFactor: {

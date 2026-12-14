@@ -340,7 +340,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "dry_cooling_second_law",
       law: "Second Law of Thermodynamics (Clausius Dry-Cooling Approach: T_amb + 3 K <= T_fluid)",
-      theoremId: "lean4:physics:thermo:clausius_dry_cooling_approach",
+      theoremId: "lean4:physics:thermo:second_law_clausius_dry_cooling",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(requiredFluidIv),
       rhsInterval: serializeQInterval(fluidIv),
@@ -365,7 +365,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "wind_structural_fos",
       law: "AS/NZS 1170.2 Dynamic Wind Pressure & Euler Buckling Structural Capacity Envelope",
-      theoremId: "lean4:physics:mechanics:euler_buckling_bound",
+      theoremId: "lean4:physics:mechanics:euler_buckling_certified_interval",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(qActual),
       rhsInterval: serializeQInterval(qCapacity),
@@ -392,7 +392,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "joule_loss_voltage_drop",
       law: "1/V^2 Joule Loss & Voltage Drop Theorem (P_loss / P = P * R / V^2 <= maxLossFraction)",
-      theoremId: "lean4:physics:electromag:joule_loss_voltage_scaling",
+      theoremId: "lean4:physics:electromag:joule_loss_voltage_squared_scaling",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(lossFraction),
       rhsInterval: serializeQInterval(maxLossIv),
@@ -421,7 +421,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "ieee80_epr_step_touch",
       law: "IEEE 80 Earth Potential Rise (EPR = I_f * R_g) & Boundary Step/Touch Safety Limit",
-      theoremId: "lean4:physics:electromag:ieee80_epr_bound",
+      theoremId: "lean4:physics:electromag:ieee80_epr_step_touch_bound",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(touchV),
       rhsInterval: serializeQInterval(limitIv),
@@ -451,7 +451,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "paschen_peek_air_clearance",
       law: "Paschen/Peek Dielectric Air Breakdown Clearance Envelope (with ISO 9223 coastal derating)",
-      theoremId: "lean4:physics:materials:paschen_air_breakdown_margin",
+      theoremId: "lean4:physics:materials:paschen_peek_coastal_breakdown_margin",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(requiredAirM),
       rhsInterval: serializeQInterval(sepIv),
@@ -494,7 +494,7 @@ export function evaluatePhysicsCounterfactual(
     checks.push({
       id: "stefan_boltzmann_radiant_flux",
       law: "Stefan-Boltzmann Radiant Heat Flux Bound (q'' = eps * F * sigma_SB * (T_s^4 - T_amb^4))",
-      theoremId: "lean4:physics:thermo:stefan_boltzmann_flux_bound",
+      theoremId: "lean4:physics:thermo:stefan_boltzmann_radiant_flux",
       status: proved ? "PROVED" : "REJECTED",
       lhsInterval: serializeQInterval(fluxKwM2),
       rhsInterval: serializeQInterval(limitIv),

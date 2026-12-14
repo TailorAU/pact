@@ -249,7 +249,10 @@ test("Feature 3: POST /api/globe/physics/seam-proof emits RFC #133 receipts and 
     assert.equal(timeDisjointRes.status, 200);
     const timeDisjointReceipt = (await timeDisjointRes.json()) as SeamProofReceipt;
     assert.equal(timeDisjointReceipt.verdict, "no_impact_confirmed");
-    assert.equal(timeDisjointReceipt.checks[0]?.theoremId, "lean4:physics:geometry4d:time_window_corridor_non_overlap");
+    assert.equal(
+      timeDisjointReceipt.checks[0]?.theoremId,
+      "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision",
+    );
 
     // Overlapping 3D without disjoint time -> impact_identified
     const clashRes = await fetch(`${base}/api/globe/physics/seam-proof`, {

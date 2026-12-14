@@ -1,16 +1,22 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 import {
+  buildReferenceConservationLedger,
   CERTIFIED_MATERIALS,
   CODATA_2022,
   CODATA_2022_CATALOG,
   computeGalvanicPotentialDeltaV,
   computeResistivityAtTempK,
   evaluatePhysicsCounterfactual,
+  evaluateSeamBoundaryProof,
   getCertifiedMaterial,
   getElementBySymbol,
   getElementByZ,
   IUPAC_ELEMENTS,
+  parseSeamProofRequest,
   Q_ONE,
   qDiv,
   qEq,
@@ -33,7 +39,9 @@ import {
   qiSqrt,
   qiSub,
   resolveBoundaryConditions,
+  SEAM_PROOF_CHECKS,
   serializeQInterval,
+  STANDARDS_PHYSICS_BINDINGS,
   verifyStoichiometricClosure,
 } from "../../src/slices/physics/index.js";
 import {
@@ -190,7 +198,7 @@ test("Solar geometry irradiance distinguishes local noon vs night and 1/V^2 Joul
   );
 });
 
-test("PactPhysics manifest integrates cleanly alongside PactSolarPhysics", () => {
+test("PactPhysics manifest has exact 1:1 parity with globe/proofs/PactPhysics/Audit.lean, Challenge.lean, Proof.lean, and all backend theoremIds", () => {
   const combined = buildLeanProofSuiteManifest();
   assert.equal(combined.suite, "PactSolarPhysics");
   assert.equal(combined.pactPhysics.suite, "PactPhysics");
@@ -202,4 +210,85 @@ test("PactPhysics manifest integrates cleanly alongside PactSolarPhysics", () =>
   const thermoOnly = buildPactPhysicsSuiteManifest("thermo");
   assert.equal(thermoOnly.domains.thermo, thermoOnly.totalTheorems);
   assert.equal(thermoOnly.domains.mass, 0);
+
+  // Strict 1:1 verbatim parity against merged globe/proofs/PactPhysics/Audit.lean, Proof.lean, Challenge.lean
+  const repoRoot = path.resolve(GLOBE_PACKAGE_ROOT, "..");
+  const auditPath = path.join(repoRoot, combined.pactPhysics.auditFilePath);
+  assert.equal(fs.existsSync(auditPath), true, `Missing ${combined.pactPhysics.auditFilePath}`);
+  const auditText = fs.readFileSync(auditPath, "utf8");
+
+  const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const validIds = new Set<string>();
+
+  for (const entry of PACT_PHYSICS_THEOREMS) {
+    assert.equal(validIds.has(entry.id), false, `Duplicate PactPhysics theorem id ${entry.id}`);
+    validIds.add(entry.id);
+
+    const fullSymbol = `${entry.module}.${entry.theoremName}`;
+    const auditLineRe = new RegExp(`^#print\\s+axioms\\s+${escapeRe(fullSymbol)}\\s*$`, "m");
+    assert.equal(
+      auditLineRe.test(auditText),
+      true,
+      `Audit.lean missing exact '#print axioms ${fullSymbol}' for manifest entry ${entry.id}`,
+    );
+
+    const proofFullPath = path.join(repoRoot, entry.leanFilePath);
+    assert.equal(fs.existsSync(proofFullPath), true, `Missing Lean file ${entry.leanFilePath}`);
+    const proofText = fs.readFileSync(proofFullPath, "utf8");
+
+    if (entry.challengeFilePath && entry.challengeSpecName) {
+      const challengeFullPath = path.join(repoRoot, entry.challengeFilePath);
+      assert.equal(fs.existsSync(challengeFullPath), true, `Missing Challenge file ${entry.challengeFilePath}`);
+      const challengeText = fs.readFileSync(challengeFullPath, "utf8");
+      assert.equal(
+        new RegExp(`\\bdef\\s+${escapeRe(entry.challengeSpecName)}\\s*:\\s*Prop\\b`).test(challengeText),
+        true,
+        `Missing 'def ${entry.challengeSpecName} : Prop' in ${entry.challengeFilePath}`,
+      );
+      assert.equal(
+        new RegExp(`\\btheorem\\s+${escapeRe(entry.theoremName)}\\s*:\\s*${escapeRe(entry.challengeSpecName)}\\b`).test(proofText),
+        true,
+        `Missing 'theorem ${entry.theoremName} : ${entry.challengeSpecName}' in ${entry.leanFilePath}`,
+      );
+    } else {
+      assert.equal(
+        new RegExp(`\\btheorem\\s+${escapeRe(entry.theoremName)}\\b`).test(proofText),
+        true,
+        `Missing 'theorem ${entry.theoremName}' in ${entry.leanFilePath}`,
+      );
+    }
+  }
+
+  // Verify every backend module's emitted theoremId resolves inside PACT_PHYSICS_THEOREMS
+  for (const c of CODATA_2022_CATALOG) {
+    assert.equal(validIds.has(c.theoremId), true, `CODATA ${c.symbol} references unknown theoremId ${c.theoremId}`);
+  }
+  for (const m of CERTIFIED_MATERIALS) {
+    assert.equal(validIds.has(m.theoremId), true, `Material ${m.id} references unknown theoremId ${m.theoremId}`);
+  }
+  for (const s of STANDARDS_PHYSICS_BINDINGS) {
+    assert.equal(validIds.has(s.physicalLaw.theoremId), true, `Standard ${s.standardCode} references unknown theoremId ${s.physicalLaw.theoremId}`);
+  }
+  const verifySample = evaluatePhysicsCounterfactual({ assetClass: "data_center", parameters: {} });
+  for (const chk of verifySample.checks) {
+    assert.equal(validIds.has(chk.theoremId), true, `Verifier check ${chk.id} references unknown theoremId ${chk.theoremId}`);
+  }
+  const seamSample = evaluateSeamBoundaryProof(
+    parseSeamProofRequest({
+      requestId: "req-parity-001",
+      proposedRevisionDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      opaqueScopeRef: "scope-parity-01",
+      seamId: "seam:a:b",
+      fabricABoundary: { envelopeId: "env-a", aabb: { minX: 0, minY: 0, minZ: 0, maxX: 10, maxY: 10, maxZ: 10 } },
+      fabricBBoundary: { envelopeId: "env-b", aabb: { minX: 20, minY: 0, minZ: 0, maxX: 30, maxY: 10, maxZ: 10 } },
+      checks: [...SEAM_PROOF_CHECKS],
+    }),
+  );
+  for (const chk of seamSample.checks) {
+    assert.equal(validIds.has(chk.theoremId), true, `Seam check ${chk.check} references unknown theoremId ${chk.theoremId}`);
+  }
+  const ledgerSample = buildReferenceConservationLedger();
+  for (const tid of ledgerSample.theoremIds) {
+    assert.equal(validIds.has(tid), true, `Ledger references unknown theoremId ${tid}`);
+  }
 });

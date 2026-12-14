@@ -477,7 +477,7 @@ export function evaluateConservationLedger(
         assetViolations.push({
           assetId: asset.assetId,
           law: "STOICHIOMETRY_CLOSURE",
-          theoremId: "lean4:physics:mass:conservation_closure",
+          theoremId: "lean4:physics:mass:stoichiometric_closure_conservation",
           residualRational: [closure.residual[0].toString(), closure.residual[1].toString()],
           residualApprox: Number(qToNumber(closure.residual).toPrecision(8)),
           detail: `Material '${matInput.materialId}' stoichiometric mass fractions sum to ${qToNumber(closure.sum).toFixed(6)} != 1.`,
@@ -518,7 +518,7 @@ export function evaluateConservationLedger(
       assetViolations.push({
         assetId: asset.assetId,
         law: "WATER_MASS_BALANCE",
-        theoremId: "lean4:physics:mass:zero_water_cooling_balance",
+        theoremId: "lean4:physics:mass:zero_water_cooling_closed_loop",
         residualRational: [waterResidual[0].toString(), waterResidual[1].toString()],
         residualApprox: Number(qToNumber(waterResidual).toPrecision(8)),
         detail: "Water mass balance violated: intake + makeup != evaporation + discharge.",
@@ -548,7 +548,7 @@ export function evaluateConservationLedger(
       assetViolations.push({
         assetId: asset.assetId,
         law: "FIRST_LAW_ENERGY",
-        theoremId: "lean4:physics:electromag:kirchhoff_node_balance",
+        theoremId: "lean4:physics:electromag:ohm_kirchhoff_node_loop",
         residualRational: [energyResidual[0].toString(), energyResidual[1].toString()],
         residualApprox: Number(qToNumber(energyResidual).toPrecision(8)),
         detail: qGt(pOut, pIn)
@@ -568,7 +568,7 @@ export function evaluateConservationLedger(
         assetViolations.push({
           assetId: asset.assetId,
           law: "SECOND_LAW_CARNOT",
-          theoremId: "lean4:physics:thermo:carnot_efficiency_bound",
+          theoremId: "lean4:physics:thermo:carnot_efficiency_upper_bound",
           residualRational: [tempResidual[0].toString(), tempResidual[1].toString()],
           residualApprox: Number(qToNumber(tempResidual).toPrecision(8)),
           detail: "Invalid Carnot reservoir temperatures: requires 0 < coldTempK < hotTempK.",
@@ -609,7 +609,7 @@ export function evaluateConservationLedger(
         assetViolations.push({
           assetId: asset.assetId,
           law: "CIRCULARITY_MASS_BALANCE",
-          theoremId: "lean4:physics:mass:conservation_closure",
+          theoremId: "lean4:physics:mass:carbon_material_ledger_conservation",
           residualRational: [circResidual[0].toString(), circResidual[1].toString()],
           residualApprox: Number(qToNumber(circResidual).toPrecision(8)),
           detail: "Circularity mass balance violated: virgin + recycled != recovered + landfill.",
@@ -662,10 +662,12 @@ export function evaluateConservationLedger(
     },
     perAsset,
     theoremIds: [
-      "lean4:physics:mass:conservation_closure",
-      "lean4:physics:mass:zero_water_cooling_balance",
-      "lean4:physics:electromag:kirchhoff_node_balance",
-      "lean4:physics:thermo:carnot_efficiency_bound",
+      "lean4:physics:mass:multi_component_mass_conservation",
+      "lean4:physics:mass:stoichiometric_closure_conservation",
+      "lean4:physics:mass:zero_water_cooling_closed_loop",
+      "lean4:physics:mass:carbon_material_ledger_conservation",
+      "lean4:physics:electromag:ohm_kirchhoff_node_loop",
+      "lean4:physics:thermo:carnot_efficiency_upper_bound",
     ],
     attribution: CONSERVATION_LEDGER_ATTRIBUTION,
   };

@@ -1,0 +1,67 @@
+{
+  "_notice": "TEST-ONLY — NEVER USE IN PRODUCTION. Publicly committed deterministic test scalars for cross-language reproduction.",
+  "profile": "PACT-OOB-1",
+  "keys": [
+    {
+      "kid": "node-alpha-sig-1",
+      "kty": "EC",
+      "crv": "P-256",
+      "d_hex": "c2c8a081a4603c59498ac243c89d483b34b9b6bc2fb19da9c5f243f188bf0b61",
+      "d_b64url": "wsiggaRgPFlJisJDyJ1IOzS5trwvsZ2pxfJD8Yi_C2E",
+      "x_hex": "1d8b7a6bb67899392ff88f9f55fe8c451e5294b1635ba9389f444d444c4a0f3a",
+      "y_hex": "864bbaf58712b526bdb1f9c7f6e46ce14b8c1bab35ceb6db7264177275b00cde",
+      "pub_compressed_hex": "021d8b7a6bb67899392ff88f9f55fe8c451e5294b1635ba9389f444d444c4a0f3a",
+      "use": "sig",
+      "alg": "ES256"
+    },
+    {
+      "kid": "operator-human-1",
+      "kty": "EC",
+      "crv": "P-256",
+      "d_hex": "a27e19927b395d1555c120952ed773fdebe0d00c5832b8ffb7eb0c6ee109ed5d",
+      "d_b64url": "on4Zkns5XRVVwSCVLtdz_evg0AxYMrj_t-sMbuEJ7V0",
+      "x_hex": "181778e0195a958e0a383240fd8f1cb4a408a8ec4ff18de8e7e5b7377366f32e",
+      "y_hex": "c6f81365d9198f50c35cd791b23eac5e5d2db62f10c95c3ff79c134bd6d1b611",
+      "pub_compressed_hex": "03181778e0195a958e0a383240fd8f1cb4a408a8ec4ff18de8e7e5b7377366f32e",
+      "use": "sig",
+      "alg": "ES256"
+    },
+    {
+      "kid": "node-beta-enc-1",
+      "kty": "EC",
+      "crv": "P-256",
+      "d_hex": "08dddd785902d988c30c3a328723e36ff71f45fa532549658b76995634e54911",
+      "d_b64url": "CN3deFkC2YjDDDoyhyPjb_cfRfpTJUlli3aZVjTlSRE",
+      "x_hex": "eff71e8385cf25cf30664fb8222e647f34c9931d57d13956f3798bafffe2e032",
+      "y_hex": "75487b4e3a6e14ba34211004a2bfc98ce3b6a79ad6a88bc54eacd2983b7774b6",
+      "pub_compressed_hex": "02eff71e8385cf25cf30664fb8222e647f34c9931d57d13956f3798bafffe2e032",
+      "use": "enc",
+      "alg": "ECDH-ES+A256GCM"
+    },
+    {
+      "kid": "node-revoked-1",
+      "kty": "EC",
+      "crv": "P-256",
+      "d_hex": "ab454f94b271ba7e6fd19f0f043c3857f2499fb425da41ff09c48233a7eb0a3d",
+      "d_b64url": "q0VPlLJxun5v0Z8PBDw4V_JJn7Ql2kH_CcSCM6frCj0",
+      "x_hex": "0e8773338934aab45e4eac425ff2608c0c405b77deaf588554053d4606e5f5b5",
+      "y_hex": "05a16f2b37ce93d215ca7125c687e1154834eb41a70e770eb6f9f5177b0e0f53",
+      "pub_compressed_hex": "030e8773338934aab45e4eac425ff2608c0c405b77deaf588554053d4606e5f5b5",
+      "use": "sig",
+      "alg": "ES256",
+      "status": "revoked"
+    },
+    {
+      "kid": "epk-test-vector-06",
+      "kty": "EC",
+      "crv": "P-256",
+      "d_hex": "06b4f5e200764f9d252a92299b92dcace1ec0693f854707749c13027777f4fbf",
+      "d_b64url": "BrT14gB2T50lKpIpm5LcrOHsBpP4VHB3ScEwJ3d_T78",
+      "x_hex": "936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6",
+      "y_hex": "73871f009d2d61361d57acb6af5a513b2ce898de46134d08aab5060c978131da",
+      "pub_compressed_hex": "02936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6",
+      "use": "ephemeral_ecdh_test_vector_06",
+      "alg": "ECDH-ES+A256GCM"
+    }
+  ]
+}

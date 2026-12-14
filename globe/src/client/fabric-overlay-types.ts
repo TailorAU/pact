@@ -745,7 +745,7 @@ export interface Sat3dClashResult {
   readonly penetrationDepthM: number;
   readonly theoremId:
     | "lean4:physics:geometry4d:sat_3d_separated_implies_disjoint"
-    | "lean4:physics:geometry4d:temporal_window_disjoint_no_clash";
+    | "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision";
 }
 
 export interface PhysicsInspectorOptions {

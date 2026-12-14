@@ -738,7 +738,7 @@ function parseWindowBoundMs(iso: string | undefined, fallback: number): number {
 /**
  * Exact 15-axis 3D Oriented Bounding Box Separating Axis Theorem (SAT) + 4D temporal window
  * disjointness check matching `PactPhysics.Laws.Geometry4D`
- * (`sat_3d_separated_implies_disjoint` & `temporal_window_disjoint_no_clash`).
+ * (`sat_3d_separated_implies_disjoint` & `corridor_4d_time_disjoint_no_collision`).
  */
 export function checkSat3dClash(
   a: SatVolumeSpec,
@@ -746,7 +746,7 @@ export function checkSat3dClash(
   timeIso?: string,
   radiusKm = EARTH_MEAN_RADIUS_KM,
 ): Sat3dClashResult {
-  // 1. 4D Temporal Window Disjointness Check (matches PactPhysics.Laws.Geometry4D.temporal_window_disjoint_no_clash)
+  // 1. 4D Temporal Window Disjointness Check (matches PactPhysics.Laws.Geometry4D.corridor_4d_time_disjoint_no_collision)
   if (timeIso !== undefined) {
     const tMs = Date.parse(timeIso);
     if (Number.isFinite(tMs)) {
@@ -760,7 +760,7 @@ export function checkSat3dClash(
           separatingAxis: "time",
           minimumSeparationM: 0,
           penetrationDepthM: 0,
-          theoremId: "lean4:physics:geometry4d:temporal_window_disjoint_no_clash",
+          theoremId: "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision",
         };
       }
     }
@@ -777,7 +777,7 @@ export function checkSat3dClash(
         separatingAxis: "time",
         minimumSeparationM: 0,
         penetrationDepthM: 0,
-        theoremId: "lean4:physics:geometry4d:temporal_window_disjoint_no_clash",
+        theoremId: "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision",
       };
     }
   }

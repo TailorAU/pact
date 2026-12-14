@@ -31,6 +31,7 @@ import {
 import { DEFAULT_SUBSURFACE_MODE_STATE } from "../../src/client/subsurface-math.js";
 import { STAGE4_CSP_TEST_CONFIG } from "../../src/gates/csp-gate.js";
 import { createGlobeServer } from "../../src/server/app.js";
+import { PACT_PHYSICS_THEOREMS } from "../../src/slices/solar/lean-proofs-manifest.js";
 import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
 const SAFE_DEFAULTS = {
@@ -162,12 +163,23 @@ test("3D SAT & 4D Temporal Clash Detection: axis-aligned, rotated 15-axis OBB, d
   assert.equal(tempDisjoint.clashed, false);
   assert.equal(tempDisjoint.temporalDisjoint, true);
   assert.equal(tempDisjoint.separatingAxis, "time");
-  assert.equal(tempDisjoint.theoremId, "lean4:physics:geometry4d:temporal_window_disjoint_no_clash");
+  assert.equal(tempDisjoint.theoremId, "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision");
 
   // Explicit timestamp check: active vs inactive
   const atMid = checkSat3dClash(phase1, phase2, "2027-06-01T00:00:00Z");
   assert.equal(atMid.clashed, false);
   assert.equal(atMid.temporalDisjoint, true);
+  assert.equal(atMid.theoremId, "lean4:physics:geometry4d:corridor_4d_time_disjoint_no_collision");
+
+  // Every theoremId emitted by checkSat3dClash must resolve 1:1 in PACT_PHYSICS_THEOREMS
+  const manifestIds = new Set(PACT_PHYSICS_THEOREMS.map((t) => t.id));
+  for (const res of [overlapRes, deepZRes, xSepRes, rotRes, tempDisjoint, atMid]) {
+    assert.equal(
+      manifestIds.has(res.theoremId),
+      true,
+      `checkSat3dClash emitted unverified theoremId '${res.theoremId}' missing from PACT_PHYSICS_THEOREMS`,
+    );
+  }
 
   // Overlapping temporal windows at active timestamp -> spatial clash detected
   const phase1b: SatVolumeSpec = {

@@ -1,6 +1,9 @@
 name = "PactSolarPhysics"
 version = "0.1.0"
-defaultTargets = ["PactSolarPhysics"]
+defaultTargets = ["PactSolarPhysics", "PactPhysics"]
 
 [[lean_lib]]
 name = "PactSolarPhysics"
+
+[[lean_lib]]
+name = "PactPhysics"

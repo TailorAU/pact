@@ -1,0 +1,39 @@
+{
+  "id": "14-non-canonical-cbor",
+  "description": "Strict RFC 8949 §4.2 decoder fails closed on non-shortest ints, unsorted keys, indefinite containers, floats, trailing bytes, and duplicate keys",
+  "expect": "reject",
+  "now": 1797292802,
+  "clock_skew_seconds": 300,
+  "cases": [
+    {
+      "name": "non_shortest_integer",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "a1011801"
+    },
+    {
+      "name": "unsorted_map_keys",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "a202010101"
+    },
+    {
+      "name": "indefinite_length_map",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "bf0101ff"
+    },
+    {
+      "name": "float64_in_signed_core",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "a101fb3ff8000000000000"
+    },
+    {
+      "name": "trailing_byte_after_valid_envelope",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105020602074c006967a2eeac72f6b19fa68a081a6b208301091a6b2084690aa501697265712d31303030310265616c6c6f77031825045820da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd6605f40b584088522ed18b1a626b313ae42af43891eb3d32e0b9715c5c9f5c14e4219b3e999d5a89811292b27a59c1995ebf59743551034628357f403c3a75de84e5f423644300"
+    },
+    {
+      "name": "duplicate_map_key",
+      "expected_error_code": "oob.non_canonical_cbor",
+      "cbor_hex": "a201010102"
+    }
+  ]
+}

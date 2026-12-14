@@ -1,0 +1,31 @@
+{
+  "id": "03-mandate-revoke-kill",
+  "description": "Valid signed mode=1 mandate.revoke / kill (type 3, PACT §25 emergency stop)",
+  "expect": "accept",
+  "now": 1797292805,
+  "clock_skew_seconds": 300,
+  "envelope_fields": {
+    "v": 1,
+    "mode": 1,
+    "alg": "ES256",
+    "kid": "operator-human-1",
+    "type": 3,
+    "type_name": "mandate.revoke",
+    "seq": 1,
+    "nonce_hex": "2364859e3891d88cf1f5d0b6",
+    "iat": 1797292805,
+    "exp": 1797293105,
+    "body": {
+      "target_kind": "node_estop",
+      "target_id": "node-alpha-01",
+      "reason_code": "operator_emergency_halt",
+      "effective_at": 1797292805
+    }
+  },
+  "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706f70657261746f722d68756d616e2d3103014c2364859e3891d88cf1f5d0b61a6b2083051a6b208431a4016a6e6f64655f6573746f70026d6e6f64652d616c7068612d303103776f70657261746f725f656d657267656e63795f68616c74041a6b208305",
+  "sig_p1363_hex": "c80dbcc61e03c810729fdc65b32a185897b8af28812c663fc7f58d1ed75a2acccd489ef1972cf32f41311ba74c8f3ec5dc9c35fa22bc60098be5588f07cc38e5",
+  "cbor_hex": "ab010102010365455332353604706f70657261746f722d68756d616e2d3105030601074c2364859e3891d88cf1f5d0b6081a6b208305091a6b2084310aa4016a6e6f64655f6573746f70026d6e6f64652d616c7068612d303103776f70657261746f725f656d657267656e63795f68616c74041a6b2083050b5840c80dbcc61e03c810729fdc65b32a185897b8af28812c663fc7f58d1ed75a2acccd489ef1972cf32f41311ba74c8f3ec5dc9c35fa22bc60098be5588f07cc38e5",
+  "cbor_bytes": 187,
+  "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBvcGVyYXRvci1odW1hbi0xBQMGAQdMI2SFnjiR2Izx9dC2CBprIIMFCRprIIQxCqQBam5vZGVfZXN0b3ACbW5vZGUtYWxwaGEtMDEDd29wZXJhdG9yX2VtZXJnZW5jeV9oYWx0BBprIIMFC1hAyA28xh4DyBByn9xlsyoYWJe4ryiBLGY_x_WNHtdaKszNSJ7xlyzzL0ExG6dMjz7F3Jw1-iK8YAmL5ViPB8w45Q",
+  "ascii_p1_chars": 253
+}

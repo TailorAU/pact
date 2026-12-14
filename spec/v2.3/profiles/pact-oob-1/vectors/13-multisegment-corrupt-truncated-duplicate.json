@@ -1,0 +1,70 @@
+{
+  "id": "13-multisegment-corrupt-truncated-duplicate",
+  "description": "Multi-segment reassembler fails closed on corrupt CRC-16, truncated sets, conflicting duplicate seq, and mismatched total",
+  "expect": "reject",
+  "cases": [
+    {
+      "name": "ascii_corrupt_crc16",
+      "framing": "ascii",
+      "expected_error_code": "oob.frame_crc_mismatch",
+      "segments": [
+        "P1F.a4RPCw.1/4.0869.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+        "P1F.a4RPCw.2/4.dd1c.yEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0",
+        "P1F.a4RPCw.3/4.8a79.roYcHvm4mpvNzLsnDsKgcqrfjxaaHVckkSX98jrPbsqR4_G5iShyNIaPODFTuwamFYa7dqZAFewCs0bekPt1FqN5KiwKyTHsiLdkPtDwrHHt4x",
+        "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya"
+      ]
+    },
+    {
+      "name": "ascii_truncated_missing_segment",
+      "framing": "ascii",
+      "expected_error_code": "oob.frame_incomplete",
+      "segments": [
+        "P1F.a4RPCw.1/4.0868.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+        "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya"
+      ]
+    },
+    {
+      "name": "ascii_conflicting_duplicate_seq",
+      "framing": "ascii",
+      "expected_error_code": "oob.frame_duplicate_conflict",
+      "segments": [
+        "P1F.a4RPCw.1/4.0868.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+        "P1F.a4RPCw.2/4.dd1c.yEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0",
+        "P1F.a4RPCw.3/4.8a79.roYcHvm4mpvNzLsnDsKgcqrfjxaaHVckkSX98jrPbsqR4_G5iShyNIaPODFTuwamFYa7dqZAFewCs0bekPt1FqN5KiwKyTHsiLdkPtDwrHHt4x",
+        "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya",
+        "P1F.a4RPCw.2/4.1b1d.AEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0"
+      ]
+    },
+    {
+      "name": "ascii_mismatched_total",
+      "framing": "ascii",
+      "expected_error_code": "oob.frame_total_mismatch",
+      "segments": [
+        "P1F.a4RPCw.1/4.0868.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+        "P1F.a4RPCw.2/5.703b.yEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0",
+        "P1F.a4RPCw.3/4.8a79.roYcHvm4mpvNzLsnDsKgcqrfjxaaHVckkSX98jrPbsqR4_G5iShyNIaPODFTuwamFYa7dqZAFewCs0bekPt1FqN5KiwKyTHsiLdkPtDwrHHt4x",
+        "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya"
+      ]
+    },
+    {
+      "name": "binary_corrupt_crc16",
+      "framing": "binary",
+      "expected_error_code": "oob.frame_crc_mismatch",
+      "segments_hex": [
+        "50316b844f0b01048211a801010202036f454344482d45532b4132353647434d046f6e6f64652d626574612d656e632d3105582102936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6064c4f98e9aec37c84be90c18dff0758bbe00488",
+        "50316b844f0b0204535c2d5e38b261702fc5aea1c5fe0eea298ba71679a3bea370fa56f0f41fae29812cb902d02ecdd3f012432d945b10475378437c2451ebdaa47f54ae45d84a6e17b24423ba7daa74ae861c1ef9b89a9bcdccbb270ec2a072aadf8f169a1d572491",
+        "50316b844f0b0304d2b025fdf23acf6eca91e3f1b989287234868f383153bb06a61586bb76a64015ec02b346de90fb7516a3792a2c0ac931ec88b7643ed0f0ac71ede31654006029eadd65970cee40d2f27c9b079de9126107ca119d8ee3b265ffe4ed0850b5522c45",
+        "50316b844f0b040420b63d7035b9e0d5109112e7561a"
+      ]
+    },
+    {
+      "name": "binary_truncated_missing_segment",
+      "framing": "binary",
+      "expected_error_code": "oob.frame_incomplete",
+      "segments_hex": [
+        "50316b844f0b01048211a801010202036f454344482d45532b4132353647434d046f6e6f64652d626574612d656e632d3105582102936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6064c4f98e9aec37c84be90c18dff0758bbe00489",
+        "50316b844f0b040420b63d7035b9e0d5109112e7561a"
+      ]
+    }
+  ]
+}

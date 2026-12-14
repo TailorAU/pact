@@ -116,6 +116,21 @@ jobs:
             echo "All PACT Globe schemas valid."
           fi
 
+  validate-oob-1:
+    name: v2.3 PACT-OOB-1 conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run PACT-OOB-1 conformance suite and zero-drift check
+        run: |
+          node spec/v2.3/profiles/pact-oob-1/test-oob-1.mjs
+          node spec/v2.3/profiles/pact-oob-1/generate-vectors.mjs --check
+
   check-links:
     name: Check Markdown Links
     runs-on: ubuntu-latest

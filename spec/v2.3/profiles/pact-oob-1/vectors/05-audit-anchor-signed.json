@@ -1,0 +1,33 @@
+{
+  "id": "05-audit-anchor-signed",
+  "description": "Valid signed mode=1 audit.anchor (type 6) tamper-evidence checkpoint",
+  "expect": "accept",
+  "now": 1797292865,
+  "clock_skew_seconds": 300,
+  "envelope_fields": {
+    "v": 1,
+    "mode": 1,
+    "alg": "ES256",
+    "kid": "node-alpha-sig-1",
+    "type": 6,
+    "type_name": "audit.anchor",
+    "seq": 6,
+    "nonce_hex": "2e4cfc0dd423b3b37f882e80",
+    "iat": 1797292860,
+    "exp": 1797296460,
+    "body": {
+      "chain_id": "chain-local-01",
+      "height": 128,
+      "merkle_root_hex": "31ebaa387a40e8f963c4eecbdb2a06618f8c945e11155f03c7ba90ea3193e07a",
+      "prev_anchor_hash_hex": "b6e163fce00d5dc3306420674777c9b9eca658de0473ef9cab276c713dd8558d",
+      "event_count": 256,
+      "anchored_at": 1797292860
+    }
+  },
+  "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706e6f64652d616c7068612d7369672d3106064c2e4cfc0dd423b3b37f882e801a6b20833c1a6b20914ca6016e636861696e2d6c6f63616c2d303102188003582031ebaa387a40e8f963c4eecbdb2a06618f8c945e11155f03c7ba90ea3193e07a045820b6e163fce00d5dc3306420674777c9b9eca658de0473ef9cab276c713dd8558d05190100061a6b20833c",
+  "sig_p1363_hex": "6b583a25616c9c4616a4783b3442e68946ac42a8a54102f1d1fb3de516f2eb66962128bd5a1b826d4fa1a9def2fdcff7903c82247bc39d2e071ecbc1e76b947c",
+  "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105060606074c2e4cfc0dd423b3b37f882e80081a6b20833c091a6b20914c0aa6016e636861696e2d6c6f63616c2d303102188003582031ebaa387a40e8f963c4eecbdb2a06618f8c945e11155f03c7ba90ea3193e07a045820b6e163fce00d5dc3306420674777c9b9eca658de0473ef9cab276c713dd8558d05190100061a6b20833c0b58406b583a25616c9c4616a4783b3442e68946ac42a8a54102f1d1fb3de516f2eb66962128bd5a1b826d4fa1a9def2fdcff7903c82247bc39d2e071ecbc1e76b947c",
+  "cbor_bytes": 228,
+  "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBub2RlLWFscGhhLXNpZy0xBQYGBgdMLkz8DdQjs7N_iC6ACBprIIM8CRprIJFMCqYBbmNoYWluLWxvY2FsLTAxAhiAA1ggMeuqOHpA6PljxO7L2yoGYY-MlF4RFV8Dx7qQ6jGT4HoEWCC24WP84A1dwzBkIGdHd8m57KZY3gRz75yrJ2xxPdhVjQUZAQAGGmsggzwLWEBrWDolYWycRhakeDs0QuaJRqxCqKVBAvHR-z3lFvLrZpYhKL1aG4JtT6Gp3vL9z_eQPIIke8OdLgcey8Hna5R8",
+  "ascii_p1_chars": 307
+}

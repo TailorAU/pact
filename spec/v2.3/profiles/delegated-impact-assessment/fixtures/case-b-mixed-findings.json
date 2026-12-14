@@ -1,0 +1,145 @@
+{
+  "case_id": "Case B",
+  "title": "Mixed findings with independent dimension ceilings and pending branch",
+  "request": {
+    "profile": "pact.mediated.impact-assessment/v0.1",
+    "request_id": "req_case_b_01JEX7B00002",
+    "root_request_id": "req_case_b_01JEX7B00002",
+    "parent_request_id": null,
+    "subject": {
+      "resource_type": "document",
+      "resource_ref": "policy:synthetic-standards-001",
+      "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+    },
+    "base_revision": "rev-2",
+    "proposed_revision": "rev-3",
+    "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+    "opaque_scope_ref": "scope_case_b_8c3d5f2b",
+    "required_coverage_ref": "cov_case_b_52e1d9b4",
+    "issued_at": "2026-12-14T02:00:00Z",
+    "expires_at": "2026-12-16T02:00:00Z",
+    "requested_quantum": {
+      "verdict": "verdict_only",
+      "likelihood": "band",
+      "severity": "rating",
+      "cost": "band",
+      "schedule": "withheld",
+      "evidence": "withheld",
+      "exception": "withheld"
+    },
+    "sub_delegation": {
+      "permitted": false,
+      "remaining_hops": 0,
+      "cycle_trail": []
+    }
+  },
+  "receipts": [
+    {
+      "profile": "pact.mediated.impact-assessment/v0.1",
+      "receipt_id": "rcpt_case_b1_01JEX7B01",
+      "request_id": "req_case_b_01JEX7B00002",
+      "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+      "opaque_scope_ref": "scope_case_b_8c3d5f2b",
+      "assessed_at": "2026-12-14T02:14:22Z",
+      "expires_at": "2026-12-16T02:00:00Z",
+      "reviewer_authority": {
+        "principal_did": "did:web:reviewer-alpha.example",
+        "mandate_digest": "sha256:1b87d92f25eac6c6d8271d6e14f2f47a7d5f6e804a6d4969c73cf962f31ed04e"
+      },
+      "verdict": "impact_identified",
+      "quantum_applied": {
+        "verdict": "verdict_only",
+        "likelihood": "band",
+        "severity": "rating",
+        "cost": "band",
+        "schedule": "band",
+        "evidence": "summary_ref",
+        "exception": "withheld"
+      },
+      "findings": {
+        "likelihood": {
+          "band": "moderate",
+          "min_probability": 0.25,
+          "max_probability": 0.5,
+          "scale_version": "local-risk-v2"
+        },
+        "severity": {
+          "scale_version": "local-risk-v2",
+          "cost_rating": "major",
+          "schedule_rating": "moderate"
+        },
+        "cost": {
+          "currency": "AUD",
+          "min": 1000000,
+          "max": 2000000,
+          "baseline_date": "2026-12-01"
+        },
+        "schedule": {
+          "unit": "weeks",
+          "min": 8,
+          "max": 12,
+          "baseline_date": "2026-12-01",
+          "concurrency_note": "Private critical-path overlap"
+        },
+        "evidence": {
+          "level": "summary_ref",
+          "summary_ref": "evid_private_99812",
+          "digest": "sha384:a8f1a8e21dadfd530bb63f3e40b0bc1877285877837449ce4825d99a6cb65b43ba1b5e9c6fbd7c9805e58812aaf17dcc",
+          "summary": "Confidential cost model memo"
+        }
+      },
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "signing_key_id": "did:web:reviewer-alpha.example#test-key-2026-01",
+      "signature": "akGFnW9dlZTwInYZ8n5IJhC2ax9ZSbffSAom5bKE25Zdof_z0ncd6MwhPivU9-nCNxgdKaVz3Mo9fW3scV3dAA"
+    }
+  ],
+  "pending_branches": [
+    "branch-beta-pending"
+  ],
+  "expected_aggregate": {
+    "profile": "pact.mediated.impact-assessment/v0.1",
+    "request_id": "req_case_b_01JEX7B00002",
+    "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+    "opaque_scope_ref": "scope_case_b_8c3d5f2b",
+    "impact_status": "impact_identified",
+    "coverage_status": "incomplete",
+    "verification_level": "cryptographic",
+    "authorises_execution": false,
+    "evaluated_at": "2026-12-14T02:20:00Z",
+    "expires_at": "2026-12-16T02:00:00Z",
+    "permitted_findings": [
+      {
+        "finding_ref": "fnd_case_b_01",
+        "verdict": "impact_identified",
+        "likelihood": {
+          "band": "moderate",
+          "min_probability": 0.25,
+          "max_probability": 0.5,
+          "scale_version": "local-risk-v2"
+        },
+        "severity": {
+          "scale_version": "local-risk-v2",
+          "cost_rating": "major",
+          "schedule_rating": "moderate"
+        },
+        "cost": {
+          "currency": "AUD",
+          "min": 1000000,
+          "max": 2000000,
+          "baseline_date": "2026-12-01"
+        }
+      }
+    ],
+    "escalation_required": false,
+    "escalation_ref": null
+  },
+  "forbidden_leak_tokens": [
+    "evid_private_99812",
+    "Confidential cost model memo",
+    "Private critical-path overlap",
+    "branch-beta-pending",
+    "did:web:reviewer-alpha.example",
+    "did:web:reviewer-beta.example"
+  ]
+}

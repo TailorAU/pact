@@ -1,0 +1,534 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/v2.3/impact-assessment-receipt.json",
+  "title": "PACT Delegated Impact Assessment Receipt (Draft)",
+  "description": "Cryptographically signed reviewer finding carried on query.respond under the optional v2.3 Delegated Impact Assessment profile (RFC #133, working direction 1A/2A/3A/4A). All fields except `signature` are committed inside the RFC 8785 (JCS) canonical signed payload. A receipt proves who assessed what revision/scope under which authority and disclosure ceiling; it does not certify factual truth or authorise execution.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "receipt_id",
+    "request_id",
+    "proposed_revision_digest",
+    "opaque_scope_ref",
+    "assessed_at",
+    "expires_at",
+    "reviewer_authority",
+    "verdict",
+    "quantum_applied",
+    "findings",
+    "alg",
+    "alg_version",
+    "signing_key_id",
+    "signature"
+  ],
+  "properties": {
+    "profile": {
+      "const": "pact.mediated.impact-assessment/v0.1"
+    },
+    "receipt_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "request_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "proposed_revision_digest": {
+      "$ref": "#/$defs/canonicalDigest"
+    },
+    "opaque_scope_ref": {
+      "$ref": "#/$defs/identifier"
+    },
+    "assessed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "reviewer_authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal_did", "mandate_digest"],
+      "properties": {
+        "principal_did": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 256,
+          "pattern": "^did:[a-z0-9]+:.+"
+        },
+        "mandate_digest": {
+          "description": "Canonical lowercase-hex digest of the reviewer's governing Mandate, or null when the reviewer acts directly as an enrolled HumanPrincipal.",
+          "oneOf": [
+            { "$ref": "#/$defs/canonicalDigest" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "verdict": {
+      "enum": ["no_impact_confirmed", "impact_identified", "unconfirmed"]
+    },
+    "quantum_applied": {
+      "$ref": "#/$defs/impactQuantum"
+    },
+    "findings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "likelihood": { "$ref": "#/$defs/likelihoodFinding" },
+        "severity": { "$ref": "#/$defs/severityFinding" },
+        "cost": { "$ref": "#/$defs/costFinding" },
+        "schedule": { "$ref": "#/$defs/scheduleFinding" },
+        "evidence": { "$ref": "#/$defs/evidenceFinding" },
+        "exception": { "$ref": "#/$defs/exceptionFinding" }
+      }
+    },
+    "alg": {
+      "enum": ["EdDSA", "ES256", "ES384"],
+      "description": "Explicit signature algorithm committed inside the RFC 8785 (JCS) signed payload (§20.3 / RFC #132 Phase 0)."
+    },
+    "alg_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "description": "Explicit algorithm suite version committed inside the RFC 8785 (JCS) signed payload (e.g. ed25519-jcs-v1)."
+    },
+    "signing_key_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 256,
+      "pattern": "^did:[a-z0-9]+:.+",
+      "description": "DID URL of the enrolled reviewer verification method that produced `signature`."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "Unpadded base64url signature over the RFC 8785 (JCS) canonical JSON encoding of this receipt with the `signature` member absent."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "verdict": { "const": "withheld" } },
+            "required": ["verdict"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": { "verdict": { "const": "unconfirmed" } }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "likelihood": { "const": "withheld" } },
+            "required": ["likelihood"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "likelihood": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "severity": { "const": "withheld" } },
+            "required": ["severity"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "severity": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "cost": { "const": "withheld" } },
+            "required": ["cost"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "cost": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "schedule": { "const": "withheld" } },
+            "required": ["schedule"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "schedule": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "evidence": { "const": "withheld" } },
+            "required": ["evidence"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "evidence": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "exception": { "const": "withheld" } },
+            "required": ["exception"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": { "type": "object", "properties": { "exception": false } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "exception": { "const": "revision_only" } },
+            "required": ["exception"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": {
+            "type": "object",
+            "properties": {
+              "exception": { "type": "object", "properties": { "review_date": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "likelihood": { "const": "band" } },
+            "required": ["likelihood"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": {
+            "type": "object",
+            "properties": {
+              "likelihood": { "type": "object", "properties": { "probability": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "cost": { "const": "band" } },
+            "required": ["cost"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": {
+            "type": "object",
+            "properties": {
+              "cost": { "type": "object", "properties": { "value": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "schedule": { "const": "band" } },
+            "required": ["schedule"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": {
+            "type": "object",
+            "properties": {
+              "schedule": { "type": "object", "properties": { "value": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "quantum_applied": {
+            "type": "object",
+            "properties": { "evidence": { "const": "summary_ref" } },
+            "required": ["evidence"]
+          }
+        },
+        "required": ["quantum_applied"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "findings": {
+            "type": "object",
+            "properties": {
+              "evidence": {
+                "type": "object",
+                "properties": { "level": { "const": "summary_ref" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "canonicalDigest": {
+      "type": "string",
+      "description": "Single canonical digest encoding (lowercase hex) with exact per-algorithm byte length.",
+      "oneOf": [
+        { "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "pattern": "^sha384:[0-9a-f]{96}$" },
+        { "pattern": "^sha3-256:[0-9a-f]{64}$" }
+      ]
+    },
+    "impactQuantum": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "likelihood",
+        "severity",
+        "cost",
+        "schedule",
+        "evidence",
+        "exception"
+      ],
+      "properties": {
+        "verdict": { "enum": ["withheld", "verdict_only"] },
+        "likelihood": { "enum": ["withheld", "band", "exact"] },
+        "severity": { "enum": ["withheld", "rating"] },
+        "cost": { "enum": ["withheld", "band", "exact"] },
+        "schedule": { "enum": ["withheld", "band", "exact"] },
+        "evidence": { "enum": ["withheld", "summary_ref", "full"] },
+        "exception": { "enum": ["withheld", "revision_only", "revision_and_review_date"] }
+      }
+    },
+    "likelihoodFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["band"],
+          "properties": {
+            "band": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "min_probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "max_probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["probability"],
+          "properties": {
+            "probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        }
+      ]
+    },
+    "severityFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scale_version"],
+      "minProperties": 2,
+      "properties": {
+        "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cost_rating": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "schedule_rating": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "costFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["currency", "min", "max", "baseline_date"],
+          "properties": {
+            "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+            "min": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["currency", "value", "baseline_date"],
+          "properties": {
+            "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+            "value": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" }
+          }
+        }
+      ]
+    },
+    "scheduleFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "min", "max", "baseline_date"],
+          "properties": {
+            "unit": { "enum": ["hours", "days", "weeks", "months"] },
+            "min": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" },
+            "concurrency_note": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "value", "baseline_date"],
+          "properties": {
+            "unit": { "enum": ["hours", "days", "weeks", "months"] },
+            "value": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" },
+            "concurrency_note": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        }
+      ]
+    },
+    "evidenceFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "summary_ref", "digest"],
+          "properties": {
+            "level": { "const": "summary_ref" },
+            "summary_ref": { "$ref": "#/$defs/identifier" },
+            "digest": { "$ref": "#/$defs/canonicalDigest" },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "digest", "content_type", "payload"],
+          "properties": {
+            "level": { "const": "full" },
+            "digest": { "$ref": "#/$defs/canonicalDigest" },
+            "content_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "payload": { "type": "string", "minLength": 1, "maxLength": 16384 },
+            "summary_ref": { "$ref": "#/$defs/identifier" }
+          }
+        }
+      ]
+    },
+    "exceptionFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applicable_revision", "changes_applicable_revision"],
+      "description": "Records an authorised exception under which a reviewer assessed the proposed revision yet retains a prior applicable_revision. Completing an impact assessment never changes applicable_revision.",
+      "properties": {
+        "applicable_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "exception_ref": { "$ref": "#/$defs/identifier" },
+        "review_date": { "type": "string", "format": "date" },
+        "changes_applicable_revision": { "const": false }
+      }
+    }
+  }
+}

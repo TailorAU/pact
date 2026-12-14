@@ -1,0 +1,173 @@
+{
+  "case_id": "Case E",
+  "title": "Unsupported peer capability, ordinary non-profile response, and timeout / §10.7 prohibition",
+  "subcases": {
+    "E1_missing_capability": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e1_01JEX7E00008",
+        "root_request_id": "req_case_e1_01JEX7E00008",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e1_66ff77aa",
+        "required_coverage_ref": "cov_case_e1_88bb99cc",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "peer_profile": {
+        "name": "LegacyMediatedPeer",
+        "specVersion": "2.3",
+        "capabilities": {
+          "mediatedCommunication": true,
+          "delegatedImpactAssessment": false
+        }
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e1_01JEX7E00008",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e1_66ff77aa",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": true,
+        "escalation_ref": null
+      },
+      "expected_error_codes": [
+        "impact.profile_unsupported"
+      ]
+    },
+    "E2_ordinary_response": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e2_01JEX7E00009",
+        "root_request_id": "req_case_e2_01JEX7E00009",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e2_77aa88bb",
+        "required_coverage_ref": "cov_case_e2_99cc00dd",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "ordinary_response": {
+        "type": "proposal.review-noted",
+        "note": "Looks fine informally"
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e2_01JEX7E00009",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e2_77aa88bb",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": true,
+        "escalation_ref": null
+      },
+      "expected_error_codes": [
+        "impact.profile_unsupported"
+      ]
+    },
+    "E3_timeout_and_demotion": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e3_01JEX7E00010",
+        "root_request_id": "req_case_e3_01JEX7E00010",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e3_88bb99cc",
+        "required_coverage_ref": "cov_case_e3_00dd11ee",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "timed_out": true,
+      "salience_auto_demoted": true,
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_e3_01JEX7E00010",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_e3_88bb99cc",
+        "impact_status": "unconfirmed",
+        "coverage_status": "incomplete",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": true,
+        "escalation_ref": null
+      }
+    }
+  }
+}

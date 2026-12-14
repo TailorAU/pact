@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/v2.3/impact-assessment-request.json",
+  "title": "PACT Delegated Impact Assessment Request (Draft)",
+  "description": "Mediated impact assessment request carried on query.submit / query.route under the optional v2.3 Delegated Impact Assessment profile (RFC #133, working direction 1A/2A/3A/4A). Binds an exact revision digest, opaque scope, required coverage handle, independent per-dimension disclosure ceilings, and cross-Mediator sub-delegation cycle guard.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "request_id",
+    "root_request_id",
+    "subject",
+    "base_revision",
+    "proposed_revision_digest",
+    "opaque_scope_ref",
+    "required_coverage_ref",
+    "expires_at",
+    "requested_quantum",
+    "sub_delegation"
+  ],
+  "properties": {
+    "profile": {
+      "const": "pact.mediated.impact-assessment/v0.1",
+      "description": "Profile identifier for the optional v2.3 Delegated Impact Assessment profile."
+    },
+    "request_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Unique identifier for this assessment request or sub-request."
+    },
+    "root_request_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Identifier of the originating root impact assessment request across all sub-delegation hops."
+    },
+    "parent_request_id": {
+      "description": "Parent request identifier for sub-delegated requests, or null for the root request.",
+      "oneOf": [
+        { "$ref": "#/$defs/identifier" },
+        { "type": "null" }
+      ]
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_type", "resource_ref", "change_summary"],
+      "properties": {
+        "resource_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "resource_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "change_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      }
+    },
+    "base_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Baseline revision label against which the proposed change is assessed (e.g. rev-2)."
+    },
+    "proposed_revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Optional human-readable label for the proposed revision (e.g. rev-3); cryptographic binding always uses proposed_revision_digest."
+    },
+    "proposed_revision_digest": {
+      "$ref": "#/$defs/canonicalDigest",
+      "description": "Canonical algorithm-prefixed lowercase hex digest of the exact proposed revision being assessed."
+    },
+    "opaque_scope_ref": {
+      "$ref": "#/$defs/identifier",
+      "description": "Opaque reference identifying the assessment scope without exposing private reviewer topology or internal record identifiers."
+    },
+    "required_coverage_ref": {
+      "$ref": "#/$defs/identifier",
+      "description": "Opaque reference to the required reviewer coverage set managed by the Mediator."
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "requested_quantum": {
+      "$ref": "#/$defs/impactQuantum",
+      "description": "Maximum per-dimension disclosure requested by the caller. Responders and Mediators may return less detail than requested, never more."
+    },
+    "sub_delegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["permitted", "remaining_hops", "cycle_trail"],
+      "properties": {
+        "permitted": {
+          "type": "boolean",
+          "description": "Whether the recipient reviewer may sub-delegate narrower checks via a Mediator."
+        },
+        "remaining_hops": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "Bounded remaining sub-delegation depth. Decremented on every forward hop; zero forbids further sub-delegation."
+        },
+        "cycle_trail": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Opaque per-root-request Mediator-salted HMAC ancestor tokens used to detect single- and cross-Mediator cycles without revealing private identities. Never echoed to the original requester.",
+          "items": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "canonicalDigest": {
+      "type": "string",
+      "description": "Single canonical digest encoding (lowercase hex) with exact per-algorithm byte length.",
+      "oneOf": [
+        { "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "pattern": "^sha384:[0-9a-f]{96}$" },
+        { "pattern": "^sha3-256:[0-9a-f]{64}$" }
+      ]
+    },
+    "impactQuantum": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "likelihood",
+        "severity",
+        "cost",
+        "schedule",
+        "evidence",
+        "exception"
+      ],
+      "properties": {
+        "verdict": { "enum": ["withheld", "verdict_only"] },
+        "likelihood": { "enum": ["withheld", "band", "exact"] },
+        "severity": { "enum": ["withheld", "rating"] },
+        "cost": { "enum": ["withheld", "band", "exact"] },
+        "schedule": { "enum": ["withheld", "band", "exact"] },
+        "evidence": { "enum": ["withheld", "summary_ref", "full"] },
+        "exception": { "enum": ["withheld", "revision_only", "revision_and_review_date"] }
+      }
+    }
+  }
+}

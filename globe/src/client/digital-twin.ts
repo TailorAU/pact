@@ -28,11 +28,14 @@ import {
   clampCameraDistanceKm,
   clampLatDeg,
   clampTiltRad,
+  classifySunCameraHemisphere,
   clipPolylineToNearPlaneRtc,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
   computeGalacticPlaneBasis,
   computeHeliocentricOrbitFade,
+  computeSolarHemisphereCameraLonLat,
+  computeSolarObserverHemisphereBasis,
   computeSubsolarAtUtcMs,
   computeSubsolarPoint,
   computeTwinCameraFrame,
@@ -61,8 +64,10 @@ import {
   worldToLocalDirection,
   wrapLonDeg,
   type Basis3d,
+  type SolarObserverHemisphereBasis,
   type SubsolarPointState,
   type SubsolarTrailSample,
+  type SunHemisphereView,
   type TwinCameraFrame,
   type TwinCameraState,
   type TwinFlightState,
@@ -1461,6 +1466,8 @@ export interface DigitalTwinTelemetryState {
   readonly subsolarTrailIsYearSweep: boolean;
   readonly trueScale: boolean;
   readonly liveSun: LiveSunState;
+  readonly sunCameraHemisphere: SunHemisphereView;
+  readonly sunSubEarthLatDeg: number;
 }
 
 export interface DigitalTwinCallbacks {
@@ -1495,6 +1502,10 @@ export interface DigitalTwinController {
   flyToBody(bodyId: string, options?: { readonly distanceKm?: number; readonly lonDeg?: number; readonly latDeg?: number; readonly tiltRad?: number; readonly bearingRad?: number; readonly durationMs?: number; readonly instant?: boolean }): void;
   flyToLatLon(bodyId: TiledBodyId, lonDeg: number, latDeg: number, altitudeKm?: number, durationMs?: number): void;
   flyToOverview(instant?: boolean): void;
+  flyToSunHemisphere(
+    side: SunHemisphereView,
+    options?: { readonly distanceKm?: number; readonly durationMs?: number; readonly instant?: boolean },
+  ): void;
   setBasemapMode(mode: BasemapMode): void;
   getBasemapMode(): BasemapMode;
   setUtcImageryDate(dateStr: string): void;
@@ -2775,6 +2786,7 @@ in vec2 vUv;
 uniform float uPulse;
 uniform float uTime;
 uniform int uSunChannelId; // 0=off, 1=304A crimson-orange, 2=171A radiant gold, 3=195A warm amber-emerald
+uniform float uObsFacing;  // 1.0 = Earth-facing GOES-19 side, 0.0 = unobserved far side
 out vec4 fragColor;
 void main() {
   float r = length(vUv);
@@ -2790,6 +2802,10 @@ void main() {
   float streamers = (0.35 + 0.65 * ray1 * ray2) * equatorial * smoothstep(0.10, 0.32, r) * pow(max(0.0, 1.0 - r), 2.3) * 0.44;
   float edgeZero = smoothstep(1.0, 0.78, r);
   float intensity = (innerCore * 0.85 + midCorona * 0.56 + outerHalo * 0.65 + streamers * 0.85) * edgeZero;
+
+  vec3 neutralOuter = vec3(0.76, 0.34, 0.08);
+  vec3 neutralMid = vec3(0.92, 0.68, 0.36);
+  vec3 neutralCore = vec3(0.96, 0.88, 0.70);
 
   vec3 outerTint = vec3(0.96, 0.42, 0.08);
   vec3 midTint = vec3(1.0, 0.86, 0.52);
@@ -2809,6 +2825,14 @@ void main() {
     outerTint = vec3(0.22, 0.70, 0.36);
     midTint = vec3(0.76, 0.94, 0.48);
     coreTint = vec3(0.94, 1.0, 0.82);
+  }
+
+  if (uSunChannelId > 0) {
+    float obsT = clamp(uObsFacing, 0.0, 1.0);
+    outerTint = mix(neutralOuter, outerTint, obsT);
+    midTint = mix(neutralMid, midTint, obsT);
+    coreTint = mix(neutralCore, coreTint, obsT);
+    intensity *= mix(0.66, 1.0, obsT);
   }
 
   vec3 col = mix(outerTint, midTint, clamp(midCorona + streamers, 0.0, 1.0));
@@ -2848,9 +2872,10 @@ uniform float uSunFrameBlend;
 uniform int uLiveSunEnabled;
 uniform int uSunChannelId; // 0=off, 1=304A, 2=171A, 3=195A
 uniform float uDiskRadiusCropped;
-uniform vec3 uCenterRtc;
-uniform vec3 uCamRight;
-uniform vec3 uCamUp;
+uniform vec3 uSunObsDir;
+uniform vec3 uSunObsRight;
+uniform vec3 uSunObsNorth;
+uniform vec3 uSolarPole;
 uniform float uTime;
 out vec4 fragColor;
 
@@ -2859,11 +2884,17 @@ void main() {
   vec3 v = normalize(-vWorldPosRtc);
   float ndotv = clamp(dot(n, v), 0.0, 1.0);
 
-  // Animated 3D solar convection granulation (used for procedural fallback & grazing silhouette feathering)
-  vec3 p = normalize(vLocal);
-  float g1 = sin(p.x * 18.0 + uTime * 0.35) * cos(p.y * 19.0 - uTime * 0.28) * sin(p.z * 17.0 + uTime * 0.22);
-  float g2 = sin(p.x * 37.0 - p.y * 29.0 + uTime * 0.5) * cos(p.z * 34.0 + p.x * 23.0 - uTime * 0.42);
-  float g3 = cos(p.y * 62.0 + p.z * 54.0 + uTime * 0.7);
+  // Heliographic 3D frame anchored to the Sun's true 7.25 deg rotational pole & Earth central meridian
+  vec3 sPole = normalize(uSolarPole);
+  vec3 sEqXRaw = uSunObsDir - sPole * dot(uSunObsDir, sPole);
+  vec3 sEqX = length(sEqXRaw) > 1e-4 ? normalize(sEqXRaw) : normalize(uSunObsRight);
+  vec3 sEqY = normalize(cross(sPole, sEqX));
+  vec3 helioP = vec3(dot(n, sEqX), dot(n, sEqY), dot(n, sPole));
+
+  // Animated 3D heliographic solar convection granulation (zero pole pinching)
+  float g1 = sin(helioP.x * 18.0 + uTime * 0.25) * cos(helioP.y * 19.0 - uTime * 0.20) * sin(helioP.z * 17.0 + uTime * 0.16);
+  float g2 = sin(helioP.x * 37.0 - helioP.y * 29.0 + uTime * 0.36) * cos(helioP.z * 34.0 + helioP.x * 23.0 - uTime * 0.30);
+  float g3 = cos(helioP.y * 62.0 + helioP.z * 54.0 + uTime * 0.48);
   float gran = clamp(0.52 + 0.26 * g1 + 0.14 * g2 + 0.08 * g3, 0.0, 1.0);
 
   if (uLiveSunEnabled == 0) {
@@ -2877,30 +2908,24 @@ void main() {
     return;
   }
 
-  // Orthonormal view-aligned solar disk basis facing camera from ANY 3D orbit angle (zero pole singularity)
-  vec3 diskFront = normalize(-uCenterRtc);
-  vec3 dRight = uCamRight - diskFront * dot(uCamRight, diskFront);
-  float rLen = length(dRight);
-  dRight = rLen > 1e-4 ? dRight / rLen : normalize(cross(uCamUp, diskFront));
-  vec3 dUp = normalize(cross(diskFront, dRight));
-
-  vec2 diskCoord = vec2(dot(n, dRight), dot(n, dUp));
+  // Heliocentric Earth-locked GOES-19 SUVI projection: ONLY the Earth-facing hemisphere (obsFront > 0)
+  // is physically observed by geostationary GOES-19; flares remain pinned in 3D space as camera orbits.
+  float obsFront = dot(n, uSunObsDir);
+  vec2 diskCoord = vec2(dot(n, uSunObsRight), dot(n, uSunObsNorth));
   float r2 = dot(diskCoord, diskCoord);
   if (r2 > 1.0) {
     diskCoord *= inversesqrt(r2);
   }
-  float r = length(diskCoord);
-  // Subtle spherical foreshortening curve mapping cropped GOES-19 SUVI disk cleanly onto 3D sphere
-  float warpedR = r * mix(0.96, 1.0, r);
-  vec2 mapped = r > 1e-4 ? diskCoord * (warpedR / r) : vec2(0.0);
+  vec2 mapped = diskCoord * 0.992;
   vec2 sunUv = vec2(0.5 + mapped.x * uDiskRadiusCropped, 0.5 - mapped.y * uDiskRadiusCropped);
 
+  // Sample outside non-uniform branch for clean mipmap derivatives; strictly masked to zero for obsFront <= 0
   vec3 texA = texture(uSunTexA, sunUv).rgb;
   vec3 texB = texture(uSunTexB, sunUv).rgb;
   float blendT = smoothstep(0.0, 1.0, clamp(uSunFrameBlend, 0.0, 1.0));
   vec3 liveCol = mix(texA, texB, blendT);
 
-  // Wavelength-matched EUV plasma palette for limb brightening & seamless grazing silhouette
+  // Wavelength-matched EUV chromosphere palette for Earth-facing limb sheen
   vec3 chanEdgeCol = vec3(0.96, 0.30, 0.05);
   vec3 chanHotCol = vec3(1.00, 0.74, 0.28);
   if (uSunChannelId == 2) {
@@ -2911,16 +2936,49 @@ void main() {
     chanHotCol = vec3(0.80, 0.96, 0.56);
   }
 
-  vec3 procPlasma = mix(chanEdgeCol * 0.85, chanHotCol, clamp(0.32 + 0.68 * gran, 0.0, 1.0));
-  float limbBright = pow(1.0 - ndotv, 2.2) * (0.20 + 0.12 * gran);
-  vec3 surfaceCol = liveCol * (0.94 + 0.14 * pow(ndotv, 0.35)) + chanHotCol * limbBright * 0.42;
-
-  // Smooth blend into animated procedural plasma granulation right at the grazing silhouette (ndotv < 0.15)
+  float limbBright = pow(1.0 - ndotv, 2.2) * (0.18 + 0.10 * gran);
+  vec3 observedCol = liveCol * (0.95 + 0.13 * pow(ndotv, 0.35)) + chanHotCol * limbBright * 0.38;
   float luma = dot(liveCol, vec3(0.299, 0.587, 0.114));
-  float grazingFactor = 1.0 - smoothstep(0.0, 0.15, ndotv);
-  float darkLimbGuard = (1.0 - smoothstep(0.04, 0.22, ndotv)) * (1.0 - smoothstep(0.08, 0.26, luma));
-  float plasmaMix = clamp(max(grazingFactor * 0.88, darkLimbGuard * 0.72), 0.0, 0.92);
-  vec3 finalCol = mix(surfaceCol, procPlasma, plasmaMix);
+  float darkLimbGuard = (1.0 - smoothstep(0.04, 0.20, obsFront)) * (1.0 - smoothstep(0.06, 0.22, luma));
+  vec3 chromoRim = mix(chanEdgeCol * 0.85, chanHotCol, clamp(0.30 + 0.65 * gran, 0.0, 1.0));
+  observedCol = mix(observedCol, chromoRim, clamp(darkLimbGuard * 0.75, 0.0, 0.82));
+
+  // Honest, clearly distinct UNOBSERVED FAR-SIDE photosphere (obsFront <= 0.0 — zero GOES-19 duplication!)
+  // Calm, subdued glowing quiet-Sun amber photosphere + subtle anti-aliased 30 deg heliographic graticule.
+  float farLimb = pow(ndotv, 0.52);
+  vec3 farDeep = vec3(0.24, 0.105, 0.042);
+  vec3 farMid = vec3(0.46, 0.22, 0.082);
+  vec3 farWarm = vec3(0.66, 0.34, 0.13);
+  vec3 farSideCol = mix(farDeep, farMid, clamp(0.26 + 0.74 * gran, 0.0, 1.0));
+  farSideCol = mix(farSideCol, farWarm, smoothstep(0.32, 1.0, farLimb * 0.78 + gran * 0.28) * 0.62);
+  // Warm luminous stellar silhouette rim so the star still glows unmistakably like a star at 20 AU overview
+  farSideCol += vec3(0.56, 0.27, 0.09) * pow(1.0 - ndotv, 2.5) * 0.52;
+
+  // Seamless branch-cut-free 30 deg Stonyhurst heliographic graticule ONLY on unobserved far side
+  float hLat = asin(clamp(helioP.z, -1.0, 1.0));
+  float hLon = atan(helioP.y, helioP.x);
+  float sLat = sin(hLat * 6.0);
+  float sLon = sin(hLon * 6.0);
+  float fwLat = max(fwidth(sLat), 0.004);
+  float fwLon = max(fwidth(sLon), 0.004);
+  float latLine = 1.0 - smoothstep(0.0, fwLat * 1.35, abs(sLat));
+  float lonLine = (1.0 - smoothstep(0.0, fwLon * 1.35, abs(sLon))) * smoothstep(0.18, 0.34, cos(hLat));
+  float farGridMask = smoothstep(-0.02, -0.14, obsFront) * smoothstep(0.08, 0.32, ndotv);
+  float gridLine = max(latLine, lonLine) * farGridMask;
+  farSideCol = mix(farSideCol, vec3(0.84, 0.66, 0.44), gridLine * 0.22);
+
+  // Strict Earth-limb boundary: obsMask === 0.0 everywhere on obsFront <= 0.0 (zero far-side telemetry bleed)
+  float obsMask = smoothstep(0.0, 0.09, obsFront);
+  vec3 finalCol = mix(farSideCol, observedCol, obsMask);
+
+  // Clean Earth-limb transition:
+  // - Viewed from Earth side (grazing silhouette at obsFront > 0, ndotv ~ 0): glowing chromospheric rim
+  // - Viewed obliquely / quadrature (obsFront ~ 0, ndotv > 0.2): crisp subtle GOES-19 observation horizon line
+  float limbBand = exp(-obsFront * obsFront * 520.0);
+  float earthSilhouetteMask = (1.0 - smoothstep(0.0, 0.18, ndotv)) * smoothstep(0.0, 0.06, obsFront);
+  finalCol = mix(finalCol, chromoRim, earthSilhouetteMask * 0.72);
+  float horizonRing = limbBand * smoothstep(0.14, 0.42, ndotv);
+  finalCol += mix(chanHotCol, vec3(0.95, 0.88, 0.76), 0.55) * horizonRing * 0.26;
 
   fragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
 }`;
@@ -5113,7 +5171,7 @@ export function createDigitalTwinRenderer(
     centerRtc: Vec3d,
     radiusKm: number,
     basis: Basis3d,
-    frame: TwinCameraFrame,
+    obsBasis: SolarObserverHemisphereBasis,
   ): void {
     const binding = res.liveSunManager.getRenderBinding();
     g.useProgram(res.sunProg);
@@ -5123,8 +5181,10 @@ export function createDigitalTwinRenderer(
     g.uniform3f(g.getUniformLocation(res.sunProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
     g.uniform3f(g.getUniformLocation(res.sunProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
     g.uniform3f(g.getUniformLocation(res.sunProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
-    g.uniform3f(g.getUniformLocation(res.sunProg, "uCamRight"), frame.right.x, frame.right.y, frame.right.z);
-    g.uniform3f(g.getUniformLocation(res.sunProg, "uCamUp"), frame.up.x, frame.up.y, frame.up.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uSunObsDir"), obsBasis.dir.x, obsBasis.dir.y, obsBasis.dir.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uSunObsRight"), obsBasis.right.x, obsBasis.right.y, obsBasis.right.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uSunObsNorth"), obsBasis.north.x, obsBasis.north.y, obsBasis.north.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uSolarPole"), obsBasis.solarPole.x, obsBasis.solarPole.y, obsBasis.solarPole.z);
     g.uniform1f(g.getUniformLocation(res.sunProg, "uTime"), pulsePhase);
     g.uniform1i(g.getUniformLocation(res.sunProg, "uLiveSunEnabled"), binding.enabled ? 1 : 0);
     g.uniform1i(g.getUniformLocation(res.sunProg, "uSunChannelId"), binding.channelId);
@@ -6081,6 +6141,7 @@ export function createDigitalTwinRenderer(
     sunRtc: Vec3d,
     frame: TwinCameraFrame,
     sunVisualRadiusKm: number,
+    obsFacing: number,
   ): void {
     const kpBoost = spaceWeather?.kpIndex ? Math.min(0.3, spaceWeather.kpIndex * 0.03) : 0.05;
     const binding = res.liveSunManager.getRenderBinding();
@@ -6101,6 +6162,7 @@ export function createDigitalTwinRenderer(
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uPulse"), Math.sin(pulsePhase * 2.2));
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uTime"), pulsePhase);
     g.uniform1i(g.getUniformLocation(res.coronaProg, "uSunChannelId"), binding.enabled ? binding.channelId : 0);
+    g.uniform1f(g.getUniformLocation(res.coronaProg, "uObsFacing"), obsFacing);
     g.bindVertexArray(res.coronaVao);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
     g.depthMask(true);
@@ -7026,6 +7088,16 @@ export function createDigitalTwinRenderer(
     );
     latestFrame = frame;
 
+    const sunPosKm = worldPosById.get("sun") ?? { x: 0, y: 0, z: 0 };
+    const sunObsBasis = computeSolarObserverHemisphereBasis({
+      id: "goes-19",
+      label: "GOES-19 SUVI",
+      observerPosKm: earthPosKm,
+      sunPosKm,
+    });
+    const sunHemisphere = classifySunCameraHemisphere(frame.eyeKm, sunPosKm, sunObsBasis);
+    const sunObsFacing = Math.max(0, Math.min(1, (sunHemisphere.facingDot + 0.35) / 0.7));
+
     const pickedBodies: ProjectedBodyPick[] = [];
     const pickedFeatures: ProjectedMarkerPick[] = [];
     const fabricPicks: FabricPickCandidate[] = [];
@@ -7358,8 +7430,8 @@ export function createDigitalTwinRenderer(
         }
 
         if (state.id === "sun") {
-          drawSunSphere(gl, res, vpDeep, rel, visR, basis, frame);
-          drawSunCorona(gl, res, vpDeep, rel, frame, visR);
+          drawSunSphere(gl, res, vpDeep, rel, visR, basis, sunObsBasis);
+          drawSunCorona(gl, res, vpDeep, rel, frame, visR, sunObsFacing);
         } else {
           drawProceduralBody(gl, res, vpDeep, rel, visR, basis, sunDir, meta, styleId);
           if (meta?.hasRings && screenRadiusPx >= (trueScale ? 0.5 : 1.2)) {
@@ -7561,8 +7633,8 @@ export function createDigitalTwinRenderer(
           } else {
             // Standard opaque surface OR punched cutaway window (discard in surface shader clears depth in hole!)
             if (state.id === "sun") {
-              drawSunSphere(gl, res, vpNear, rel, visR, basis, frame);
-              drawSunCorona(gl, res, vpNear, rel, frame, visR);
+              drawSunSphere(gl, res, vpNear, rel, visR, basis, sunObsBasis);
+              drawSunCorona(gl, res, vpNear, rel, frame, visR, sunObsFacing);
             } else {
               if (willDrawTiles) {
                 gl.enable(gl.POLYGON_OFFSET_FILL);
@@ -7700,6 +7772,8 @@ export function createDigitalTwinRenderer(
     hostContainer.dataset["sunChannel"] = liveSunState.channel;
     hostContainer.dataset["sunMode"] = liveSunState.mode;
     hostContainer.dataset["sunFramesLoaded"] = String(liveSunState.loadedFrames);
+    hostContainer.dataset["sunHemisphere"] = sunHemisphere.side;
+    hostContainer.dataset["sunSubEarthLatDeg"] = sunObsBasis.subObserverLatDeg.toFixed(2);
     hostContainer.dataset["satellitesCount"] = String(satellitesVisible ? satellites.length : 0);
 
     const nowMs = performance.now();
@@ -7730,6 +7804,8 @@ export function createDigitalTwinRenderer(
           subsolarTrailIsYearSweep,
           trueScale,
           liveSun: liveSunState,
+          sunCameraHemisphere: sunHemisphere.side,
+          sunSubEarthLatDeg: sunObsBasis.subObserverLatDeg,
         },
         latestSnapshot,
       );
@@ -8540,7 +8616,7 @@ export function createDigitalTwinRenderer(
       if (isDouble && isTiledSurfaceBody(bestBody.body.id)) {
         flyToBody(bestBody.body.id, { distanceKm: getBodyPhysicalRadiusKm(bestBody.body.id) * 2.4 });
       } else if (bestBody.body.id === "sun") {
-        flyToBody("sun", { distanceKm: getBodyPhysicalRadiusKm("sun") * 4.5, lonDeg: 0, latDeg: 8, tiltRad: 0 });
+        flyToSunHemisphere("earth-facing");
       } else {
         flyToBody(bestBody.body.id);
       }
@@ -9391,6 +9467,36 @@ export function createDigitalTwinRenderer(
     flyToBody("sun", { distanceKm: 20 * AU_KM, lonDeg: -45, latDeg: 34, tiltRad: 0, instant }, false, false);
   }
 
+  function flyToSunHemisphere(
+    side: SunHemisphereView,
+    options?: { readonly distanceKm?: number; readonly durationMs?: number; readonly instant?: boolean },
+  ): void {
+    subsolarTracking = false;
+    const earthBody = latestSnapshot.find((b) => b.id === "earth");
+    const sunBody = latestSnapshot.find((b) => b.id === "sun");
+    const earthPos: Vec3d = earthBody
+      ? { x: earthBody.xAu * AU_KM, y: earthBody.yAu * AU_KM, z: earthBody.zAu * AU_KM }
+      : { x: AU_KM, y: 0, z: 0 };
+    const sunPos: Vec3d = sunBody
+      ? { x: sunBody.xAu * AU_KM, y: sunBody.yAu * AU_KM, z: sunBody.zAu * AU_KM }
+      : { x: 0, y: 0, z: 0 };
+    const obsBasis = computeSolarObserverHemisphereBasis({
+      id: "goes-19",
+      label: "GOES-19 SUVI",
+      observerPosKm: earthPos,
+      sunPosKm: sunPos,
+    });
+    const { lonDeg, latDeg } = computeSolarHemisphereCameraLonLat(obsBasis, side);
+    flyToBody("sun", {
+      distanceKm: options?.distanceKm ?? getBodyPhysicalRadiusKm("sun") * 4.5,
+      lonDeg,
+      latDeg,
+      tiltRad: 0,
+      ...(options?.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+      ...(options?.instant !== undefined ? { instant: options.instant } : {}),
+    });
+  }
+
   function lookAtDeepSkyTarget(targetId: string, durationMs = 900): void {
     const target = deepSkyTargets.find((t) => t.id === targetId);
     if (!target) {
@@ -9517,6 +9623,7 @@ export function createDigitalTwinRenderer(
     flyToBody,
     flyToLatLon,
     flyToOverview,
+    flyToSunHemisphere,
     setBasemapMode: (mode) => {
       basemapMode = mode;
       gpu?.tileManager.warmBaseTiles("earth", basemapMode, utcImageryDate);

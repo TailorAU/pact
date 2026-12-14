@@ -1112,6 +1112,186 @@ export function computeGalacticPlaneBasis(): Basis3d {
   return { east0, east90, pole };
 }
 
+/** Carrington / IAU solar equator inclination to the J2000 ecliptic (degrees). */
+export const SOLAR_AXIAL_TILT_DEG = 7.25;
+/** J2000 ecliptic longitude of the ascending node of the solar equator (degrees). */
+export const SOLAR_ASCENDING_NODE_DEG = 75.76;
+
+export type SolarObserverViewpointId = "goes-19" | "stereo-a" | "custom";
+export type SunHemisphereView = "earth-facing" | "limb" | "far-side";
+
+export interface SolarObserverViewpoint {
+  readonly id: SolarObserverViewpointId;
+  readonly label: string;
+  /** Heliocentric observer position in J2000 ecliptic km (e.g. Earth/GOES-19 or STEREO-A). */
+  readonly observerPosKm: Vec3d;
+  /** Heliocentric Sun position in J2000 ecliptic km (defaults to origin). */
+  readonly sunPosKm?: Vec3d;
+}
+
+export interface SolarObserverHemisphereBasis {
+  readonly observerId: SolarObserverViewpointId;
+  /** Unit vector from Sun center toward observer (center of observed disk, dot(N, dir) = +1). */
+  readonly dir: Vec3d;
+  /** Unit vector toward observer image-right (Solar West on disk, +u in GOES-19 SUVI). */
+  readonly right: Vec3d;
+  /** Unit vector toward Solar North projected onto observer sky plane (image-up, -v in GOES-19 SUVI). */
+  readonly north: Vec3d;
+  /** Sun's real 7.25 deg tilted rotational North Pole in J2000 ecliptic coordinates. */
+  readonly solarPole: Vec3d;
+  /** Sub-observer heliographic latitude B0 in degrees (+7.25 deg early Sep, -7.25 deg early Mar). */
+  readonly subObserverLatDeg: number;
+  /** Observer J2000 ecliptic longitude as seen from the Sun (degrees, -180..180). */
+  readonly observerEclipticLonDeg: number;
+  /** Observer J2000 ecliptic latitude as seen from the Sun (degrees, -90..90). */
+  readonly observerEclipticLatDeg: number;
+}
+
+export interface SolarDiskUvProjection {
+  readonly visible: boolean;
+  readonly frontDot: number;
+  readonly u: number;
+  readonly v: number;
+}
+
+/**
+ * Returns the Sun's true rotational North Pole unit vector in J2000 ecliptic coordinates
+ * (Carrington / IAU inclination i = 7.25 deg, ascending node Omega = 75.76 deg, matching
+ * IAU J2000 equatorial RA 286.13 deg, Dec +63.87 deg).
+ */
+export function computeSolarNorthPoleJ2000(): Vec3d {
+  const iRad = SOLAR_AXIAL_TILT_DEG * DEG2RAD;
+  const omegaRad = SOLAR_ASCENDING_NODE_DEG * DEG2RAD;
+  return vec3Normalize({
+    x: Math.sin(omegaRad) * Math.sin(iRad),
+    y: -Math.cos(omegaRad) * Math.sin(iRad),
+    z: Math.cos(iRad),
+  });
+}
+
+/**
+ * Computes the right-handed orthonormal sky-plane basis for a heliocentric solar-observing
+ * spacecraft (GOES-19 in geostationary Earth orbit today; extensible to STEREO-A, Solar Orbiter, etc.)
+ * anchored strictly to the live J2000 Sun -> observer vector and the Sun's 7.25 deg axial tilt.
+ *
+ * Basis orientation matches NOAA GOES-19 SUVI solar-north-up quicklook geometry:
+ * - `dir`: Sun -> observer (dot(N, dir) > 0 is the physically observed hemisphere; <= 0 is unobserved far side)
+ * - `north`: Solar North projected perpendicular to `dir` (-v in texture UV, top of disk)
+ * - `right`: cross(north, dir) = Solar West (+u in texture UV, right of disk as seen from observer)
+ */
+export function computeSolarObserverHemisphereBasis(
+  viewpoint: SolarObserverViewpoint,
+): SolarObserverHemisphereBasis {
+  const sunPos = viewpoint.sunPosKm ?? { x: 0, y: 0, z: 0 };
+  const rawDir = vec3Sub(viewpoint.observerPosKm, sunPos);
+  const rawLen = vec3Length(rawDir);
+  const dir: Vec3d =
+    Number.isFinite(rawLen) && rawLen > 1e-6
+      ? { x: rawDir.x / rawLen, y: rawDir.y / rawLen, z: rawDir.z / rawLen }
+      : { x: 1, y: 0, z: 0 };
+
+  const solarPole = computeSolarNorthPoleJ2000();
+  const poleDotDir = Math.max(-1, Math.min(1, vec3Dot(solarPole, dir)));
+  const northRaw = vec3Sub(solarPole, vec3Scale(dir, poleDotDir));
+  let north: Vec3d;
+  if (vec3Length(northRaw) > 1e-6) {
+    north = vec3Normalize(northRaw);
+  } else {
+    // Polar-observer fallback (e.g. hypothetical polar solar orbiter directly over solar pole)
+    const fallbackRef: Vec3d = Math.abs(dir.y) < 0.9 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+    north = vec3Normalize(vec3Cross(fallbackRef, dir));
+  }
+  const right = vec3Normalize(vec3Cross(north, dir));
+
+  const subObserverLatDeg = Math.asin(poleDotDir) * (180 / Math.PI);
+  const observerEclipticLonDeg = wrapLonDeg(Math.atan2(dir.y, dir.x) * (180 / Math.PI));
+  const observerEclipticLatDeg = Math.asin(Math.max(-1, Math.min(1, dir.z))) * (180 / Math.PI);
+
+  return {
+    observerId: viewpoint.id,
+    dir,
+    right,
+    north,
+    solarPole,
+    subObserverLatDeg,
+    observerEclipticLonDeg,
+    observerEclipticLatDeg,
+  };
+}
+
+/**
+ * Computes Sun-centered J2000 ecliptic (lonDeg, latDeg) camera coordinates to inspect:
+ * - `"earth-facing"`: squarely facing the live GOES-19 observed hemisphere from Earth's direction
+ * - `"limb"`: quadrature view (+90 deg along ecliptic) showing both live observed & unobserved halves
+ * - `"far-side"`: anti-Earth hemisphere (+180 deg) showing the honest unobserved solar far side
+ */
+export function computeSolarHemisphereCameraLonLat(
+  basis: SolarObserverHemisphereBasis,
+  side: SunHemisphereView,
+): { readonly lonDeg: number; readonly latDeg: number } {
+  const offsetDeg = side === "earth-facing" ? 0 : side === "limb" ? 90 : 180;
+  return {
+    lonDeg: wrapLonDeg(basis.observerEclipticLonDeg + offsetDeg),
+    latDeg: clampLatDeg(basis.observerEclipticLatDeg + 6),
+  };
+}
+
+/**
+ * Classifies which solar hemisphere the 3D camera is currently facing relative to the
+ * solar observer's line of sight (`Sun -> Earth` for GOES-19).
+ */
+export function classifySunCameraHemisphere(
+  cameraPosKm: Vec3d,
+  sunPosKm: Vec3d,
+  basis: SolarObserverHemisphereBasis,
+): { readonly side: SunHemisphereView; readonly facingDot: number } {
+  const camVec = vec3Sub(cameraPosKm, sunPosKm);
+  const len = vec3Length(camVec);
+  if (!Number.isFinite(len) || len <= 1e-6) {
+    return { side: "earth-facing", facingDot: 1 };
+  }
+  const camDir = { x: camVec.x / len, y: camVec.y / len, z: camVec.z / len };
+  const facingDot = Math.max(-1, Math.min(1, vec3Dot(camDir, basis.dir)));
+  const side: SunHemisphereView =
+    facingDot > 0.25 ? "earth-facing" : facingDot < -0.25 ? "far-side" : "limb";
+  return { side, facingDot };
+}
+
+/**
+ * Projects a J2000 outward normal on the Sun sphere into the observer's orthographic disk UV
+ * space (matching `SUN_FS`). Returns `visible: false` for EVERY far-side normal (`dot(N, dir) <= 0`)
+ * so Earth-side GOES-19 telemetry is never mapped onto the unobserved far side.
+ */
+export function projectSolarNormalToObserverDiskUv(
+  normalWorld: Vec3d,
+  basis: SolarObserverHemisphereBasis,
+  croppedDiskRadiusUv: number,
+): SolarDiskUvProjection {
+  const n = vec3Normalize(normalWorld);
+  const frontDot = vec3Dot(n, basis.dir);
+  if (frontDot <= 1e-9) {
+    return { visible: false, frontDot, u: 0.5, v: 0.5 };
+  }
+  let dx = vec3Dot(n, basis.right);
+  let dy = vec3Dot(n, basis.north);
+  const r2 = dx * dx + dy * dy;
+  if (r2 > 1) {
+    const inv = 1 / Math.sqrt(r2);
+    dx *= inv;
+    dy *= inv;
+  }
+  const r = Math.hypot(dx, dy);
+  const inset = 0.992;
+  const mx = r > 1e-6 ? dx * inset : 0;
+  const my = r > 1e-6 ? dy * inset : 0;
+  return {
+    visible: true,
+    frontDot,
+    u: 0.5 + mx * croppedDiskRadiusUv,
+    v: 0.5 - my * croppedDiskRadiusUv,
+  };
+}
+
 /**
  * Formats a continuous human-readable scale / altitude readout across the entire 10-order-of-magnitude
  * continuum (from 500 m surface altitude to 200+ AU interstellar space).

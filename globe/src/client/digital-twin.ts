@@ -117,10 +117,23 @@ export type {
   TwinQldTransitMode,
 };
 import {
+  computeLiveSunCropRect,
+  createInitialLiveSunState,
   formatLightTimeSeconds,
+  getLiveSunChannelId,
+  getLiveSunChannelLabel,
+  getLiveSunChannelWavelength,
+  isLiveSunChannel,
+  LIVE_SUN_DEFAULT_DISK_CENTER_UV,
+  LIVE_SUN_DEFAULT_DISK_RADIUS_UV,
+  LIVE_SUN_TEXTURE_SIZE,
   resolveVisualParentId,
+  type LiveSunChannel,
+  type LiveSunMode,
+  type LiveSunState,
   type SolarSpaceWeatherSummaryLike,
 } from "./solar-state.js";
+export type { LiveSunChannel, LiveSunMode, LiveSunState };
 import {
   FALLBACK_ROMAN_FIRST_LIGHT_TARGETS,
   formatGroundLatLon,
@@ -878,6 +891,508 @@ function createCustomRasterTileManager(
   };
 }
 
+interface LiveSunFrameTexture {
+  readonly file: string;
+  readonly observedAt: string;
+  readonly texture: WebGLTexture;
+}
+
+interface LiveSunRenderBinding {
+  readonly enabled: boolean;
+  readonly texA: WebGLTexture | null;
+  readonly texB: WebGLTexture | null;
+  readonly blend: number;
+  readonly channelId: number;
+  readonly croppedDiskRadiusUv: number;
+}
+
+interface LiveSunTextureManager {
+  setChannel(channel: LiveSunChannel): void;
+  setApiBaseUrl(baseUrl: string): void;
+  advance(dtSec: number): void;
+  getRenderBinding(): LiveSunRenderBinding;
+  getState(): LiveSunState;
+  dispose(): void;
+}
+
+const LIVE_SUN_PLAYBACK_FPS = 3.5;
+const LIVE_SUN_FRAME_COUNT = 12;
+const LIVE_SUN_MANIFEST_REFRESH_MS = 5 * 60_000;
+
+function createLiveSunTextureManager(
+  gl: WebGL2RenderingContext,
+  initialChannel: LiveSunChannel,
+  initialApiBaseUrl: string,
+  onStateChange: () => void,
+): LiveSunTextureManager {
+  const aniso = getAnisotropicFilterConfig(gl);
+  let channel: LiveSunChannel = initialChannel;
+  let apiBaseUrl = initialApiBaseUrl.replace(/\/+$/, "");
+  let mode: LiveSunMode = channel === "off" ? "off" : "loading";
+  let frames: LiveSunFrameTexture[] = [];
+  let totalFrames = 0;
+  let latestObservedAt: string | null = null;
+  let diskCenterUv: readonly [number, number] = LIVE_SUN_DEFAULT_DISK_CENTER_UV;
+  let diskRadiusUv = LIVE_SUN_DEFAULT_DISK_RADIUS_UV;
+  let croppedDiskRadiusUv = computeLiveSunCropRect(1280, 1280, diskCenterUv, diskRadiusUv).croppedDiskRadiusUv;
+  let playbackPos = 0;
+  let generation = 0;
+  let activeAbort: AbortController | null = null;
+  let refreshTimer: number | null = null;
+  let disposed = false;
+
+  let scratchCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
+  let scratchCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+
+  function ensureScratchCanvas(): {
+    readonly canvas: OffscreenCanvas | HTMLCanvasElement;
+    readonly ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+  } | null {
+    if (scratchCanvas && scratchCtx) {
+      return { canvas: scratchCanvas, ctx: scratchCtx };
+    }
+    try {
+      if (typeof OffscreenCanvas === "function") {
+        const oc = new OffscreenCanvas(LIVE_SUN_TEXTURE_SIZE, LIVE_SUN_TEXTURE_SIZE);
+        const ctx = oc.getContext("2d");
+        if (ctx) {
+          scratchCanvas = oc;
+          scratchCtx = ctx;
+          return { canvas: oc, ctx };
+        }
+      }
+      if (typeof document !== "undefined") {
+        const c = document.createElement("canvas");
+        c.width = LIVE_SUN_TEXTURE_SIZE;
+        c.height = LIVE_SUN_TEXTURE_SIZE;
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          scratchCanvas = c;
+          scratchCtx = ctx;
+          return { canvas: c, ctx };
+        }
+      }
+    } catch {
+      // Canvas 2D unavailable.
+    }
+    return null;
+  }
+
+  function deleteFrameTextures(list: readonly LiveSunFrameTexture[]): void {
+    for (const entry of list) {
+      try {
+        gl.deleteTexture(entry.texture);
+      } catch {
+        // Ignore if WebGL context is already lost.
+      }
+    }
+  }
+
+  function clearRefreshTimer(): void {
+    if (refreshTimer !== null && typeof window !== "undefined") {
+      window.clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  }
+
+  function uploadCroppedBitmap(bitmap: ImageBitmap): WebGLTexture | null {
+    if (disposed || gl.isContextLost()) {
+      return null;
+    }
+    const crop = computeLiveSunCropRect(bitmap.width, bitmap.height, diskCenterUv, diskRadiusUv);
+    croppedDiskRadiusUv = crop.croppedDiskRadiusUv;
+
+    const scratch = ensureScratchCanvas();
+    let uploadSource: TexImageSource = bitmap;
+    if (scratch) {
+      scratch.ctx.clearRect(0, 0, LIVE_SUN_TEXTURE_SIZE, LIVE_SUN_TEXTURE_SIZE);
+      scratch.ctx.drawImage(
+        bitmap,
+        crop.sx,
+        crop.sy,
+        crop.sw,
+        crop.sh,
+        0,
+        0,
+        LIVE_SUN_TEXTURE_SIZE,
+        LIVE_SUN_TEXTURE_SIZE,
+      );
+      uploadSource = scratch.canvas;
+    }
+
+    const tex = gl.createTexture();
+    if (!tex) {
+      return null;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    if (aniso) {
+      gl.texParameterf(gl.TEXTURE_2D, aniso.param, aniso.level);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  async function fetchAndUploadFrame(
+    frameUrl: string,
+    signal: AbortSignal,
+    expectedGen: number,
+  ): Promise<WebGLTexture | null> {
+    const resolvedUrl = frameUrl.startsWith("/") ? `${apiBaseUrl}${frameUrl}` : frameUrl;
+    const res = await fetch(resolvedUrl, {
+      ...(apiBaseUrl ? { mode: "cors" as const } : {}),
+      signal,
+    });
+    if (!res.ok || signal.aborted || disposed || expectedGen !== generation) {
+      return null;
+    }
+    const blob = await res.blob();
+    if (signal.aborted || disposed || expectedGen !== generation || typeof createImageBitmap !== "function") {
+      return null;
+    }
+    const bitmap = await createImageBitmap(blob);
+    try {
+      if (signal.aborted || disposed || expectedGen !== generation) {
+        return null;
+      }
+      return uploadCroppedBitmap(bitmap);
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  function insertChronologicalFrame(entry: LiveSunFrameTexture): void {
+    const next = frames.filter((f) => f.file !== entry.file);
+    next.push(entry);
+    next.sort((a, b) => a.observedAt.localeCompare(b.observedAt) || a.file.localeCompare(b.file));
+    frames = next;
+  }
+
+  async function loadChannel(targetChannel: LiveSunChannel, isRefresh: boolean): Promise<void> {
+    if (disposed) {
+      return;
+    }
+    activeAbort?.abort();
+    activeAbort = null;
+    const gen = ++generation;
+
+    if (targetChannel === "off") {
+      clearRefreshTimer();
+      deleteFrameTextures(frames);
+      frames = [];
+      totalFrames = 0;
+      latestObservedAt = null;
+      playbackPos = 0;
+      mode = "off";
+      onStateChange();
+      return;
+    }
+
+    if (!isRefresh) {
+      deleteFrameTextures(frames);
+      frames = [];
+      totalFrames = 0;
+      latestObservedAt = null;
+      playbackPos = 0;
+      mode = "loading";
+      onStateChange();
+    }
+
+    const ac = new AbortController();
+    activeAbort = ac;
+
+    try {
+      const manifestUrl = `${apiBaseUrl}/api/globe/solar/imagery?channel=${encodeURIComponent(targetChannel)}&count=${LIVE_SUN_FRAME_COUNT}`;
+      const res = await fetch(manifestUrl, {
+        ...(apiBaseUrl ? { mode: "cors" as const } : {}),
+        signal: ac.signal,
+      });
+      if (!res.ok || ac.signal.aborted || disposed || gen !== generation) {
+        if (!ac.signal.aborted && gen === generation && frames.length === 0) {
+          mode = "fallback";
+          onStateChange();
+        }
+        return;
+      }
+
+      const payload = (await res.json()) as {
+        readonly mode?: unknown;
+        readonly diskCenterUv?: unknown;
+        readonly diskRadiusUv?: unknown;
+        readonly latestObservedAt?: unknown;
+        readonly frames?: unknown;
+      };
+      if (ac.signal.aborted || disposed || gen !== generation) {
+        return;
+      }
+
+      const rawFrames = Array.isArray(payload.frames) ? payload.frames : [];
+      const manifestFrames: { readonly file: string; readonly observedAt: string; readonly url: string }[] = [];
+      for (const item of rawFrames) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (
+          typeof rec["file"] === "string" &&
+          typeof rec["observedAt"] === "string" &&
+          typeof rec["url"] === "string"
+        ) {
+          manifestFrames.push({ file: rec["file"], observedAt: rec["observedAt"], url: rec["url"] });
+        }
+      }
+
+      if (payload.mode !== "live" || manifestFrames.length === 0) {
+        if (frames.length === 0) {
+          mode = "fallback";
+          totalFrames = 0;
+          latestObservedAt = null;
+          onStateChange();
+        }
+        return;
+      }
+
+      if (
+        Array.isArray(payload.diskCenterUv) &&
+        typeof payload.diskCenterUv[0] === "number" &&
+        typeof payload.diskCenterUv[1] === "number"
+      ) {
+        diskCenterUv = [payload.diskCenterUv[0], payload.diskCenterUv[1]];
+      }
+      if (typeof payload.diskRadiusUv === "number" && Number.isFinite(payload.diskRadiusUv)) {
+        diskRadiusUv = payload.diskRadiusUv;
+      }
+      totalFrames = manifestFrames.length;
+      latestObservedAt =
+        typeof payload.latestObservedAt === "string"
+          ? payload.latestObservedAt
+          : (manifestFrames[manifestFrames.length - 1]?.observedAt ?? null);
+
+      const wantedFiles = new Set(manifestFrames.map((f) => f.file));
+      const existingByFile = new Map<string, LiveSunFrameTexture>();
+      const staleFrames: LiveSunFrameTexture[] = [];
+      for (const existing of frames) {
+        if (wantedFiles.has(existing.file)) {
+          existingByFile.set(existing.file, existing);
+        } else {
+          staleFrames.push(existing);
+        }
+      }
+      if (staleFrames.length > 0) {
+        frames = [...existingByFile.values()].sort(
+          (a, b) => a.observedAt.localeCompare(b.observedAt) || a.file.localeCompare(b.file),
+        );
+        deleteFrameTextures(staleFrames);
+      }
+
+      // 1. Load LATEST frame FIRST so the 3D Sun immediately shows real live GOES-19 imagery!
+      const latestSpec = manifestFrames[manifestFrames.length - 1]!;
+      if (!existingByFile.has(latestSpec.file)) {
+        const tex = await fetchAndUploadFrame(latestSpec.url, ac.signal, gen);
+        if (ac.signal.aborted || disposed || gen !== generation) {
+          if (tex) {
+            try {
+              gl.deleteTexture(tex);
+            } catch {
+              // Ignore context lost.
+            }
+          }
+          return;
+        }
+        if (tex) {
+          const entry: LiveSunFrameTexture = {
+            file: latestSpec.file,
+            observedAt: latestSpec.observedAt,
+            texture: tex,
+          };
+          existingByFile.set(latestSpec.file, entry);
+          insertChronologicalFrame(entry);
+          mode = "live";
+          onStateChange();
+        }
+      } else if (frames.length > 0) {
+        mode = "live";
+        onStateChange();
+      }
+
+      // 2. Progressively fetch remaining frames in chronological order (2 concurrent workers)
+      const remaining = manifestFrames
+        .slice(0, manifestFrames.length - 1)
+        .filter((spec) => !existingByFile.has(spec.file));
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < remaining.length) {
+          if (ac.signal.aborted || disposed || gen !== generation) {
+            return;
+          }
+          const spec = remaining[cursor++]!;
+          try {
+            const tex = await fetchAndUploadFrame(spec.url, ac.signal, gen);
+            if (!tex) continue;
+            if (ac.signal.aborted || disposed || gen !== generation) {
+              try {
+                gl.deleteTexture(tex);
+              } catch {
+                // Ignore context lost.
+              }
+              return;
+            }
+            const entry: LiveSunFrameTexture = {
+              file: spec.file,
+              observedAt: spec.observedAt,
+              texture: tex,
+            };
+            existingByFile.set(spec.file, entry);
+            insertChronologicalFrame(entry);
+            mode = "live";
+            onStateChange();
+          } catch {
+            // Skip transient single-frame error while keeping remaining loop frames alive.
+          }
+        }
+      };
+
+      await Promise.all([worker(), worker()]);
+
+      if (gen === generation && !disposed && frames.length === 0) {
+        mode = "fallback";
+        onStateChange();
+      }
+    } catch {
+      if (gen === generation && !disposed && !ac.signal.aborted && frames.length === 0) {
+        mode = "fallback";
+        onStateChange();
+      }
+    }
+  }
+
+  function ensureRefreshTimer(): void {
+    clearRefreshTimer();
+    if (channel === "off" || disposed || typeof window === "undefined") {
+      return;
+    }
+    refreshTimer = window.setInterval(() => {
+      if (!disposed && channel !== "off" && (typeof document === "undefined" || !document.hidden)) {
+        void loadChannel(channel, true);
+      }
+    }, LIVE_SUN_MANIFEST_REFRESH_MS);
+  }
+
+  function setChannel(nextChannel: LiveSunChannel): void {
+    if (disposed) {
+      return;
+    }
+    const safeChannel: LiveSunChannel = isLiveSunChannel(nextChannel) ? nextChannel : "304";
+    if (safeChannel === channel && (safeChannel === "off" || frames.length > 0 || activeAbort !== null)) {
+      return;
+    }
+    channel = safeChannel;
+    ensureRefreshTimer();
+    void loadChannel(channel, false);
+  }
+
+  function setApiBaseUrl(baseUrl: string): void {
+    const normalized = baseUrl.replace(/\/+$/, "");
+    if (normalized === apiBaseUrl) {
+      return;
+    }
+    apiBaseUrl = normalized;
+    if (channel !== "off" && !disposed) {
+      void loadChannel(channel, false);
+    }
+  }
+
+  function advance(dtSec: number): void {
+    if (channel === "off" || frames.length < 2 || !Number.isFinite(dtSec) || dtSec <= 0) {
+      return;
+    }
+    playbackPos = (playbackPos + Math.min(0.25, dtSec) * LIVE_SUN_PLAYBACK_FPS) % frames.length;
+  }
+
+  function getRenderBinding(): LiveSunRenderBinding {
+    const channelId = getLiveSunChannelId(channel);
+    if (channel === "off" || frames.length === 0) {
+      return {
+        enabled: false,
+        texA: null,
+        texB: null,
+        blend: 0,
+        channelId,
+        croppedDiskRadiusUv,
+      };
+    }
+    if (frames.length === 1) {
+      return {
+        enabled: true,
+        texA: frames[0]!.texture,
+        texB: frames[0]!.texture,
+        blend: 0,
+        channelId,
+        croppedDiskRadiusUv,
+      };
+    }
+    const n = frames.length;
+    const pos = ((playbackPos % n) + n) % n;
+    const idxA = Math.floor(pos) % n;
+    const idxB = (idxA + 1) % n;
+    return {
+      enabled: true,
+      texA: frames[idxA]!.texture,
+      texB: frames[idxB]!.texture,
+      blend: pos - Math.floor(pos),
+      channelId,
+      croppedDiskRadiusUv,
+    };
+  }
+
+  function getState(): LiveSunState {
+    const n = frames.length;
+    const idx = n > 0 ? Math.floor(((playbackPos % n) + n) % n) % n : -1;
+    const currentFrameObservedAt = idx >= 0 ? (frames[idx]?.observedAt ?? latestObservedAt) : latestObservedAt;
+    return {
+      channel,
+      mode,
+      wavelengthAngstrom: getLiveSunChannelWavelength(channel),
+      label: getLiveSunChannelLabel(channel),
+      instrument: "GOES-19 SUVI",
+      loadedFrames: frames.length,
+      totalFrames,
+      latestObservedAt,
+      currentFrameObservedAt,
+    };
+  }
+
+  function dispose(): void {
+    disposed = true;
+    generation += 1;
+    activeAbort?.abort();
+    activeAbort = null;
+    clearRefreshTimer();
+    deleteFrameTextures(frames);
+    frames = [];
+    scratchCanvas = null;
+    scratchCtx = null;
+  }
+
+  if (channel !== "off") {
+    ensureRefreshTimer();
+    void loadChannel(channel, false);
+  }
+
+  return {
+    setChannel,
+    setApiBaseUrl,
+    advance,
+    getRenderBinding,
+    getState,
+    dispose,
+  };
+}
+
 export interface TwinFlightItem {
   readonly icao: string;
   readonly callsign: string;
@@ -945,6 +1460,7 @@ export interface DigitalTwinTelemetryState {
   readonly subsolarTrailCount: number;
   readonly subsolarTrailIsYearSweep: boolean;
   readonly trueScale: boolean;
+  readonly liveSun: LiveSunState;
 }
 
 export interface DigitalTwinCallbacks {
@@ -955,6 +1471,8 @@ export interface DigitalTwinCallbacks {
   readonly onFeatureHover?: (event: FeatureSelectEvent | null) => void;
   readonly onContextLost?: () => void;
   readonly onContextRestored?: () => void;
+  readonly initialLiveSunChannel?: LiveSunChannel;
+  readonly liveSunApiBaseUrl?: string;
 }
 
 export interface DigitalTwinFabricStats {
@@ -984,6 +1502,8 @@ export interface DigitalTwinController {
   getShowOrbits(): boolean;
   setTrueScale(enabled: boolean): void;
   isTrueScale(): boolean;
+  setLiveSunChannel(channel: LiveSunChannel): void;
+  getLiveSunState(): LiveSunState;
   setShowDeepSky(visible: boolean): void;
   getShowDeepSky(): boolean;
   setDeepSkyTargets(targets: readonly DeepSkyTargetItem[], visible?: boolean): void;
@@ -2254,6 +2774,7 @@ precision mediump float;
 in vec2 vUv;
 uniform float uPulse;
 uniform float uTime;
+uniform int uSunChannelId; // 0=off, 1=304A crimson-orange, 2=171A radiant gold, 3=195A warm amber-emerald
 out vec4 fragColor;
 void main() {
   float r = length(vUv);
@@ -2267,11 +2788,141 @@ void main() {
   float ray2 = 0.5 + 0.5 * cos(ang * 8.0 - uTime * 0.11 - r * 1.5);
   float equatorial = 0.62 + 0.38 * cos(ang * 2.0 + 0.35);
   float streamers = (0.35 + 0.65 * ray1 * ray2) * equatorial * smoothstep(0.10, 0.32, r) * pow(max(0.0, 1.0 - r), 2.3) * 0.44;
-  float edgeZero = smoothstep(1.0, 0.84, r);
-  float intensity = (innerCore + midCorona * 0.72 + outerHalo + streamers) * edgeZero;
-  vec3 col = mix(vec3(0.96, 0.42, 0.08), vec3(1.0, 0.86, 0.52), clamp(midCorona + streamers, 0.0, 1.0));
-  col = mix(col, vec3(1.0, 0.98, 0.88), clamp(innerCore * 1.35, 0.0, 1.0));
+  float edgeZero = smoothstep(1.0, 0.78, r);
+  float intensity = (innerCore * 0.85 + midCorona * 0.56 + outerHalo * 0.65 + streamers * 0.85) * edgeZero;
+
+  vec3 outerTint = vec3(0.96, 0.42, 0.08);
+  vec3 midTint = vec3(1.0, 0.86, 0.52);
+  vec3 coreTint = vec3(1.0, 0.98, 0.88);
+  if (uSunChannelId == 1) {
+    // 304 A fiery crimson-orange
+    outerTint = vec3(0.94, 0.18, 0.04);
+    midTint = vec3(1.0, 0.52, 0.14);
+    coreTint = vec3(1.0, 0.84, 0.52);
+  } else if (uSunChannelId == 2) {
+    // 171 A radiant gold
+    outerTint = vec3(0.90, 0.54, 0.06);
+    midTint = vec3(1.0, 0.88, 0.38);
+    coreTint = vec3(1.0, 0.98, 0.80);
+  } else if (uSunChannelId == 3) {
+    // 195 A warm amber-emerald
+    outerTint = vec3(0.22, 0.70, 0.36);
+    midTint = vec3(0.76, 0.94, 0.48);
+    coreTint = vec3(0.94, 1.0, 0.82);
+  }
+
+  vec3 col = mix(outerTint, midTint, clamp(midCorona + streamers, 0.0, 1.0));
+  col = mix(col, coreTint, clamp(innerCore * 1.35, 0.0, 1.0));
   fragColor = vec4(col, clamp(intensity, 0.0, 1.0));
+}`;
+
+const SUN_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aLocalPos;
+uniform mat4 uViewProj;
+uniform vec3 uCenterRtc;
+uniform float uRadiusKm;
+uniform vec3 uEast0;
+uniform vec3 uEast90;
+uniform vec3 uPole;
+out vec3 vLocal;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+void main() {
+  vec3 worldDir = normalize(uEast0 * aLocalPos.x + uEast90 * aLocalPos.y + uPole * aLocalPos.z);
+  vec3 posRtc = uCenterRtc + worldDir * uRadiusKm;
+  gl_Position = uViewProj * vec4(posRtc, 1.0);
+  vLocal = aLocalPos;
+  vWorldNormal = worldDir;
+  vWorldPosRtc = posRtc;
+}`;
+
+const SUN_FS = `#version 300 es
+precision highp float;
+in vec3 vLocal;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+uniform sampler2D uSunTexA;
+uniform sampler2D uSunTexB;
+uniform float uSunFrameBlend;
+uniform int uLiveSunEnabled;
+uniform int uSunChannelId; // 0=off, 1=304A, 2=171A, 3=195A
+uniform float uDiskRadiusCropped;
+uniform vec3 uCenterRtc;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTime;
+out vec4 fragColor;
+
+void main() {
+  vec3 n = normalize(vWorldNormal);
+  vec3 v = normalize(-vWorldPosRtc);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+
+  // Animated 3D solar convection granulation (used for procedural fallback & grazing silhouette feathering)
+  vec3 p = normalize(vLocal);
+  float g1 = sin(p.x * 18.0 + uTime * 0.35) * cos(p.y * 19.0 - uTime * 0.28) * sin(p.z * 17.0 + uTime * 0.22);
+  float g2 = sin(p.x * 37.0 - p.y * 29.0 + uTime * 0.5) * cos(p.z * 34.0 + p.x * 23.0 - uTime * 0.42);
+  float g3 = cos(p.y * 62.0 + p.z * 54.0 + uTime * 0.7);
+  float gran = clamp(0.52 + 0.26 * g1 + 0.14 * g2 + 0.08 * g3, 0.0, 1.0);
+
+  if (uLiveSunEnabled == 0) {
+    float limb = pow(ndotv, 0.45);
+    vec3 limbCol = vec3(0.90, 0.28, 0.04);
+    vec3 midCol = vec3(1.0, 0.74, 0.26);
+    vec3 coreCol = vec3(1.0, 0.98, 0.86);
+    vec3 col = mix(limbCol, midCol, smoothstep(0.0, 0.55, limb));
+    col = mix(col, coreCol, smoothstep(0.45, 1.0, limb * 0.86 + gran * 0.24));
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
+  // Orthonormal view-aligned solar disk basis facing camera from ANY 3D orbit angle (zero pole singularity)
+  vec3 diskFront = normalize(-uCenterRtc);
+  vec3 dRight = uCamRight - diskFront * dot(uCamRight, diskFront);
+  float rLen = length(dRight);
+  dRight = rLen > 1e-4 ? dRight / rLen : normalize(cross(uCamUp, diskFront));
+  vec3 dUp = normalize(cross(diskFront, dRight));
+
+  vec2 diskCoord = vec2(dot(n, dRight), dot(n, dUp));
+  float r2 = dot(diskCoord, diskCoord);
+  if (r2 > 1.0) {
+    diskCoord *= inversesqrt(r2);
+  }
+  float r = length(diskCoord);
+  // Subtle spherical foreshortening curve mapping cropped GOES-19 SUVI disk cleanly onto 3D sphere
+  float warpedR = r * mix(0.96, 1.0, r);
+  vec2 mapped = r > 1e-4 ? diskCoord * (warpedR / r) : vec2(0.0);
+  vec2 sunUv = vec2(0.5 + mapped.x * uDiskRadiusCropped, 0.5 - mapped.y * uDiskRadiusCropped);
+
+  vec3 texA = texture(uSunTexA, sunUv).rgb;
+  vec3 texB = texture(uSunTexB, sunUv).rgb;
+  float blendT = smoothstep(0.0, 1.0, clamp(uSunFrameBlend, 0.0, 1.0));
+  vec3 liveCol = mix(texA, texB, blendT);
+
+  // Wavelength-matched EUV plasma palette for limb brightening & seamless grazing silhouette
+  vec3 chanEdgeCol = vec3(0.96, 0.30, 0.05);
+  vec3 chanHotCol = vec3(1.00, 0.74, 0.28);
+  if (uSunChannelId == 2) {
+    chanEdgeCol = vec3(0.92, 0.58, 0.08);
+    chanHotCol = vec3(1.00, 0.92, 0.50);
+  } else if (uSunChannelId == 3) {
+    chanEdgeCol = vec3(0.24, 0.72, 0.36);
+    chanHotCol = vec3(0.80, 0.96, 0.56);
+  }
+
+  vec3 procPlasma = mix(chanEdgeCol * 0.85, chanHotCol, clamp(0.32 + 0.68 * gran, 0.0, 1.0));
+  float limbBright = pow(1.0 - ndotv, 2.2) * (0.20 + 0.12 * gran);
+  vec3 surfaceCol = liveCol * (0.94 + 0.14 * pow(ndotv, 0.35)) + chanHotCol * limbBright * 0.42;
+
+  // Smooth blend into animated procedural plasma granulation right at the grazing silhouette (ndotv < 0.15)
+  float luma = dot(liveCol, vec3(0.299, 0.587, 0.114));
+  float grazingFactor = 1.0 - smoothstep(0.0, 0.15, ndotv);
+  float darkLimbGuard = (1.0 - smoothstep(0.04, 0.22, ndotv)) * (1.0 - smoothstep(0.08, 0.26, luma));
+  float plasmaMix = clamp(max(grazingFactor * 0.88, darkLimbGuard * 0.72), 0.0, 0.92);
+  vec3 finalCol = mix(surfaceCol, procPlasma, plasmaMix);
+
+  fragColor = vec4(clamp(finalCol, 0.0, 1.0), 1.0);
 }`;
 
 const TERRAIN_PATCH_VS = `#version 300 es
@@ -3046,7 +3697,13 @@ export function createDigitalTwinRenderer(
   let showOrbits = true;
   let trueScale = false;
   let showDeepSky = true;
+  let liveSunChannel: LiveSunChannel =
+    callbacks.initialLiveSunChannel && isLiveSunChannel(callbacks.initialLiveSunChannel)
+      ? callbacks.initialLiveSunChannel
+      : "304";
+  const liveSunApiBaseUrl = callbacks.liveSunApiBaseUrl ?? "";
   hostContainer.dataset["trueScale"] = "off";
+  hostContainer.dataset["sunChannel"] = liveSunChannel;
   let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let basemapMode: BasemapMode = "satellite";
   let utcImageryDate = "";
@@ -3544,6 +4201,7 @@ export function createDigitalTwinRenderer(
     arcProg: WebGLProgram;
     pointProg: WebGLProgram;
     planetProg: WebGLProgram;
+    sunProg: WebGLProgram;
     tileProg: WebGLProgram;
     terrainPatchProg: WebGLProgram;
     fabricMeshProg: WebGLProgram;
@@ -3593,6 +4251,7 @@ export function createDigitalTwinRenderer(
     transparentBlackTex: WebGLTexture;
     tileManager: PlanetaryTileManager;
     customRasterManager: CustomRasterTileManager;
+    liveSunManager: LiveSunTextureManager;
   }
 
   let gpu: GpuResources | null = null;
@@ -3627,6 +4286,7 @@ export function createDigitalTwinRenderer(
     }
     gpu.tileManager.dispose();
     gpu.customRasterManager.dispose();
+    gpu.liveSunManager.dispose();
     gl.deleteTexture(gpu.neutralTerrainTex);
     gl.deleteTexture(gpu.transparentBlackTex);
     const progs = [
@@ -3636,6 +4296,7 @@ export function createDigitalTwinRenderer(
       gpu.arcProg,
       gpu.pointProg,
       gpu.planetProg,
+      gpu.sunProg,
       gpu.tileProg,
       gpu.terrainPatchProg,
       gpu.fabricMeshProg,
@@ -3704,6 +4365,7 @@ export function createDigitalTwinRenderer(
     const arcProg = linkProgram(gl, ARC_VS, ARC_FS);
     const pointProg = linkProgram(gl, POINT_VS, POINT_FS);
     const planetProg = linkProgram(gl, PLANET_VS, PLANET_FS);
+    const sunProg = linkProgram(gl, SUN_VS, SUN_FS);
     const tileProg = linkProgram(gl, TILE_PATCH_VS, TILE_PATCH_FS);
     const terrainPatchProg = linkProgram(gl, TERRAIN_PATCH_VS, TERRAIN_PATCH_FS);
     const fabricMeshProg = linkProgram(gl, FABRIC_MESH_VS, FABRIC_MESH_FS);
@@ -3723,6 +4385,7 @@ export function createDigitalTwinRenderer(
       !arcProg ||
       !pointProg ||
       !planetProg ||
+      !sunProg ||
       !tileProg ||
       !terrainPatchProg ||
       !fabricMeshProg ||
@@ -3938,6 +4601,11 @@ export function createDigitalTwinRenderer(
     // Pre-warm root z=1 tiles for Earth day imagery AND NASA VIIRS Black Marble night city lights
     tileManager.warmBaseTiles("earth", basemapMode, utcImageryDate);
     tileManager.warmNightLightsBaseTiles();
+    const liveSunManager = createLiveSunTextureManager(gl, liveSunChannel, liveSunApiBaseUrl, () => {
+      if (!running && !disposed) {
+        renderFrame(0);
+      }
+    });
 
     return {
       milkyWayProg,
@@ -3946,6 +4614,7 @@ export function createDigitalTwinRenderer(
       arcProg,
       pointProg,
       planetProg,
+      sunProg,
       tileProg,
       terrainPatchProg,
       fabricMeshProg,
@@ -3995,6 +4664,7 @@ export function createDigitalTwinRenderer(
       transparentBlackTex,
       tileManager,
       customRasterManager,
+      liveSunManager,
     };
   }
 
@@ -4005,6 +4675,7 @@ export function createDigitalTwinRenderer(
     void recoverWebGlContextLoss(1, 0);
     gpu?.tileManager.dispose();
     gpu?.customRasterManager.dispose();
+    gpu?.liveSunManager.dispose();
     for (const entry of mountedModels.values()) {
       entry.gpuPrims = [];
     }
@@ -4430,6 +5101,43 @@ export function createDigitalTwinRenderer(
     );
     g.uniform1f(g.getUniformLocation(res.planetProg, "uTime"), pulsePhase);
     applySurfaceCutoutUniforms(g, res.planetProg, styleId === 2);
+
+    g.bindVertexArray(res.sphereVao);
+    g.drawElements(g.TRIANGLES, res.sphereIndexCount, g.UNSIGNED_SHORT, 0);
+  }
+
+  function drawSunSphere(
+    g: WebGL2RenderingContext,
+    res: GpuResources,
+    vp: Float32Array,
+    centerRtc: Vec3d,
+    radiusKm: number,
+    basis: Basis3d,
+    frame: TwinCameraFrame,
+  ): void {
+    const binding = res.liveSunManager.getRenderBinding();
+    g.useProgram(res.sunProg);
+    g.uniformMatrix4fv(g.getUniformLocation(res.sunProg, "uViewProj"), false, vp);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uCenterRtc"), centerRtc.x, centerRtc.y, centerRtc.z);
+    g.uniform1f(g.getUniformLocation(res.sunProg, "uRadiusKm"), radiusKm);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uEast0"), basis.east0.x, basis.east0.y, basis.east0.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uEast90"), basis.east90.x, basis.east90.y, basis.east90.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uPole"), basis.pole.x, basis.pole.y, basis.pole.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uCamRight"), frame.right.x, frame.right.y, frame.right.z);
+    g.uniform3f(g.getUniformLocation(res.sunProg, "uCamUp"), frame.up.x, frame.up.y, frame.up.z);
+    g.uniform1f(g.getUniformLocation(res.sunProg, "uTime"), pulsePhase);
+    g.uniform1i(g.getUniformLocation(res.sunProg, "uLiveSunEnabled"), binding.enabled ? 1 : 0);
+    g.uniform1i(g.getUniformLocation(res.sunProg, "uSunChannelId"), binding.channelId);
+    g.uniform1f(g.getUniformLocation(res.sunProg, "uSunFrameBlend"), binding.blend);
+    g.uniform1f(g.getUniformLocation(res.sunProg, "uDiskRadiusCropped"), binding.croppedDiskRadiusUv);
+
+    g.activeTexture(g.TEXTURE0);
+    g.bindTexture(g.TEXTURE_2D, binding.texA ?? res.transparentBlackTex);
+    g.uniform1i(g.getUniformLocation(res.sunProg, "uSunTexA"), 0);
+
+    g.activeTexture(g.TEXTURE1);
+    g.bindTexture(g.TEXTURE_2D, binding.texB ?? res.transparentBlackTex);
+    g.uniform1i(g.getUniformLocation(res.sunProg, "uSunTexB"), 1);
 
     g.bindVertexArray(res.sphereVao);
     g.drawElements(g.TRIANGLES, res.sphereIndexCount, g.UNSIGNED_SHORT, 0);
@@ -5375,18 +6083,24 @@ export function createDigitalTwinRenderer(
     sunVisualRadiusKm: number,
   ): void {
     const kpBoost = spaceWeather?.kpIndex ? Math.min(0.3, spaceWeather.kpIndex * 0.03) : 0.05;
+    const binding = res.liveSunManager.getRenderBinding();
+    const distKm = vec3Length(sunRtc);
+    const closeFactor = Math.max(0, Math.min(1, (distKm / Math.max(1, sunVisualRadiusKm) - 4.0) / 14.0));
+    const coronaMult = trueScale
+      ? 2.2 + kpBoost * 0.4
+      : (2.35 + closeFactor * 2.15) + kpBoost * (0.4 + closeFactor * 0.6);
     g.enable(g.BLEND);
-    g.blendFunc(g.ONE, g.ONE);
+    g.blendFunc(g.SRC_ALPHA, g.ONE);
     g.depthMask(false);
     g.useProgram(res.coronaProg);
     g.uniformMatrix4fv(g.getUniformLocation(res.coronaProg, "uViewProj"), false, vp);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uCenterRtc"), sunRtc.x, sunRtc.y, sunRtc.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uRight"), frame.right.x, frame.right.y, frame.right.z);
     g.uniform3f(g.getUniformLocation(res.coronaProg, "uUp"), frame.up.x, frame.up.y, frame.up.z);
-    const coronaMult = trueScale ? 2.2 + kpBoost * 0.4 : 4.8 + kpBoost;
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uSizeKm"), sunVisualRadiusKm * coronaMult);
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uPulse"), Math.sin(pulsePhase * 2.2));
     g.uniform1f(g.getUniformLocation(res.coronaProg, "uTime"), pulsePhase);
+    g.uniform1i(g.getUniformLocation(res.coronaProg, "uSunChannelId"), binding.enabled ? binding.channelId : 0);
     g.bindVertexArray(res.coronaVao);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
     g.depthMask(true);
@@ -6322,6 +7036,7 @@ export function createDigitalTwinRenderer(
       const res = gpu;
       res.tileManager.beginFrame(frameSeq);
       res.customRasterManager.beginFrame(frameSeq);
+      res.liveSunManager.advance(dtSec);
 
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0.008, 0.016, 0.038, 1.0);
@@ -6642,11 +7357,14 @@ export function createDigitalTwinRenderer(
           planetGlintPoints.push(rel.x, rel.y, rel.z, glintRgb[0], glintRgb[1], glintRgb[2], 0.92, glintPx);
         }
 
-        drawProceduralBody(gl, res, vpDeep, rel, visR, basis, sunDir, meta, styleId);
         if (state.id === "sun") {
+          drawSunSphere(gl, res, vpDeep, rel, visR, basis, frame);
           drawSunCorona(gl, res, vpDeep, rel, frame, visR);
-        } else if (meta?.hasRings && screenRadiusPx >= (trueScale ? 0.5 : 1.2)) {
-          drawPlanetaryRings(gl, res, vpDeep, rel, visR, basis, sunDir, meta);
+        } else {
+          drawProceduralBody(gl, res, vpDeep, rel, visR, basis, sunDir, meta, styleId);
+          if (meta?.hasRings && screenRadiusPx >= (trueScale ? 0.5 : 1.2)) {
+            drawPlanetaryRings(gl, res, vpDeep, rel, visR, basis, sunDir, meta);
+          }
         }
       }
 
@@ -6842,17 +7560,18 @@ export function createDigitalTwinRenderer(
             }
           } else {
             // Standard opaque surface OR punched cutaway window (discard in surface shader clears depth in hole!)
-            if (willDrawTiles) {
-              gl.enable(gl.POLYGON_OFFSET_FILL);
-              gl.polygonOffset(2, 2);
-            }
-            drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
-            if (willDrawTiles) {
-              gl.disable(gl.POLYGON_OFFSET_FILL);
-            }
-
-            if (state.id === "sun" && trueScale) {
+            if (state.id === "sun") {
+              drawSunSphere(gl, res, vpNear, rel, visR, basis, frame);
               drawSunCorona(gl, res, vpNear, rel, frame, visR);
+            } else {
+              if (willDrawTiles) {
+                gl.enable(gl.POLYGON_OFFSET_FILL);
+                gl.polygonOffset(2, 2);
+              }
+              drawProceduralBody(gl, res, vpNear, rel, visR, basis, sunDir, meta, styleId);
+              if (willDrawTiles) {
+                gl.disable(gl.POLYGON_OFFSET_FILL);
+              }
             }
 
             if (willDrawTiles) {
@@ -6970,6 +7689,7 @@ export function createDigitalTwinRenderer(
     // Expose clean diagnostic data attributes on viewport container
     const scaleReadout = formatContinuousScaleReadout(frame.distanceKm, frame.focusRadiusKm, frame.focusBodyId);
     const tileStats = gpu?.tileManager.getStats() ?? { cachedCount: 0, inflightCount: 0, loadedTotal: 0 };
+    const liveSunState = gpu?.liveSunManager.getState() ?? createInitialLiveSunState(liveSunChannel);
     hostContainer.dataset["focusBody"] = frame.focusBodyId;
     hostContainer.dataset["altitudeKm"] = frame.altitudeKm.toFixed(1);
     hostContainer.dataset["tilesLoaded"] = String(tileStats.loadedTotal);
@@ -6977,6 +7697,9 @@ export function createDigitalTwinRenderer(
     hostContainer.dataset["subsolarPaint"] = subsolarPaintEnabled ? "on" : "off";
     hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";
     hostContainer.dataset["trueScale"] = trueScale ? "on" : "off";
+    hostContainer.dataset["sunChannel"] = liveSunState.channel;
+    hostContainer.dataset["sunMode"] = liveSunState.mode;
+    hostContainer.dataset["sunFramesLoaded"] = String(liveSunState.loadedFrames);
     hostContainer.dataset["satellitesCount"] = String(satellitesVisible ? satellites.length : 0);
 
     const nowMs = performance.now();
@@ -7006,6 +7729,7 @@ export function createDigitalTwinRenderer(
           subsolarTrailCount: subsolarTrail.length,
           subsolarTrailIsYearSweep,
           trueScale,
+          liveSun: liveSunState,
         },
         latestSnapshot,
       );
@@ -7815,6 +8539,8 @@ export function createDigitalTwinRenderer(
       lastTapMs = nowMs;
       if (isDouble && isTiledSurfaceBody(bestBody.body.id)) {
         flyToBody(bestBody.body.id, { distanceKm: getBodyPhysicalRadiusKm(bestBody.body.id) * 2.4 });
+      } else if (bestBody.body.id === "sun") {
+        flyToBody("sun", { distanceKm: getBodyPhysicalRadiusKm("sun") * 4.5, lonDeg: 0, latDeg: 8, tiltRad: 0 });
       } else {
         flyToBody(bestBody.body.id);
       }
@@ -8662,7 +9388,7 @@ export function createDigitalTwinRenderer(
 
   function flyToOverview(instant = false): void {
     subsolarTracking = false;
-    flyToBody("sun", { distanceKm: 20 * AU_KM, lonDeg: -45, latDeg: 34, tiltRad: 0, instant });
+    flyToBody("sun", { distanceKm: 20 * AU_KM, lonDeg: -45, latDeg: 34, tiltRad: 0, instant }, false, false);
   }
 
   function lookAtDeepSkyTarget(targetId: string, durationMs = 900): void {
@@ -8817,6 +9543,16 @@ export function createDigitalTwinRenderer(
       }
     },
     isTrueScale: () => trueScale,
+    setLiveSunChannel: (nextChannel) => {
+      const safeChannel: LiveSunChannel = isLiveSunChannel(nextChannel) ? nextChannel : "304";
+      liveSunChannel = safeChannel;
+      hostContainer.dataset["sunChannel"] = safeChannel;
+      gpu?.liveSunManager.setChannel(safeChannel);
+      if (!running) {
+        renderFrame(0);
+      }
+    },
+    getLiveSunState: () => gpu?.liveSunManager.getState() ?? createInitialLiveSunState(liveSunChannel),
     setShowDeepSky: (visible) => {
       showDeepSky = visible;
       hostContainer.dataset["deepSky"] = showDeepSky ? "on" : "off";

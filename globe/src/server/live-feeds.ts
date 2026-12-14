@@ -7,22 +7,28 @@ import {
   buildEsriImageryIdentifyUrl,
   buildEsriImageryQueryUrl,
   buildFallbackImageryMetadata,
+  buildFallbackSolarImageryResponse,
   buildLiveImageryMetadata,
+  buildSolarImageryResponse,
+  buildSolarImageryUpstreamFrameUrl,
   collectMaritimeSocketWindow,
   createStaleGraceCache,
   CURATED_AU_AQUIFERS,
   CURATED_AU_GEOLOGY_BASINS,
   decodeMaritimeFramesSynchronously,
   extractBoundedPkzipCsv,
+  getSolarImageryChannelMeta,
   invokeTelemetryAdapter,
   isPngSignature,
   MAX_LIVE_SATELLITES,
+  MAX_SOLAR_IMAGERY_FRAME_BYTES,
   MAX_SPATIAL_QUERY_TIMEOUT_MS,
   mergeLiveGaAquifersGeoJson,
   mergeLiveGaGeologyGeoJson,
   parseCelesTrakOmmJson,
   parseEnergyDispatchNer393,
   parseEsriImageryMetadataResponse,
+  parseNoaaSuviManifest,
   parseTleApiJson,
   propagateSatelliteWithTrack,
   quantizeSpatialCacheKey,
@@ -47,6 +53,11 @@ import {
   type LiveNemDispatchInput,
   type MaritimeRawFrame,
   type MaritimeSocketLike,
+  type ParsedSuviFrame,
+  type SolarImageryFrameQuery,
+  type SolarImageryFrameResult,
+  type SolarImageryManifestQuery,
+  type SolarImageryManifestResponse,
 } from "../slices/feeds/index.js";
 import {
   buildQldEnergySnapshot,
@@ -101,6 +112,8 @@ const AVIATION_RACE_TIMEOUT_MS = 2_000;
 const SATELLITES_TIMEOUT_MS = 2_500;
 const RADAR_TILE_TIMEOUT_MS = 2_500;
 const SOLAR_WEATHER_TIMEOUT_MS = 2_500;
+const SOLAR_IMAGERY_MANIFEST_TIMEOUT_MS = 5_000;
+const SOLAR_IMAGERY_FRAME_TIMEOUT_MS = 8_000;
 const QLD_TRANSIT_TIMEOUT_MS = 2_500;
 const QLD_FEED_TIMEOUT_MS = 6_000;
 const DEM_TILE_TIMEOUT_MS = 4_000;
@@ -884,6 +897,14 @@ export type LiveTelemetryHandlers = Record<
     readonly auGeology: (query: AuGeologyQuery, signal?: AbortSignal) => Promise<AuGeologyResponse>;
     readonly auAquifers: (query: AuAquifersQuery, signal?: AbortSignal) => Promise<AuAquifersResponse>;
     readonly auEnergy: (query: AuEnergyQuery, signal?: AbortSignal) => Promise<AuEnergyResponse>;
+    readonly solarImagery: (
+      query: SolarImageryManifestQuery,
+      signal?: AbortSignal,
+    ) => Promise<SolarImageryManifestResponse>;
+    readonly solarImageryFrame: (
+      query: SolarImageryFrameQuery,
+      signal?: AbortSignal,
+    ) => Promise<SolarImageryFrameResult | null>;
   };
 
 async function runQldWithClientAbort<T>(
@@ -929,6 +950,8 @@ export function createLiveTelemetryHandlers(
   const satellitesTimeoutMs = Math.min(timeoutMs, SATELLITES_TIMEOUT_MS);
   const radarTileTimeoutMs = Math.min(timeoutMs, RADAR_TILE_TIMEOUT_MS);
   const solarTimeoutMs = Math.min(timeoutMs, SOLAR_WEATHER_TIMEOUT_MS);
+  const solarImageryManifestTimeoutMs = Math.min(timeoutMs, SOLAR_IMAGERY_MANIFEST_TIMEOUT_MS);
+  const solarImageryFrameTimeoutMs = Math.min(timeoutMs, SOLAR_IMAGERY_FRAME_TIMEOUT_MS);
   const qldTransitTimeoutMs = Math.min(timeoutMs, QLD_TRANSIT_TIMEOUT_MS);
   const qldFeedTimeoutMs = Math.min(timeoutMs, QLD_FEED_TIMEOUT_MS);
   const demTileTimeoutMs = Math.min(timeoutMs, DEM_TILE_TIMEOUT_MS);
@@ -966,6 +989,14 @@ export function createLiveTelemetryHandlers(
   );
   const solarWeatherCache = createStaleGraceCache(
     { namespace: "solar", maxEntries: 4, maxBytes: 512 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const solarImageryManifestCache = createStaleGraceCache(
+    { namespace: "solar-imagery-manifest", maxEntries: 6, maxBytes: 4 * 1024 * 1024, ttlMs: 120_000, staleGraceMs: 900_000 },
+    safeNowMs,
+  );
+  const solarImageryFrameCache = createStaleGraceCache(
+    { namespace: "solar-imagery-frame", maxEntries: 36, maxBytes: 48 * 1024 * 1024, ttlMs: 3_600_000, staleGraceMs: 3_600_000 },
     safeNowMs,
   );
   const qldTransitCache = createStaleGraceCache(
@@ -1814,6 +1845,81 @@ export function createLiveTelemetryHandlers(
       () => buildAuEnergyResponse(query, null, safeIsoTimestamp(safeNowMs())),
     );
 
+  const handleSolarImagery = async (
+    query: SolarImageryManifestQuery,
+    reqSignal?: AbortSignal,
+  ): Promise<SolarImageryManifestResponse> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const meta = getSolarImageryChannelMeta(query.channel);
+        try {
+          const cached = await solarImageryManifestCache.getOrLoad<{
+            readonly frames: readonly ParsedSuviFrame[];
+            readonly fetchedAtMs: number;
+          }>(`suvi:${query.channel}`, async () => {
+            const sharedController = new AbortController();
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              meta.manifestUrl,
+              MAX_JSON_STREAM_BYTES,
+              solarImageryManifestTimeoutMs,
+              sharedController.signal,
+              { Accept: "application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            const parsedJson = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+            const frames = parseNoaaSuviManifest(parsedJson, query.channel);
+            if (frames.length === 0) {
+              throw new Error(`NOAA SUVI ${query.channel} manifest contained 0 valid frames`);
+            }
+            return { frames, fetchedAtMs: safeNowMs() };
+          });
+          return buildSolarImageryResponse(
+            query.channel,
+            cached.value.frames,
+            query.count,
+            safeIsoTimestamp(cached.value.fetchedAtMs),
+          );
+        } catch {
+          return buildFallbackSolarImageryResponse(query.channel, safeIsoTimestamp(safeNowMs()));
+        }
+      },
+      () => buildFallbackSolarImageryResponse(query.channel, safeIsoTimestamp(safeNowMs())),
+    );
+
+  const handleSolarImageryFrame = async (
+    query: SolarImageryFrameQuery,
+    reqSignal?: AbortSignal,
+  ): Promise<SolarImageryFrameResult | null> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const upstreamUrl = buildSolarImageryUpstreamFrameUrl(query.channel, query.file);
+        const cacheKey = `${query.channel}/${query.file}`;
+        try {
+          const cached = await solarImageryFrameCache.getOrLoad<Uint8Array>(cacheKey, async () => {
+            const sharedController = new AbortController();
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              upstreamUrl,
+              MAX_SOLAR_IMAGERY_FRAME_BYTES,
+              solarImageryFrameTimeoutMs,
+              sharedController.signal,
+              { Accept: "image/png, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            if (!isPngSignature(bytes)) {
+              throw new Error("NOAA SUVI frame payload is not a valid PNG image");
+            }
+            return bytes;
+          });
+          return { bytes: cached.value, mode: "live" };
+        } catch {
+          return null;
+        }
+      },
+      () => null,
+    );
+
   return {
     flights: async (url, reqSignal) => {
       const rawLat = parseBoundedNumberParam(url.searchParams.get("lat"), -27.5, -90, 90);
@@ -2390,5 +2496,7 @@ export function createLiveTelemetryHandlers(
     auGeology: handleAuGeology,
     auAquifers: handleAuAquifers,
     auEnergy: handleAuEnergy,
+    solarImagery: handleSolarImagery,
+    solarImageryFrame: handleSolarImageryFrame,
   };
 }

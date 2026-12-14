@@ -36,6 +36,16 @@ import {
   type TwinCameraState,
 } from "../../src/client/digital-twin-math.js";
 import {
+  computeLiveSunCropRect,
+  createInitialLiveSunState,
+  formatLiveSunButtonLabel,
+  formatLiveSunReadout,
+  getLiveSunChannelId,
+  isLiveSunChannel,
+  LIVE_SUN_CHANNEL_ORDER,
+  nextLiveSunChannel,
+} from "../../src/client/solar-state.js";
+import {
   BLACK_MARBLE_MAX_ZOOM,
   buildNightLightsTileUrl,
   buildPlanetaryTileFallbackUrl,
@@ -540,4 +550,54 @@ test("True 1:1 Physical Scale: zero angular inflation across Sun, planets, moons
       moon.zAu - (earth.zAu + moon.parentRelZAu),
     ) * AU_KM;
   assert.ok(moonHelioDiffKm < 1e-3, `Expected exact parent-relative lunar offset, diff=${moonHelioDiffKm} km`);
+});
+
+test("LiveSunChannel state, cycling, readout formatting, and ±0.36 UV NOAA caption-removal crop geometry", () => {
+  assert.deepEqual(LIVE_SUN_CHANNEL_ORDER, ["304", "171", "195", "off"]);
+  assert.equal(isLiveSunChannel("304"), true);
+  assert.equal(isLiveSunChannel("171"), true);
+  assert.equal(isLiveSunChannel("195"), true);
+  assert.equal(isLiveSunChannel("off"), true);
+  assert.equal(isLiveSunChannel("999"), false);
+
+  assert.equal(nextLiveSunChannel("304"), "171");
+  assert.equal(nextLiveSunChannel("171"), "195");
+  assert.equal(nextLiveSunChannel("195"), "off");
+  assert.equal(nextLiveSunChannel("off"), "304");
+
+  assert.equal(getLiveSunChannelId("off"), 0);
+  assert.equal(getLiveSunChannelId("304"), 1);
+  assert.equal(getLiveSunChannelId("171"), 2);
+  assert.equal(getLiveSunChannelId("195"), 3);
+
+  assert.equal(formatLiveSunButtonLabel("304"), "Sun 304Å");
+  assert.equal(formatLiveSunButtonLabel("171"), "Sun 171Å");
+  assert.equal(formatLiveSunButtonLabel("195"), "Sun 195Å");
+  assert.equal(formatLiveSunButtonLabel("off"), "Sun Off");
+
+  const initial = createInitialLiveSunState("304");
+  assert.equal(initial.channel, "304");
+  assert.equal(initial.mode, "loading");
+  assert.equal(initial.wavelengthAngstrom, 304);
+  assert.equal(initial.instrument, "GOES-19 SUVI");
+
+  const liveReadout = formatLiveSunReadout({
+    ...initial,
+    mode: "live",
+    loadedFrames: 12,
+    totalFrames: 12,
+    latestObservedAt: "2026-12-14T18:04:00.000Z",
+    currentFrameObservedAt: "2026-12-14T18:04:00.000Z",
+  });
+  assert.equal(liveReadout, "GOES-19 SUVI 304 Å · 18:04 UTC");
+  assert.match(formatLiveSunReadout(createInitialLiveSunState("off")), /Off/);
+
+  // Crop ±0.36 UV around (0.5, 0.5) on 1280x1280 permanently removes NOAA bottom caption (v >= 0.95)
+  const crop = computeLiveSunCropRect(1280, 1280, [0.5, 0.5], 0.31);
+  assert.ok(Math.abs(crop.sx - 179.2) < 0.1);
+  assert.ok(Math.abs(crop.sy - 179.2) < 0.1);
+  assert.ok(Math.abs(crop.sw - 921.6) < 0.1);
+  assert.ok(Math.abs(crop.sh - 921.6) < 0.1);
+  assert.ok((crop.sy + crop.sh) / 1280 <= 0.87, "Crop bottom must stay strictly above NOAA v>=0.95 caption strip");
+  assert.ok(crop.croppedDiskRadiusUv > 0.41 && crop.croppedDiskRadiusUv < 0.44);
 });

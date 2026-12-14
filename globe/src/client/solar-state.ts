@@ -732,3 +732,151 @@ export function formatSpaceWeatherPill(weather: SolarSpaceWeatherSummaryLike | n
     severity,
   };
 }
+
+export type LiveSunChannel = "304" | "171" | "195" | "off";
+
+export type LiveSunMode = "live" | "loading" | "fallback" | "off";
+
+export interface LiveSunState {
+  readonly channel: LiveSunChannel;
+  readonly mode: LiveSunMode;
+  readonly wavelengthAngstrom: 304 | 171 | 195 | null;
+  readonly label: string;
+  readonly instrument: string;
+  readonly loadedFrames: number;
+  readonly totalFrames: number;
+  readonly latestObservedAt: string | null;
+  readonly currentFrameObservedAt: string | null;
+}
+
+export const LIVE_SUN_CHANNEL_ORDER: readonly LiveSunChannel[] = ["304", "171", "195", "off"];
+
+export const LIVE_SUN_CROP_HALF_UV = 0.36;
+export const LIVE_SUN_TEXTURE_SIZE = 512;
+export const LIVE_SUN_DEFAULT_DISK_CENTER_UV: readonly [number, number] = [0.5, 0.5];
+export const LIVE_SUN_DEFAULT_DISK_RADIUS_UV = 0.31;
+
+export function isLiveSunChannel(value: unknown): value is LiveSunChannel {
+  return value === "304" || value === "171" || value === "195" || value === "off";
+}
+
+export function nextLiveSunChannel(current: LiveSunChannel): LiveSunChannel {
+  const idx = LIVE_SUN_CHANNEL_ORDER.indexOf(current);
+  return LIVE_SUN_CHANNEL_ORDER[(idx + 1) % LIVE_SUN_CHANNEL_ORDER.length] ?? "304";
+}
+
+export function getLiveSunChannelId(channel: LiveSunChannel): number {
+  if (channel === "304") return 1;
+  if (channel === "171") return 2;
+  if (channel === "195") return 3;
+  return 0;
+}
+
+export function getLiveSunChannelWavelength(channel: LiveSunChannel): 304 | 171 | 195 | null {
+  if (channel === "304") return 304;
+  if (channel === "171") return 171;
+  if (channel === "195") return 195;
+  return null;
+}
+
+export function getLiveSunChannelLabel(channel: LiveSunChannel): string {
+  switch (channel) {
+    case "304":
+      return "He II 304 Å · Chromosphere & Prominences";
+    case "171":
+      return "Fe IX/X 171 Å · Quiet Corona & Loops";
+    case "195":
+      return "Fe XII 195 Å · Active Regions & Corona";
+    case "off":
+      return "Procedural Solar Photosphere";
+  }
+}
+
+export function createInitialLiveSunState(channel: LiveSunChannel = "304"): LiveSunState {
+  return {
+    channel,
+    mode: channel === "off" ? "off" : "loading",
+    wavelengthAngstrom: getLiveSunChannelWavelength(channel),
+    label: getLiveSunChannelLabel(channel),
+    instrument: "GOES-19 SUVI",
+    loadedFrames: 0,
+    totalFrames: 0,
+    latestObservedAt: null,
+    currentFrameObservedAt: null,
+  };
+}
+
+export function formatLiveSunButtonLabel(channel: LiveSunChannel): string {
+  if (channel === "off") {
+    return "Sun Off";
+  }
+  return `Sun ${channel}Å`;
+}
+
+export function formatLiveSunUtcHm(isoTimestamp: string | null | undefined): string | null {
+  if (typeof isoTimestamp !== "string" || isoTimestamp.trim().length === 0) {
+    return null;
+  }
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  const dt = new Date(ms);
+  const hh = String(dt.getUTCHours()).padStart(2, "0");
+  const mm = String(dt.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm} UTC`;
+}
+
+/**
+ * Formats a concise human-readable readout for the Sun body inspector & space-weather drawer,
+ * e.g. `GOES-19 SUVI 304 Å · 18:04 UTC`.
+ */
+export function formatLiveSunReadout(state: LiveSunState): string {
+  if (state.channel === "off" || state.mode === "off") {
+    return "Procedural Photosphere · Live EUV Off";
+  }
+  const prefix = `${state.instrument} ${state.channel} Å`;
+  const hm = formatLiveSunUtcHm(state.currentFrameObservedAt ?? state.latestObservedAt);
+  if (state.mode === "live" && hm) {
+    return `${prefix} · ${hm}`;
+  }
+  if (state.mode === "loading") {
+    return `${prefix} · Loading live frames...`;
+  }
+  return `${prefix} · Procedural Fallback`;
+}
+
+export interface LiveSunCropRect {
+  readonly sx: number;
+  readonly sy: number;
+  readonly sw: number;
+  readonly sh: number;
+  readonly croppedDiskRadiusUv: number;
+}
+
+/**
+ * Computes the tight ±0.36 UV crop rectangle around the solar disk center (removing the NOAA
+ * bottom caption strip at v in [0.95, 1.00] and boosting effective solar disk resolution 1.4x)
+ * along with the corresponding inset disk radius in cropped texture UV space.
+ */
+export function computeLiveSunCropRect(
+  srcWidth: number,
+  srcHeight: number,
+  diskCenterUv: readonly [number, number] = LIVE_SUN_DEFAULT_DISK_CENTER_UV,
+  diskRadiusUv = LIVE_SUN_DEFAULT_DISK_RADIUS_UV,
+  cropHalfUv = LIVE_SUN_CROP_HALF_UV,
+): LiveSunCropRect {
+  const safeW = Math.max(1, srcWidth);
+  const safeH = Math.max(1, srcHeight);
+  const cx = Number.isFinite(diskCenterUv[0]) ? Math.max(0.1, Math.min(0.9, diskCenterUv[0])) : 0.5;
+  const cy = Number.isFinite(diskCenterUv[1]) ? Math.max(0.1, Math.min(0.9, diskCenterUv[1])) : 0.5;
+  const half = Math.max(0.1, Math.min(0.48, cropHalfUv));
+  const sx = Math.max(0, (cx - half) * safeW);
+  const sy = Math.max(0, (cy - half) * safeH);
+  const sw = Math.max(1, Math.min(safeW - sx, 2 * half * safeW));
+  const sh = Math.max(1, Math.min(safeH - sy, 2 * half * safeH));
+  // Inset slightly (0.985x) inside diskRadiusUv / (2 * half) so sphere silhouette stays inside bright chromosphere.
+  const rawCroppedRadius = Math.max(0.1, diskRadiusUv) / (2 * half);
+  const croppedDiskRadiusUv = Math.max(0.1, Math.min(0.49, rawCroppedRadius * 0.985));
+  return { sx, sy, sw, sh, croppedDiskRadiusUv };
+}

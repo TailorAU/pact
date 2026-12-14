@@ -6,8 +6,9 @@
  */
 
 import type { SubsolarPointState } from "./digital-twin-math.js";
+import type { LiveSunChannel, LiveSunMode, LiveSunState } from "./solar-state.js";
 
-export type { SubsolarPointState };
+export type { LiveSunChannel, LiveSunMode, LiveSunState, SubsolarPointState };
 
 export type GeoJsonPosition = readonly number[];
 
@@ -407,6 +408,7 @@ export interface PactGlobeConfig {
   readonly basemap?: PactGlobeBasemap;
   readonly showHud?: boolean;
   readonly trueScale?: boolean;
+  readonly liveSunChannel?: LiveSunChannel;
   readonly publicFeeds?: PublicFeedsConfig;
   readonly terrainDem?: TerrainDemConfig | null;
   readonly customRasterLayers?: readonly CustomRasterLayerSpec[];
@@ -457,6 +459,8 @@ export interface PactGlobeHandle {
   setBasemap(basemap: PactGlobeBasemap): void;
   setTrueScale(enabled: boolean): void;
   isTrueScale(): boolean;
+  setLiveSunChannel(channel: LiveSunChannel): void;
+  getLiveSunState(): LiveSunState;
   setSubsolarSpotlight(enabled: boolean): void;
   getSubsolarPoint(): SubsolarPointState | null;
   setSubsolarPaintEnabled(enabled: boolean): void;

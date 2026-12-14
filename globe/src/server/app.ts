@@ -17,6 +17,7 @@ import {
   buildAuGeologyResponse,
   buildDemProfile,
   buildFallbackImageryMetadata,
+  buildFallbackSolarImageryResponse,
   CURATED_AU_AQUIFERS,
   CURATED_AU_GEOLOGY_BASINS,
   DEM_ATTRIBUTION,
@@ -29,7 +30,11 @@ import {
   parseDemProfileBody,
   parseDemProfileQuery,
   parseImageryMetadataQuery,
+  parseSolarImageryFrameQuery,
+  parseSolarImageryManifestQuery,
   SEA_LEVEL_TERRARIUM_256_PNG,
+  SOLAR_IMAGERY_ATTRIBUTION,
+  SOLAR_IMAGERY_LICENSE,
   validateDemTileCoords,
   type AuAquifersQuery,
   type AuAquifersResponse,
@@ -42,6 +47,10 @@ import {
   type DemTileResult,
   type ImageryMetadataCoords,
   type ImageryMetadataResponse,
+  type SolarImageryFrameQuery,
+  type SolarImageryFrameResult,
+  type SolarImageryManifestQuery,
+  type SolarImageryManifestResponse,
 } from "../slices/feeds/index.js";
 import {
   parseStrictBbox,
@@ -141,6 +150,14 @@ export type GlobeTelemetryHandlersMap = Partial<
       readonly auGeology: (query: AuGeologyQuery, signal?: AbortSignal) => Promise<AuGeologyResponse>;
       readonly auAquifers: (query: AuAquifersQuery, signal?: AbortSignal) => Promise<AuAquifersResponse>;
       readonly auEnergy: (query: AuEnergyQuery, signal?: AbortSignal) => Promise<AuEnergyResponse>;
+      readonly solarImagery: (
+        query: SolarImageryManifestQuery,
+        signal?: AbortSignal,
+      ) => Promise<SolarImageryManifestResponse>;
+      readonly solarImageryFrame: (
+        query: SolarImageryFrameQuery,
+        signal?: AbortSignal,
+      ) => Promise<SolarImageryFrameResult | null>;
     }
 >;
 
@@ -304,6 +321,19 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         ttlSeconds: 120,
         attribution: "NOAA Space Weather Prediction Center, NASA Roman First-Light & J2000 Ephemeris",
         license: "Public Domain (NOAA SWPC / NASA)",
+        cors: "*",
+      },
+      {
+        id: "solarImagery",
+        path: "/api/globe/solar/imagery",
+        method: "GET",
+        group: "global-live",
+        description:
+          "Live NOAA SWPC GOES-19 SUVI multi-frame EUV solar animation manifest (304 Å, 171 Å, 195 Å) with same-origin proxied PNG frames.",
+        queryParams: ["channel", "count"],
+        ttlSeconds: 120,
+        attribution: SOLAR_IMAGERY_ATTRIBUTION,
+        license: SOLAR_IMAGERY_LICENSE,
         cors: "*",
       },
       {
@@ -1889,6 +1919,161 @@ async function handleRequest(
       ...energyHeaders,
       "Cache-Control": "no-store",
     });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/solar/imagery") {
+    if (!requireGetOrHead(method, "/api/globe/solar/imagery", req, res, secHeaders)) {
+      return;
+    }
+    const solarImgHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "solar_imagery.invalid_query",
+        "Duplicate query parameters are not permitted",
+        solarImgHeaders,
+      );
+      return;
+    }
+    let query: SolarImageryManifestQuery;
+    try {
+      query = parseSolarImageryManifestQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid solar imagery query parameters";
+      sendPactError(req, res, 400, "solar_imagery.invalid_query", msg, solarImgHeaders);
+      return;
+    }
+
+    const solarImgHandler = options.telemetryHandlers?.solarImagery;
+    let payload: SolarImageryManifestResponse;
+    if (solarImgHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      if (res.destroyed && !res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+      try {
+        payload = await solarImgHandler(query, reqAbort.signal);
+      } catch {
+        payload = buildFallbackSolarImageryResponse(query.channel);
+      } finally {
+        res.off("close", onClose);
+      }
+    } else {
+      payload = buildFallbackSolarImageryResponse(query.channel);
+    }
+    sendJson(req, res, 200, payload, {
+      ...solarImgHeaders,
+      "Cache-Control": payload.mode === "live" ? "public, max-age=120" : "no-store",
+      "X-Pact-Feed-Mode": payload.mode,
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/solar/imagery/frame") {
+    if (!requireGetOrHead(method, "/api/globe/solar/imagery/frame", req, res, secHeaders)) {
+      return;
+    }
+    const frameHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "solar_imagery.invalid_query",
+        "Duplicate query parameters are not permitted",
+        frameHeaders,
+      );
+      return;
+    }
+    let query: SolarImageryFrameQuery;
+    try {
+      query = parseSolarImageryFrameQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid solar imagery frame parameters";
+      sendPactError(req, res, 400, "solar_imagery.invalid_frame", msg, frameHeaders);
+      return;
+    }
+
+    const frameHandler = options.telemetryHandlers?.solarImageryFrame;
+    if (!frameHandler) {
+      sendPactError(
+        req,
+        res,
+        503,
+        "solar_imagery.unavailable",
+        "Live solar imagery frame proxy is disabled",
+        {
+          ...frameHeaders,
+          "Cache-Control": "no-store",
+          "X-Pact-Feed-Mode": "fallback",
+        },
+      );
+      return;
+    }
+
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    if (res.destroyed && !res.writableFinished) {
+      reqAbort.abort(new Error("client disconnected"));
+    }
+    try {
+      const frame = await frameHandler(query, reqAbort.signal);
+      if (frame && frame.bytes.byteLength > 0) {
+        sendBody(req, res, 200, "image/png", Buffer.from(frame.bytes), {
+          ...frameHeaders,
+          "Cache-Control": "public, max-age=86400, immutable",
+          "X-Pact-Feed-Mode": "live",
+        });
+      } else {
+        sendPactError(
+          req,
+          res,
+          503,
+          "solar_imagery.unavailable",
+          "Upstream NOAA GOES-19 SUVI frame is currently unavailable",
+          {
+            ...frameHeaders,
+            "Cache-Control": "no-store",
+            "X-Pact-Feed-Mode": "fallback",
+          },
+        );
+      }
+    } catch {
+      sendPactError(
+        req,
+        res,
+        503,
+        "solar_imagery.unavailable",
+        "Upstream NOAA GOES-19 SUVI frame is currently unavailable",
+        {
+          ...frameHeaders,
+          "Cache-Control": "no-store",
+          "X-Pact-Feed-Mode": "fallback",
+        },
+      );
+    } finally {
+      res.off("close", onClose);
+    }
     return;
   }
 

@@ -595,3 +595,101 @@ test("M3 regression: aviation handles large fleets + hex fallback, maritime catc
   assert.equal(Object.is(energy.regions[0]?.rrp, 0), true);
   assert.equal(energy.regions[0]?.demandMw, 6800);
 });
+
+test("NOAA GOES-19 SUVI solar imagery: manifest parsing, strict SSRF/traversal allowlist, evenly-spaced 4-6h frame selection, and fallback mode", () => {
+  // 1. Strict query parsing & count clamping (1..24)
+  const defQ = feeds.parseSolarImageryManifestQuery(new URL("http://127.0.0.1/api/globe/solar/imagery"));
+  assert.deepEqual(defQ, { channel: "304", count: 12 });
+  assert.deepEqual(
+    feeds.parseSolarImageryManifestQuery(new URL("http://127.0.0.1/api/globe/solar/imagery?channel=171&count=0")),
+    { channel: "171", count: 1 },
+  );
+  assert.deepEqual(
+    feeds.parseSolarImageryManifestQuery(new URL("http://127.0.0.1/api/globe/solar/imagery?channel=195&count=99")),
+    { channel: "195", count: 24 },
+  );
+  assert.throws(
+    () => feeds.parseSolarImageryManifestQuery(new URL("http://127.0.0.1/api/globe/solar/imagery?channel=999")),
+    RangeError,
+  );
+  assert.throws(
+    () => feeds.parseSolarImageryManifestQuery(new URL("http://127.0.0.1/api/globe/solar/imagery?channel=304&count=abc")),
+    RangeError,
+  );
+
+  // 2. Strict SSRF & path-traversal filename validation
+  const valid304 = "or_suvi-l2-ci304_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.png";
+  const valid171 = "or_suvi-l2-ci171_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.png";
+  assert.equal(feeds.validateSolarImageryFrameFilename("304", valid304), valid304);
+  assert.equal(feeds.parseSuviObservedAtIso(valid304), "2026-12-14T18:00:00.000Z");
+  assert.equal(
+    feeds.buildSolarImageryUpstreamFrameUrl("304", valid304),
+    `https://services.swpc.noaa.gov/images/animations/suvi/primary/304/${valid304}`,
+  );
+
+  for (const badFile of [
+    valid171, // channel mismatch (171 file requested on channel 304)
+    `../171/${valid304}`,
+    `${valid304}?foo=bar`,
+    `${valid304}#frag`,
+    "or_suvi-l2-ci304_g19_s20261340T180000Z_e20261214T180400Z_v1-0-2.png", // invalid calendar date
+    "https://evil.example/a.png",
+    "/etc/passwd",
+    "or_suvi-l2-ci304_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.jpg",
+    "",
+  ]) {
+    assert.throws(() => feeds.validateSolarImageryFrameFilename("304", badFile), RangeError, `Must reject '${badFile}'`);
+  }
+
+  // 3. Parse 360 live 4-min cadence frames (24 hours) + skip malformed/wrong-channel entries
+  const startMs = Date.UTC(2026, 11, 13, 18, 4, 0);
+  const manifestPayload: unknown[] = [
+    { url: "/images/animations/suvi/primary/171/or_suvi-l2-ci171_g19_s20261214T180000Z_e20261214T180400Z_v1-0-2.png" },
+    { url: "/images/animations/suvi/primary/304/../../secret.png" },
+    "not-an-object",
+  ];
+  for (let i = 0; i < 360; i += 1) {
+    const sDate = new Date(startMs + i * 4 * 60_000);
+    const eDate = new Date(startMs + (i + 1) * 4 * 60_000);
+    const fmt = (d: Date): string =>
+      `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}T${String(d.getUTCHours()).padStart(2, "0")}${String(d.getUTCMinutes()).padStart(2, "0")}${String(d.getUTCSeconds()).padStart(2, "0")}Z`;
+    manifestPayload.push({
+      url: `/images/animations/suvi/primary/304/or_suvi-l2-ci304_g19_s${fmt(sDate)}_e${fmt(eDate)}_v1-0-2.png`,
+    });
+  }
+  const parsed = feeds.parseNoaaSuviManifest(manifestPayload, "304");
+  assert.equal(parsed.length, 360);
+
+  // 4. Select 12 evenly-spaced frames spanning last ~5 hours, always including latest frame
+  const resp = feeds.buildSolarImageryResponse("304", parsed, 12, "2026-12-14T18:05:00.000Z");
+  assert.equal(resp.mode, "live");
+  assert.equal(resp.channel, "304");
+  assert.equal(resp.wavelengthAngstrom, 304);
+  assert.equal(resp.instrument, "GOES-19 SUVI");
+  assert.deepEqual(resp.diskCenterUv, [0.5, 0.5]);
+  assert.equal(resp.diskRadiusUv, 0.31);
+  assert.equal(resp.frames.length, 12);
+  const latestParsed = parsed[parsed.length - 1]!;
+  assert.equal(resp.latestObservedAt, latestParsed.observedAt);
+  assert.equal(resp.frames[resp.frames.length - 1]?.file, latestParsed.file);
+  const firstMs = Date.parse(resp.frames[0]!.observedAt);
+  const lastMs = Date.parse(resp.frames[resp.frames.length - 1]!.observedAt);
+  const spanHours = (lastMs - firstMs) / 3_600_000;
+  assert.ok(spanHours >= 4.0 && spanHours <= 6.0, `Expected 4-6h animation span, got ${spanHours.toFixed(2)}h`);
+  for (let i = 1; i < resp.frames.length; i += 1) {
+    assert.ok(resp.frames[i]!.observedAt > resp.frames[i - 1]!.observedAt, "Frames must be strictly chronological");
+    assert.ok(resp.frames[i]!.url.startsWith("/api/globe/solar/imagery/frame?channel=304&file="));
+  }
+
+  // 5. Count=1 returns latest only; fallback mode returns clean empty frames
+  const single = feeds.selectEvenlySpacedSuviFrames(parsed, 1);
+  assert.equal(single.length, 1);
+  assert.equal(single[0]?.file, latestParsed.file);
+
+  const fallback = feeds.buildFallbackSolarImageryResponse("171", "2026-12-14T18:05:00.000Z");
+  assert.equal(fallback.mode, "fallback");
+  assert.equal(fallback.channel, "171");
+  assert.equal(fallback.wavelengthAngstrom, 171);
+  assert.deepEqual(fallback.frames, []);
+  assert.equal(fallback.latestObservedAt, null);
+});

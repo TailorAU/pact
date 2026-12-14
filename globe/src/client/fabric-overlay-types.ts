@@ -173,7 +173,9 @@ export type FeatureSelectKind =
   | "celestial"
   | "surface-mesh"
   | "curtain"
-  | "tubular-path";
+  | "tubular-path"
+  | "flux-overlay"
+  | "sat-volume";
 
 export interface FeatureSelectEvent {
   readonly layerId: string;
@@ -317,6 +319,444 @@ export interface TubularPathSpec {
   readonly visibleUntil?: string;
 }
 
+// --- First-Principles Matter & Energy Physics SDK Types ---
+
+export type SerializedRational = readonly [string, string];
+
+export interface SerializedQInterval {
+  readonly lo: SerializedRational;
+  readonly hi: SerializedRational;
+  readonly loApprox: number;
+  readonly hiApprox: number;
+}
+
+export type Iso9223CorrosionClass = "C2" | "C3" | "C4" | "C5" | "CX";
+
+export interface CorridorReference {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: "electricity" | "gas" | "water_aquifer" | "geology_basin";
+  readonly distanceKm: number;
+  readonly detail: string;
+}
+
+export interface PhysicsOpenHoldPoint {
+  readonly id: string;
+  readonly parameter: string;
+  readonly status: "OPEN";
+  readonly reason: string;
+  readonly requiredVerification: string;
+}
+
+export interface PhysicsResolveRequest {
+  readonly lat: number;
+  readonly lon: number;
+  readonly elevM?: number;
+  readonly t?: string;
+}
+
+export interface PhysicsResolveResponse {
+  readonly resolvedAt: string;
+  readonly location: {
+    readonly lat: number;
+    readonly lon: number;
+    readonly elevM: number;
+    readonly t: string;
+  };
+  readonly windRegion: string;
+  readonly lithologyPrior: string;
+  readonly intervals: {
+    readonly windGustMs: SerializedQInterval;
+    readonly dryBulbC: SerializedQInterval;
+    readonly wetBulbC: SerializedQInterval;
+    readonly solarIrradianceWm2: SerializedQInterval;
+    readonly distanceToCoastKm: SerializedQInterval;
+    readonly corrosionClass: Iso9223CorrosionClass;
+    readonly seismicPgaG: SerializedQInterval;
+    readonly soilResistivityOhmM: SerializedQInterval;
+    readonly terrainSlopeDeg: SerializedQInterval;
+  };
+  readonly openHoldPoints: readonly PhysicsOpenHoldPoint[];
+  readonly corridors: {
+    readonly electricity: readonly CorridorReference[];
+    readonly gas: readonly CorridorReference[];
+    readonly water: readonly CorridorReference[];
+    readonly environmental: readonly CorridorReference[];
+  };
+  readonly leanCompatible: true;
+  readonly attribution: string;
+}
+
+export type PhysicsAssetClass =
+  | "substation"
+  | "data_center"
+  | "solar_bess"
+  | "transmission_line"
+  | "industrial_plant"
+  | "water_pump_station"
+  | "generic";
+
+export interface CounterfactualParameters {
+  readonly windGustMs?: number;
+  readonly designWindGustMs?: number;
+  readonly ambientTempC?: number;
+  readonly fluidTempC?: number;
+  readonly faultCurrentKa?: number;
+  readonly soilResistivityOhmM?: number;
+  readonly gridResistanceOhm?: number;
+  readonly stepTouchLimitV?: number;
+  readonly voltageV?: number;
+  readonly loadPowerKw?: number;
+  readonly conductorResistanceOhm?: number;
+  readonly maxLossFraction?: number;
+  readonly separationM?: number;
+  readonly requiredClearanceM?: number;
+  readonly sourceTempK?: number;
+  readonly emissivity?: number;
+  readonly viewFactor?: number;
+  readonly radiantFluxLimitKwM2?: number;
+  readonly timelineT?: string;
+}
+
+export interface PhysicsCounterfactualRequest {
+  readonly assetClass: PhysicsAssetClass;
+  readonly location?: PhysicsResolveRequest;
+  readonly parameters: CounterfactualParameters;
+}
+
+export interface CounterfactualCheckResult {
+  readonly id: string;
+  readonly law: string;
+  readonly theoremId: string;
+  readonly status: "PROVED" | "REJECTED";
+  readonly lhsInterval: SerializedQInterval;
+  readonly rhsInterval: SerializedQInterval;
+  readonly margin: SerializedQInterval;
+  readonly unit: string;
+  readonly openHoldPoints: readonly string[];
+  readonly unmodelledFailureModes: readonly string[];
+}
+
+export interface PhysicsCounterfactualResponse {
+  readonly verdict: "PROVED" | "REJECTED";
+  readonly assetClass: PhysicsAssetClass;
+  readonly evaluatedAt: string;
+  readonly resolvedLocation: {
+    readonly lat: number;
+    readonly lon: number;
+    readonly elevM: number;
+    readonly t: string;
+  } | null;
+  readonly checks: readonly CounterfactualCheckResult[];
+  readonly openHoldPoints: readonly PhysicsOpenHoldPoint[];
+  readonly statutorySignOffRequired: true;
+  readonly statutoryRole: string;
+  readonly executionAuthorised: false;
+}
+
+export type SeamProofCheckKind =
+  | "sat_3d_clash"
+  | "epr_step_touch"
+  | "stormwater_containment"
+  | "noise_contour"
+  | "thermal_plume"
+  | "radiant_heat_flux";
+
+export interface Aabb3D {
+  readonly minX: number;
+  readonly minY: number;
+  readonly minZ: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly maxZ: number;
+}
+
+export interface TimeWindow4D {
+  readonly visibleFrom: string;
+  readonly visibleUntil: string;
+}
+
+export interface FabricBoundaryEnvelope {
+  readonly envelopeId: string;
+  readonly aabb: Aabb3D;
+  readonly timeWindow?: TimeWindow4D;
+  readonly faultCurrentKa?: number;
+  readonly gridResistanceOhm?: number;
+  readonly stepTouchLimitV?: number;
+  readonly runoffVolumeM3?: number;
+  readonly bundCapacityM3?: number;
+  readonly soundPowerLevelDba?: number;
+  readonly boundaryDistanceM?: number;
+  readonly noiseLimitDba?: number;
+  readonly exhaustTempC?: number;
+  readonly ambientTempC?: number;
+  readonly plumeDilutionRatio?: number;
+  readonly maxDeltaTC?: number;
+  readonly sourceTempK?: number;
+  readonly emissivity?: number;
+  readonly viewFactor?: number;
+  readonly radiantFluxLimitKwM2?: number;
+}
+
+export interface PermittedQuantum {
+  readonly verdict: "withheld" | "verdict_only";
+  readonly likelihood: "withheld" | "band" | "exact";
+  readonly severity: "withheld" | "rating";
+  readonly cost: "withheld" | "band" | "exact";
+  readonly schedule: "withheld" | "band" | "exact";
+  readonly evidence: "withheld" | "summary_ref" | "full";
+}
+
+export interface SeamProofRequest {
+  readonly requestId: string;
+  readonly proposedRevisionDigest: string;
+  readonly opaqueScopeRef: string;
+  readonly seamId: string;
+  readonly fabricABoundary: FabricBoundaryEnvelope;
+  readonly fabricBBoundary: FabricBoundaryEnvelope;
+  readonly permittedQuantum?: PermittedQuantum;
+  readonly checks: readonly SeamProofCheckKind[];
+  readonly verificationLevel?: "cryptographic" | "structural";
+}
+
+export interface SeamCheckResult {
+  readonly check: SeamProofCheckKind;
+  readonly status: "PROVED" | "REJECTED";
+  readonly theoremId: string;
+  readonly lhsInterval: SerializedQInterval;
+  readonly rhsInterval: SerializedQInterval;
+  readonly marginInterval: SerializedQInterval;
+  readonly unit: string;
+  readonly summary: string;
+}
+
+export interface SeamProofReceipt {
+  readonly profile: "pact.mediated.impact-assessment/v0.1";
+  readonly receipt_id: string;
+  readonly request_id: string;
+  readonly proposed_revision_digest: string;
+  readonly opaque_scope_ref: string;
+  readonly seam_id: string;
+  readonly verdict: "no_impact_confirmed" | "impact_identified" | "unconfirmed";
+  readonly impact_status: "no_impact_confirmed" | "impact_identified" | "unconfirmed";
+  readonly coverage_status: "complete" | "unconfirmed";
+  readonly verification_level: "cryptographic" | "structural";
+  readonly authorises_execution: false;
+  readonly exposes_interior_design: false;
+  readonly evaluated_at: string;
+  readonly expires_at: string;
+  readonly quantum_applied: PermittedQuantum;
+  readonly checks: readonly SeamCheckResult[];
+  readonly canonical_digest: string;
+}
+
+export interface StandardPhysicsBinding {
+  readonly id: string;
+  readonly standardCode: string;
+  readonly title: string;
+  readonly jurisdiction: string;
+  readonly graphNodeId: string | null;
+  readonly physicalLaw: {
+    readonly name: string;
+    readonly equation: string;
+    readonly theoremId: string;
+    readonly leanModule: string;
+  };
+  readonly empiricalSafetyFactor: {
+    readonly symbol: string;
+    readonly description: string;
+    readonly envelope: SerializedQInterval;
+  };
+  readonly unmodelledFailureModes: readonly string[];
+  readonly statutorySignOffRequired: true;
+  readonly statutoryRole: string;
+}
+
+export interface StandardsPhysicsQuery {
+  readonly jurisdiction?: string;
+  readonly code?: string;
+}
+
+export interface StandardsPhysicsResponse {
+  readonly generatedAt: string;
+  readonly count: number;
+  readonly filters: {
+    readonly jurisdiction: string | null;
+    readonly code: string | null;
+  };
+  readonly statutorySignOffRequired: true;
+  readonly statutoryRole: string;
+  readonly bindings: readonly StandardPhysicsBinding[];
+  readonly attribution: string;
+}
+
+export interface LedgerMaterialInput {
+  readonly materialId: string;
+  readonly massTonnes: number;
+  readonly compositionOverride?: readonly {
+    readonly symbol: string;
+    readonly massFraction: number;
+  }[];
+}
+
+export interface LedgerWaterStreamsInput {
+  readonly intakeKlYr: number;
+  readonly makeupKlYr: number;
+  readonly evaporationKlYr: number;
+  readonly dischargeKlYr: number;
+  readonly closedLoopRecirculationKlYr?: number;
+}
+
+export interface LedgerEnergyStreamsInput {
+  readonly powerInMw: number;
+  readonly powerOutMw: number;
+  readonly powerLossMw: number;
+  readonly hotTempK?: number;
+  readonly coldTempK?: number;
+}
+
+export interface LedgerCircularityInput {
+  readonly virginInputTonnes: number;
+  readonly recycledInputTonnes: number;
+  readonly recoveredOutputTonnes: number;
+  readonly landfillOutputTonnes: number;
+}
+
+export interface LedgerAssetInput {
+  readonly assetId: string;
+  readonly name: string;
+  readonly region: string;
+  readonly materials: readonly LedgerMaterialInput[];
+  readonly waterStreams: LedgerWaterStreamsInput;
+  readonly energyStreams: LedgerEnergyStreamsInput;
+  readonly circularity?: LedgerCircularityInput;
+}
+
+export interface ConservationLedgerRequest {
+  readonly assets: readonly LedgerAssetInput[];
+}
+
+export interface ConservationViolation {
+  readonly assetId: string;
+  readonly law:
+    | "STOICHIOMETRY_CLOSURE"
+    | "WATER_MASS_BALANCE"
+    | "FIRST_LAW_ENERGY"
+    | "SECOND_LAW_CARNOT"
+    | "CIRCULARITY_MASS_BALANCE";
+  readonly theoremId: string;
+  readonly residualRational: readonly [string, string];
+  readonly residualApprox: number;
+  readonly detail: string;
+}
+
+export interface LedgerAssetVerification {
+  readonly assetId: string;
+  readonly name: string;
+  readonly region: string;
+  readonly conservationStatus: "PROVED" | "VIOLATED";
+  readonly stoichiometryProved: boolean;
+  readonly waterBalanceProved: boolean;
+  readonly zeroWaterCoolingProved: boolean;
+  readonly firstLawEnergyProved: boolean;
+  readonly carnotSecondLawProved: boolean;
+  readonly circularityProved: boolean;
+  readonly massTonnes: number;
+  readonly embodiedCo2eTonnesInterval: SerializedQInterval;
+  readonly violations: readonly ConservationViolation[];
+}
+
+export interface ConservationLedgerResponse {
+  readonly evaluatedAt: string;
+  readonly mode: "reference" | "evaluated";
+  readonly conservationStatus: "PROVED" | "VIOLATED";
+  readonly assetCount: number;
+  readonly violations: readonly ConservationViolation[];
+  readonly totals: {
+    readonly tonnesCu: number;
+    readonly tonnesSteel: number;
+    readonly tonnesAl: number;
+    readonly tonnesConcrete: number;
+    readonly totalMassTonnes: number;
+    readonly totalPowerInMw: number;
+    readonly totalPowerOutMw: number;
+    readonly totalLossMw: number;
+    readonly waterIntakeKl: number;
+    readonly waterMakeupKl: number;
+    readonly waterDischargeKl: number;
+    readonly zeroWaterCoolingAssets: number;
+    readonly embodiedCo2eTonnes: number;
+    readonly embodiedCo2eTonnesInterval: SerializedQInterval;
+  };
+  readonly perAsset: readonly LedgerAssetVerification[];
+  readonly theoremIds: readonly string[];
+  readonly attribution: string;
+}
+
+export type FluxDomain = "electrons" | "heat" | "fluid" | "molecules" | "photons";
+
+export interface FluxOverlaySpec {
+  readonly id: string;
+  readonly domain: FluxDomain;
+  /** 3D path coordinates [[lonDeg, latDeg, elevM], ...] (supports negative elevM down to -10,000 m and deeper). */
+  readonly positions: readonly (readonly [number, number, number])[];
+  readonly altitudeMode?: "absolute" | "relativeToGround";
+  readonly radiusM?: number;
+  readonly magnitude?: number;
+  readonly unit?: string;
+  readonly flowSpeed?: number;
+  readonly color?: string;
+  readonly opacity?: number;
+  readonly visible?: boolean;
+  readonly pickable?: boolean;
+  readonly visibleFrom?: string;
+  readonly visibleUntil?: string;
+  readonly properties?: Readonly<Record<string, unknown>>;
+}
+
+export type SatVolumeStatus = "proved" | "clash" | "corridor" | "hold-point";
+
+export interface SatVolumeSpec {
+  readonly id: string;
+  readonly centerLon: number;
+  readonly centerLat: number;
+  readonly centerElevM: number;
+  /** Oriented box half-extents [hxEastM, hyNorthM, hzUpM] in meters. */
+  readonly halfExtentsM: readonly [number, number, number];
+  readonly headingDeg?: number;
+  readonly status?: SatVolumeStatus;
+  readonly xray?: boolean;
+  readonly opacity?: number;
+  readonly wireframe?: boolean;
+  readonly visible?: boolean;
+  readonly pickable?: boolean;
+  readonly visibleFrom?: string;
+  readonly visibleUntil?: string;
+  readonly label?: string;
+  readonly properties?: Readonly<Record<string, unknown>>;
+}
+
+export interface Sat3dClashResult {
+  readonly clashed: boolean;
+  readonly spatialSeparated: boolean;
+  readonly temporalDisjoint: boolean;
+  readonly separatingAxis: "x" | "y" | "z" | "obb" | "time" | null;
+  readonly minimumSeparationM: number;
+  readonly penetrationDepthM: number;
+  readonly theoremId:
+    | "lean4:physics:geometry4d:sat_3d_separated_implies_disjoint"
+    | "lean4:physics:geometry4d:temporal_window_disjoint_no_clash";
+}
+
+export interface PhysicsInspectorOptions {
+  readonly section?: "proofs" | "standards" | "counterfactual" | "ledger";
+  readonly assetClass?: PhysicsAssetClass;
+  readonly lat?: number;
+  readonly lon?: number;
+  readonly elevM?: number;
+  readonly parameters?: CounterfactualParameters;
+}
+
 export interface DepthClipConfig {
   readonly minElevM?: number;
   readonly maxElevM?: number;
@@ -419,6 +859,8 @@ export interface PactGlobeConfig {
   readonly surfaceMeshes?: readonly SurfaceMeshSpec[];
   readonly curtainLayers?: readonly CurtainLayerSpec[];
   readonly tubularPaths?: readonly TubularPathSpec[];
+  readonly fluxOverlays?: readonly FluxOverlaySpec[];
+  readonly satVolumes?: readonly SatVolumeSpec[];
   readonly timeline4d?: Timeline4dConfig;
   readonly onFeatureSelect?: (event: FeatureSelectEvent) => void;
   readonly onFeatureHover?: (event: FeatureSelectEvent | null) => void;
@@ -446,6 +888,16 @@ export interface PactGlobeHandle {
   removeCurtainLayer(id: string): void;
   setTubularPaths(paths: readonly TubularPathSpec[]): void;
   removeTubularPath(id: string): void;
+  setFluxOverlays(overlays: readonly FluxOverlaySpec[]): void;
+  removeFluxOverlay(id: string): void;
+  setSatVolumes(volumes: readonly SatVolumeSpec[]): void;
+  removeSatVolume(id: string): void;
+  resolvePhysicsBoundary(req: PhysicsResolveRequest): Promise<PhysicsResolveResponse>;
+  verifyPhysicsCounterfactual(req: PhysicsCounterfactualRequest): Promise<PhysicsCounterfactualResponse>;
+  verifySeamProof(req: SeamProofRequest): Promise<SeamProofReceipt>;
+  fetchStandardsPhysicsBindings(query?: StandardsPhysicsQuery): Promise<StandardsPhysicsResponse>;
+  evaluateConservationLedger(req?: ConservationLedgerRequest): Promise<ConservationLedgerResponse>;
+  openPhysicsInspector(opts?: PhysicsInspectorOptions): void;
   setDepthClip(clip: DepthClipConfig | null): void;
   getDepthClip(): DepthClipConfig | null;
   sampleSubsurface(lat: number, lon: number): SubsurfaceSampleResult;

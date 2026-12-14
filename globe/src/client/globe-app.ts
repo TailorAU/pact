@@ -25,7 +25,12 @@ import {
   type LeanProofDomain,
   type LeanProofSuiteManifest,
   type LeanProofTheoremEntry,
+  type PactPhysicsTheoremEntry,
 } from "../slices/solar/lean-proofs-manifest.js";
+import {
+  buildPactPhysicsProofsSection,
+  createPhysicsProvenancePanel,
+} from "./physics-drawer.js";
 import {
   listEmbodimentProfiles,
   shouldSpacebarTriggerEstop,
@@ -985,19 +990,27 @@ function bootGlobeApp(): void {
   btnApplyDate.type = "button";
   datePopover.append(datePopHead, dateInput, dateStatus, btnApplyDate);
 
-  // 10. Universal Axioms Drawer
-  const axiomsDrawer = createTextElement("aside", "pg-surface pg-drawer-left");
+  // 10. Universal Axioms & First-Principles Physics Provenance Drawer (NO new top-bar tab)
+  const axiomsDrawer = createTextElement("aside", "pg-surface pg-drawer-left pg-axioms-drawer");
   axiomsDrawer.id = "hud-axioms-drawer";
   axiomsDrawer.dataset["hud"] = "universal-axioms-drawer";
-  axiomsDrawer.setAttribute("aria-label", "Universal Axioms");
+  axiomsDrawer.setAttribute("aria-label", "Universal Axioms & Physics Provenance");
   axiomsDrawer.hidden = true;
   const axiomsHead = createTextElement("div", "pg-drawer-head");
-  const axiomsTitle = createTextElement("h2", "pg-drawer-title", "Universal Axioms (Placeless)");
+  const axiomsTitle = createTextElement("h2", "pg-drawer-title", "Axioms & Physics Provenance");
   const btnCloseAxioms = createTextElement("button", "pg-btn pg-btn-compact", "Close");
   btnCloseAxioms.type = "button";
   axiomsHead.append(axiomsTitle, btnCloseAxioms);
-  const axiomsBody = createTextElement("div", "pg-drawer-body");
-  axiomsDrawer.append(axiomsHead, axiomsBody);
+  const axiomsScrollBody = createTextElement("div", "pg-drawer-body pg-axioms-scroll");
+  const physicsPanel = createPhysicsProvenancePanel({
+    getLocation: () => {
+      const cam = twinController?.getCameraView();
+      return cam && Number.isFinite(cam.lat) && Number.isFinite(cam.lon) ? { lat: cam.lat, lon: cam.lon } : null;
+    },
+  });
+  const axiomsBody = createTextElement("div", "pg-axioms-nodes-host");
+  axiomsScrollBody.append(physicsPanel.element, axiomsBody);
+  axiomsDrawer.append(axiomsHead, axiomsScrollBody);
 
   // 11. Entity Detail & NEM Energy Drawer
   const detailDrawer = createTextElement("aside", "pg-surface pg-drawer-left");
@@ -1812,8 +1825,12 @@ function bootGlobeApp(): void {
     section.id = "pg-lean-proofs-section";
     section.setAttribute("aria-label", "Machine-checked Lean 4 physics proofs");
 
+    if (manifest.pactPhysics) {
+      section.append(buildPactPhysicsProofsSection(manifest.pactPhysics));
+    }
+
     const headRow = createTextElement("div", "pg-proofs-head");
-    headRow.append(createTextElement("strong", "pg-proofs-heading", "First-Principles Physics Proofs"));
+    headRow.append(createTextElement("strong", "pg-proofs-heading", "PactSolarPhysics · Orbital & Causality Proofs"));
     const verifiedBadge = createTextElement("span", "pg-badge pg-badge-lean", formatLeanBadgeText(manifest));
     verifiedBadge.id = "pg-lean-verified-badge";
     headRow.append(verifiedBadge);
@@ -1948,10 +1965,17 @@ function bootGlobeApp(): void {
     detailBody.append(card);
 
     if (meta?.leanProofIds && meta.leanProofIds.length > 0) {
-      const byId = new Map(leanProofManifest.theorems.map((t) => [t.id, t]));
+      const byId = new Map<string, LeanProofTheoremEntry | PactPhysicsTheoremEntry>(
+        leanProofManifest.theorems.map((t) => [t.id, t]),
+      );
+      if (leanProofManifest.pactPhysics) {
+        for (const t of leanProofManifest.pactPhysics.theorems) {
+          byId.set(t.id, t);
+        }
+      }
       const linked = meta.leanProofIds
         .map((id) => byId.get(id))
-        .filter((item): item is LeanProofTheoremEntry => item !== undefined);
+        .filter((item): item is LeanProofTheoremEntry | PactPhysicsTheoremEntry => item !== undefined);
       if (linked.length > 0) {
         const proofCard = createTextElement("div", "pg-card pg-proof-linked-card");
         const proofHead = createTextElement("div", "pg-proofs-head");
@@ -4157,6 +4181,7 @@ function bootGlobeApp(): void {
     axiomsOpen = next;
     if (next) {
       ensureLeanProofsLoaded();
+      physicsPanel.hydrate();
       if (window.innerWidth < 1120 && teleopOpen) {
         setTeleopOpenState(false);
       }

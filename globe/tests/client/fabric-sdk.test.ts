@@ -403,5 +403,6 @@ test("Built ESM SDK bundle (dist/client/pact-globe-sdk.js & dist/sdk/index.js) e
   assert.equal(decodeTerrarium(128, 0, 0), 0);
 });
 
-// Ensure standalone subsurface 4D SDK test suite runs automatically under npm test & npm run test:client
+// Ensure standalone subsurface 4D & physics SDK test suites run automatically under npm test & npm run test:client
 import "./subsurface.test.js";
+import "./physics-sdk.test.js";

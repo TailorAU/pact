@@ -79,6 +79,7 @@ import type {
   CustomRasterLayerSpec,
   DepthClipConfig,
   FeatureSelectEvent,
+  FluxOverlaySpec,
   GeoJsonFeature,
   GeoJsonGeometry,
   GeoJsonOverlaySpec,
@@ -86,6 +87,7 @@ import type {
   Model3dSpec,
   Model3dStatePatch,
   PactGlobeCameraView,
+  SatVolumeSpec,
   SubsurfaceModeConfig,
   SubsurfaceModeState,
   SubsurfaceSampleResult,
@@ -174,6 +176,14 @@ import {
   type ParsedSurfaceMeshData,
   type TubularPathBuffers,
 } from "./subsurface-math.js";
+import {
+  buildFluxOverlayBuffers,
+  buildSatVolumeBuffers,
+  pickFluxOverlayRay,
+  pickSatVolumeRay,
+  type FluxOverlayBuffers,
+  type SatVolumeBuffers,
+} from "./physics-visuals.js";
 import { TerrainDemSampler } from "./terrain-dem.js";
 import {
   BLACK_MARBLE_MAX_ZOOM,
@@ -1491,6 +1501,8 @@ export interface DigitalTwinFabricStats {
   readonly surfaceMeshCount: number;
   readonly curtainLayerCount: number;
   readonly tubularPathCount: number;
+  readonly fluxOverlayCount: number;
+  readonly satVolumeCount: number;
   readonly subsurfaceEnabled: boolean;
 }
 
@@ -1571,6 +1583,10 @@ export interface DigitalTwinController {
   removeCurtainLayer(id: string): void;
   setTubularPaths(paths: readonly TubularPathSpec[]): void;
   removeTubularPath(id: string): void;
+  setFluxOverlays(overlays: readonly FluxOverlaySpec[]): void;
+  removeFluxOverlay(id: string): void;
+  setSatVolumes(volumes: readonly SatVolumeSpec[]): void;
+  removeSatVolume(id: string): void;
   setDepthClip(clip: DepthClipConfig | null): void;
   getDepthClip(): DepthClipConfig | null;
   sampleSubsurface(lat: number, lon: number): SubsurfaceSampleResult;
@@ -3530,6 +3546,143 @@ void main() {
   fragColor = uColor;
 }`;
 
+const PHYSICS_FLUX_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aElevM;
+layout(location = 4) in float aArcCycle;
+uniform mat4 uViewProj;
+uniform mat4 uModelRtc;
+uniform mat3 uNormalMat;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec4 vColor;
+out float vElevM;
+out float vArcCycle;
+void main() {
+  vec4 posRtc = uModelRtc * vec4(aPos, 1.0);
+  gl_Position = uViewProj * posRtc;
+  vWorldPosRtc = posRtc.xyz;
+  vWorldNormal = normalize(uNormalMat * aNormal);
+  vColor = aColor;
+  vElevM = aElevM;
+  vArcCycle = aArcCycle;
+}`;
+
+const PHYSICS_FLUX_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec4 vColor;
+in float vElevM;
+in float vArcCycle;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uFlowSpeed;
+uniform float uPulseFreq;
+uniform float uPulseSharpness;
+uniform vec4 uPulseAccent;
+uniform float uOpacity;
+uniform int uDepthClipEnabled;
+uniform float uDepthClipMin;
+uniform float uDepthClipMax;
+out vec4 fragColor;
+void main() {
+  if (uDepthClipEnabled == 1 && (vElevM < uDepthClipMin || vElevM > uDepthClipMax)) {
+    discard;
+  }
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) {
+    n = -n;
+  }
+  vec3 v = normalize(-vWorldPosRtc);
+  float phase = fract(vArcCycle * uPulseFreq - uTime * uFlowSpeed);
+  float head = smoothstep(0.62, 0.95, phase) * smoothstep(1.0, 0.95, phase);
+  float tail = pow(max(0.0001, phase), uPulseSharpness) * (1.0 - smoothstep(0.95, 1.0, phase));
+  float pulse = clamp(head * 1.15 + tail * 0.95, 0.0, 1.35);
+
+  float ndotv = abs(dot(n, v));
+  float fresnel = pow(1.0 - ndotv, 2.0);
+  vec3 keyDir = normalize(uSunDir * 0.35 + v * 0.65);
+  float shade = 0.45 + 0.55 * max(0.0, dot(n, keyDir));
+
+  vec3 baseRgb = vColor.rgb * shade;
+  vec3 pulseRgb = mix(vColor.rgb * 1.35, uPulseAccent.rgb, clamp(pulse * 0.82, 0.0, 1.0));
+  vec3 finalRgb = mix(baseRgb, pulseRgb, clamp(pulse * 0.78 + fresnel * 0.25, 0.0, 1.0)) + uPulseAccent.rgb * (pulse * 0.32 + fresnel * 0.14);
+  float alpha = clamp(vColor.a * uOpacity * (0.64 + 0.36 * pulse + fresnel * 0.16), 0.0, 1.0);
+  if (alpha <= 0.002) discard;
+  fragColor = vec4(finalRgb, alpha);
+}`;
+
+const PHYSICS_SAT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aElevM;
+uniform mat4 uViewProj;
+uniform mat4 uModelRtc;
+uniform mat3 uNormalMat;
+out vec3 vWorldNormal;
+out vec3 vWorldPosRtc;
+out vec4 vColor;
+out float vElevM;
+void main() {
+  vec4 posRtc = uModelRtc * vec4(aPos, 1.0);
+  gl_Position = uViewProj * posRtc;
+  vWorldPosRtc = posRtc.xyz;
+  vWorldNormal = normalize(uNormalMat * aNormal);
+  vColor = aColor;
+  vElevM = aElevM;
+}`;
+
+const PHYSICS_SAT_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldNormal;
+in vec3 vWorldPosRtc;
+in vec4 vColor;
+in float vElevM;
+uniform vec3 uSunDir;
+uniform float uOpacity;
+uniform float uTime;
+uniform int uXray;
+uniform int uIsClash;
+uniform int uIsWireframe;
+uniform vec4 uWireframeColor;
+uniform int uDepthClipEnabled;
+uniform float uDepthClipMin;
+uniform float uDepthClipMax;
+out vec4 fragColor;
+void main() {
+  if (uDepthClipEnabled == 1 && (vElevM < uDepthClipMin || vElevM > uDepthClipMax)) {
+    discard;
+  }
+  float clashPulse = uIsClash == 1 ? (0.78 + 0.22 * sin(uTime * 5.0)) : 1.0;
+  if (uIsWireframe == 1) {
+    float wa = clamp(uWireframeColor.a * uOpacity * clashPulse, 0.0, 1.0);
+    if (wa <= 0.002) discard;
+    fragColor = vec4(uWireframeColor.rgb * (0.95 + 0.2 * clashPulse), wa);
+    return;
+  }
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) {
+    n = -n;
+  }
+  vec3 v = normalize(-vWorldPosRtc);
+  float ndotv = abs(dot(n, v));
+  float fresnel = pow(1.0 - ndotv, 1.7);
+  vec3 keyDir = normalize(uSunDir * 0.4 + v * 0.6);
+  float shade = 0.52 + 0.48 * max(0.0, dot(n, keyDir));
+  float xrayScan = uXray == 1 ? (0.90 + 0.10 * sin(vElevM * 0.45 - uTime * 2.2)) : 1.0;
+  vec3 lit = vColor.rgb * shade * xrayScan + vColor.rgb * (fresnel * 0.62) + vec3(fresnel * 0.14);
+  float baseAlpha = uXray == 1 ? (uOpacity * (0.45 + 0.55 * fresnel)) : uOpacity;
+  float alpha = clamp(vColor.a * baseAlpha * clashPulse, 0.0, 1.0);
+  if (alpha <= 0.002) discard;
+  fragColor = vec4(lit, alpha);
+}`;
+
 // --- Geometry Builders ---
 
 function buildUvSphereGeometry(latSegs: number, lonSegs: number): { readonly verts: Float32Array; readonly indices: Uint16Array } {
@@ -3905,9 +4058,23 @@ export function createDigitalTwinRenderer(
     gpuMesh: GpuTubularMesh | null;
   }
 
+  interface MountedFluxEntry {
+    spec: FluxOverlaySpec;
+    buffers: FluxOverlayBuffers | null;
+    gpuMesh: GpuTubularMesh | null;
+  }
+
+  interface MountedSatVolumeEntry {
+    spec: SatVolumeSpec;
+    buffers: SatVolumeBuffers | null;
+    gpuMesh: GpuSubsurfaceMesh | null;
+  }
+
   const surfaceMeshes = new Map<string, MountedSurfaceMeshEntry>();
   const curtainLayers = new Map<string, MountedCurtainEntry>();
   const tubularPaths = new Map<string, MountedTubularEntry>();
+  const fluxOverlays = new Map<string, MountedFluxEntry>();
+  const satVolumes = new Map<string, MountedSatVolumeEntry>();
 
   function disposeGpuSubsurfaceMesh(m: GpuSubsurfaceMesh | null): void {
     if (!m || !gl) return;
@@ -4039,6 +4206,76 @@ export function createDigitalTwinRenderer(
     return { vao, vbo, ibo, indexCount: buffers.triangleIndices.length };
   }
 
+  function uploadFluxToGpu(buffers: FluxOverlayBuffers | null): GpuTubularMesh | null {
+    if (!buffers || !gl || gl.isContextLost()) return null;
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    const ibo = gl.createBuffer();
+    if (!vao || !vbo || !ibo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (ibo) gl.deleteBuffer(ibo);
+      return null;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buffers.vertexData, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 48, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 48, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 48, 40);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, 48, 44);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.triangleIndices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, vbo, ibo, indexCount: buffers.triangleIndices.length };
+  }
+
+  function uploadSatVolumeToGpu(buffers: SatVolumeBuffers | null): GpuSubsurfaceMesh | null {
+    if (!buffers || !gl || gl.isContextLost()) return null;
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    const triIbo = gl.createBuffer();
+    const wireIbo = gl.createBuffer();
+    if (!vao || !vbo || !triIbo || !wireIbo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      if (triIbo) gl.deleteBuffer(triIbo);
+      if (wireIbo) gl.deleteBuffer(wireIbo);
+      return null;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buffers.vertexData, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 44, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 44, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 44, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 44, 40);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.triangleIndices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, buffers.wireframeIndices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    return {
+      vao,
+      vbo,
+      triIbo,
+      wireIbo,
+      triIndexCount: buffers.triangleIndices.length,
+      wireIndexCount: buffers.wireframeIndices.length,
+    };
+  }
+
   function rebuildAllSubsurfaceGeometry(): void {
     const earthR = getBodyPhysicalRadiusKm("earth");
     for (const entry of surfaceMeshes.values()) {
@@ -4061,6 +4298,21 @@ export function createDigitalTwinRenderer(
         earthR,
       );
       entry.gpuMesh = uploadTubularToGpu(entry.buffers);
+    }
+    for (const entry of fluxOverlays.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+      entry.buffers = buildFluxOverlayBuffers(
+        entry.spec,
+        subsurfaceMode,
+        (lat, lon) => demSampler.sampleElevationM(lat, lon),
+        earthR,
+      );
+      entry.gpuMesh = uploadFluxToGpu(entry.buffers);
+    }
+    for (const entry of satVolumes.values()) {
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+      entry.buffers = buildSatVolumeBuffers(entry.spec, subsurfaceMode, earthR);
+      entry.gpuMesh = uploadSatVolumeToGpu(entry.buffers);
     }
   }
 
@@ -4273,6 +4525,8 @@ export function createDigitalTwinRenderer(
     subsurfaceMeshProg: WebGLProgram;
     subsurfaceCurtainProg: WebGLProgram;
     subsurfaceLineProg: WebGLProgram;
+    physicsFluxProg: WebGLProgram;
+    physicsSatProg: WebGLProgram;
     atmoProg: WebGLProgram;
     cloudProg: WebGLProgram;
     ringProg: WebGLProgram;
@@ -4345,6 +4599,14 @@ export function createDigitalTwinRenderer(
       disposeGpuTubularMesh(entry.gpuMesh);
       entry.gpuMesh = null;
     }
+    for (const entry of fluxOverlays.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+      entry.gpuMesh = null;
+    }
+    for (const entry of satVolumes.values()) {
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+      entry.gpuMesh = null;
+    }
     if (!gpu || !gl) {
       gpu = null;
       return;
@@ -4368,6 +4630,8 @@ export function createDigitalTwinRenderer(
       gpu.subsurfaceMeshProg,
       gpu.subsurfaceCurtainProg,
       gpu.subsurfaceLineProg,
+      gpu.physicsFluxProg,
+      gpu.physicsSatProg,
       gpu.atmoProg,
       gpu.cloudProg,
       gpu.ringProg,
@@ -4437,6 +4701,8 @@ export function createDigitalTwinRenderer(
     const subsurfaceMeshProg = linkProgram(gl, SUBSURFACE_MESH_VS, SUBSURFACE_MESH_FS);
     const subsurfaceCurtainProg = linkProgram(gl, SUBSURFACE_CURTAIN_VS, SUBSURFACE_CURTAIN_FS);
     const subsurfaceLineProg = linkProgram(gl, SUBSURFACE_LINE_VS, SUBSURFACE_LINE_FS);
+    const physicsFluxProg = linkProgram(gl, PHYSICS_FLUX_VS, PHYSICS_FLUX_FS);
+    const physicsSatProg = linkProgram(gl, PHYSICS_SAT_VS, PHYSICS_SAT_FS);
     const atmoProg = linkProgram(gl, ATMO_VS, ATMO_FS);
     const cloudProg = linkProgram(gl, CLOUD_VS, CLOUD_FS);
     const ringProg = linkProgram(gl, RING_VS, RING_FS);
@@ -4457,6 +4723,8 @@ export function createDigitalTwinRenderer(
       !subsurfaceMeshProg ||
       !subsurfaceCurtainProg ||
       !subsurfaceLineProg ||
+      !physicsFluxProg ||
+      !physicsSatProg ||
       !atmoProg ||
       !cloudProg ||
       !ringProg ||
@@ -4686,6 +4954,8 @@ export function createDigitalTwinRenderer(
       subsurfaceMeshProg,
       subsurfaceCurtainProg,
       subsurfaceLineProg,
+      physicsFluxProg,
+      physicsSatProg,
       atmoProg,
       cloudProg,
       ringProg,
@@ -4754,6 +5024,12 @@ export function createDigitalTwinRenderer(
     for (const entry of tubularPaths.values()) {
       entry.gpuMesh = null;
     }
+    for (const entry of fluxOverlays.values()) {
+      entry.gpuMesh = null;
+    }
+    for (const entry of satVolumes.values()) {
+      entry.gpuMesh = null;
+    }
     gpu = null;
     callbacks.onContextLost?.();
   };
@@ -4780,6 +5056,16 @@ export function createDigitalTwinRenderer(
     for (const entry of tubularPaths.values()) {
       if (entry.buffers) {
         entry.gpuMesh = uploadTubularToGpu(entry.buffers);
+      }
+    }
+    for (const entry of fluxOverlays.values()) {
+      if (entry.buffers) {
+        entry.gpuMesh = uploadFluxToGpu(entry.buffers);
+      }
+    }
+    for (const entry of satVolumes.values()) {
+      if (entry.buffers) {
+        entry.gpuMesh = uploadSatVolumeToGpu(entry.buffers);
       }
     }
     callbacks.onContextRestored?.();
@@ -4984,7 +5270,13 @@ export function createDigitalTwinRenderer(
     sunDir: Vec3d,
     frame: TwinCameraFrame,
   ): void {
-    if (surfaceMeshes.size === 0 && curtainLayers.size === 0 && tubularPaths.size === 0) {
+    if (
+      surfaceMeshes.size === 0 &&
+      curtainLayers.size === 0 &&
+      tubularPaths.size === 0 &&
+      fluxOverlays.size === 0 &&
+      satVolumes.size === 0
+    ) {
       return;
     }
 
@@ -5125,6 +5417,103 @@ export function createDigitalTwinRenderer(
 
           g.bindVertexArray(entry.gpuMesh.vao);
           g.drawElements(g.TRIANGLES, entry.gpuMesh.indexCount, g.UNSIGNED_INT, 0);
+        }
+      }
+
+      // 4. Animated Physical Flux Overlays (electrons, heat, fluid, molecules, photons)
+      if (fluxOverlays.size > 0 && translucentPass) {
+        g.useProgram(res.physicsFluxProg);
+        g.uniformMatrix4fv(g.getUniformLocation(res.physicsFluxProg, "uViewProj"), false, vp);
+        g.uniformMatrix3fv(g.getUniformLocation(res.physicsFluxProg, "uNormalMat"), false, normalMat);
+        g.uniform3f(g.getUniformLocation(res.physicsFluxProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+        g.uniform1f(g.getUniformLocation(res.physicsFluxProg, "uTime"), pulsePhase);
+        applyDepthClipUniforms(g, res.physicsFluxProg);
+
+        const uModelRtcLoc = g.getUniformLocation(res.physicsFluxProg, "uModelRtc");
+        const uFlowSpeedLoc = g.getUniformLocation(res.physicsFluxProg, "uFlowSpeed");
+        const uPulseFreqLoc = g.getUniformLocation(res.physicsFluxProg, "uPulseFreq");
+        const uPulseSharpLoc = g.getUniformLocation(res.physicsFluxProg, "uPulseSharpness");
+        const uPulseAccentLoc = g.getUniformLocation(res.physicsFluxProg, "uPulseAccent");
+        const uOpacityLoc = g.getUniformLocation(res.physicsFluxProg, "uOpacity");
+
+        for (const entry of fluxOverlays.values()) {
+          if (entry.spec.visible === false || !entry.buffers || !entry.gpuMesh) continue;
+          if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+          const opacity = Math.max(0, Math.min(1, entry.spec.opacity ?? 0.94));
+          if (opacity <= 0.002) continue;
+
+          const modelRtc = buildSubsurfaceModelRtcMatrix(entry.buffers.anchorLocalKm, bodyPosKm, basis, frame.eyeKm);
+          const acc = entry.buffers.pulseAccentRgba;
+          g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+          g.uniform1f(uFlowSpeedLoc, entry.buffers.pulseSpeed);
+          g.uniform1f(uPulseFreqLoc, entry.buffers.pulseFrequency);
+          g.uniform1f(uPulseSharpLoc, entry.buffers.pulseSharpness);
+          g.uniform4f(uPulseAccentLoc, acc[0], acc[1], acc[2], acc[3]);
+          g.uniform1f(uOpacityLoc, opacity);
+
+          g.bindVertexArray(entry.gpuMesh.vao);
+          g.drawElements(g.TRIANGLES, entry.gpuMesh.indexCount, g.UNSIGNED_INT, 0);
+        }
+      }
+
+      // 5. 3D SAT Volumes & Underground Corridor X-Ray Boxes
+      if (satVolumes.size > 0 && translucentPass) {
+        g.useProgram(res.physicsSatProg);
+        g.uniformMatrix4fv(g.getUniformLocation(res.physicsSatProg, "uViewProj"), false, vp);
+        g.uniformMatrix3fv(g.getUniformLocation(res.physicsSatProg, "uNormalMat"), false, normalMat);
+        g.uniform3f(g.getUniformLocation(res.physicsSatProg, "uSunDir"), sunDir.x, sunDir.y, sunDir.z);
+        g.uniform1f(g.getUniformLocation(res.physicsSatProg, "uTime"), pulsePhase);
+        applyDepthClipUniforms(g, res.physicsSatProg);
+
+        const uModelRtcLoc = g.getUniformLocation(res.physicsSatProg, "uModelRtc");
+        const uOpacityLoc = g.getUniformLocation(res.physicsSatProg, "uOpacity");
+        const uXrayLoc = g.getUniformLocation(res.physicsSatProg, "uXray");
+        const uIsClashLoc = g.getUniformLocation(res.physicsSatProg, "uIsClash");
+        const uIsWireLoc = g.getUniformLocation(res.physicsSatProg, "uIsWireframe");
+        const uWireColLoc = g.getUniformLocation(res.physicsSatProg, "uWireframeColor");
+
+        for (const entry of satVolumes.values()) {
+          if (entry.spec.visible === false || !entry.buffers || !entry.gpuMesh) continue;
+          if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+          const isXray = entry.spec.xray === true;
+          const isClash = entry.buffers.status === "clash";
+          const opacity = Math.max(0, Math.min(1, entry.spec.opacity ?? (isXray ? 0.34 : 0.42)));
+          if (opacity <= 0.002) continue;
+
+          const modelRtc = buildSubsurfaceModelRtcMatrix(entry.buffers.anchorLocalKm, bodyPosKm, basis, frame.eyeKm);
+          g.uniformMatrix4fv(uModelRtcLoc, false, modelRtc);
+          g.uniform1f(uOpacityLoc, opacity);
+          g.uniform1i(uXrayLoc, isXray ? 1 : 0);
+          g.uniform1i(uIsClashLoc, isClash ? 1 : 0);
+          g.uniform1i(uIsWireLoc, 0);
+
+          g.bindVertexArray(entry.gpuMesh.vao);
+          g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.triIbo);
+          g.drawElements(g.TRIANGLES, entry.gpuMesh.triIndexCount, g.UNSIGNED_INT, 0);
+
+          if (entry.spec.wireframe !== false && entry.gpuMesh.wireIndexCount > 0) {
+            const w = entry.buffers.wireRgba;
+            g.uniform1i(uIsWireLoc, 1);
+            g.uniform1f(uOpacityLoc, Math.min(1, opacity + 0.55));
+            g.uniform4f(uWireColLoc, w[0], w[1], w[2], w[3]);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.wireIbo);
+            g.drawElements(g.LINES, entry.gpuMesh.wireIndexCount, g.UNSIGNED_INT, 0);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.triIbo);
+          }
+
+          // When X-Ray mode is explicitly requested, draw subtle through-terrain X-Ray edges so
+          // deep underground corridors remain legible even under opaque terrain surfaces.
+          if (isXray && entry.spec.wireframe !== false && entry.gpuMesh.wireIndexCount > 0) {
+            const w = entry.buffers.wireRgba;
+            g.depthFunc(g.GREATER);
+            g.uniform1i(uIsWireLoc, 1);
+            g.uniform1f(uOpacityLoc, Math.min(0.7, opacity + 0.25));
+            g.uniform4f(uWireColLoc, w[0], w[1], w[2], w[3] * 0.72);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.wireIbo);
+            g.drawElements(g.LINES, entry.gpuMesh.wireIndexCount, g.UNSIGNED_INT, 0);
+            g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, entry.gpuMesh.triIbo);
+            g.depthFunc(g.LEQUAL);
+          }
         }
       }
     };
@@ -7616,7 +8005,11 @@ export function createDigitalTwinRenderer(
             state.id === "earth" &&
             state.id === frame.focusBodyId &&
             distToEyeKm < visR * 25 &&
-            (surfaceMeshes.size > 0 || curtainLayers.size > 0 || tubularPaths.size > 0);
+            (surfaceMeshes.size > 0 ||
+              curtainLayers.size > 0 ||
+              tubularPaths.size > 0 ||
+              fluxOverlays.size > 0 ||
+              satVolumes.size > 0);
           const earthSubsurfaceActive = state.id === "earth" && subsurfaceMode.enabled;
           const surfaceTranslucent = earthSubsurfaceActive && subsurfaceMode.surfaceOpacity < 0.999;
 
@@ -8189,7 +8582,11 @@ export function createDigitalTwinRenderer(
   function pickSubsurfaceFeatureAtScreen(sx: number, sy: number): FeatureSelectEvent | null {
     if (
       latestFrame.focusBodyId !== "earth" ||
-      (surfaceMeshes.size === 0 && curtainLayers.size === 0 && tubularPaths.size === 0)
+      (surfaceMeshes.size === 0 &&
+        curtainLayers.size === 0 &&
+        tubularPaths.size === 0 &&
+        fluxOverlays.size === 0 &&
+        satVolumes.size === 0)
     ) {
       return null;
     }
@@ -8274,6 +8671,69 @@ export function createDigitalTwinRenderer(
           properties: {
             ...(entry.spec.properties ?? {}),
             ...(hit.value !== null && hit.value !== undefined ? { value: hit.value } : {}),
+          },
+          lngLat: [hit.lonDeg, hit.latDeg],
+          elevationM: hit.elevM,
+          elevM: hit.elevM,
+        };
+      }
+    }
+
+    // 4. Animated Physical Flux Overlays
+    for (const entry of fluxOverlays.values()) {
+      if (entry.spec.visible === false || entry.spec.pickable === false || !entry.buffers) continue;
+      if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+      const localRay = worldRayToAnchorLocalRay(
+        latestFrame.eyeKm,
+        rayDirWorld,
+        latestFrame.focusPosKm,
+        latestFrame.focusBasis,
+        entry.buffers.anchorLocalKm,
+      );
+      const hit = pickFluxOverlayRay(localRay.origin, localRay.dir, entry.buffers, minTubePickRadiusKm, depthClip);
+      if (hit && hit.tKm < bestT) {
+        bestT = hit.tKm;
+        bestEvent = {
+          layerId: entry.spec.id,
+          featureId: entry.spec.id,
+          kind: "flux-overlay",
+          properties: {
+            ...(entry.spec.properties ?? {}),
+            domain: entry.spec.domain,
+            ...(entry.spec.magnitude !== undefined ? { magnitude: entry.spec.magnitude } : {}),
+            ...(entry.spec.unit !== undefined ? { unit: entry.spec.unit } : {}),
+          },
+          lngLat: [hit.lonDeg, hit.latDeg],
+          elevationM: hit.elevM,
+          elevM: hit.elevM,
+          ...(hit.measuredDepthM !== undefined ? { measuredDepthM: hit.measuredDepthM } : {}),
+        };
+      }
+    }
+
+    // 5. 3D SAT Volumes & Underground Corridors
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    for (const entry of satVolumes.values()) {
+      if (entry.spec.visible === false || entry.spec.pickable === false || !entry.buffers) continue;
+      if (!isWithinTemporalWindow(simTimeMs, entry.spec.visibleFrom, entry.spec.visibleUntil)) continue;
+      const localRay = worldRayToAnchorLocalRay(
+        latestFrame.eyeKm,
+        rayDirWorld,
+        latestFrame.focusPosKm,
+        latestFrame.focusBasis,
+        entry.buffers.anchorLocalKm,
+      );
+      const hit = pickSatVolumeRay(localRay.origin, localRay.dir, entry.buffers, depthClip, earthR);
+      if (hit && hit.tKm < bestT) {
+        bestT = hit.tKm;
+        bestEvent = {
+          layerId: entry.spec.id,
+          featureId: entry.spec.id,
+          kind: "sat-volume",
+          properties: {
+            ...(entry.spec.properties ?? {}),
+            status: entry.buffers.status,
+            ...(entry.spec.label !== undefined ? { label: entry.spec.label } : {}),
           },
           lngLat: [hit.lonDeg, hit.latDeg],
           elevationM: hit.elevM,
@@ -8865,6 +9325,14 @@ export function createDigitalTwinRenderer(
       disposeGpuTubularMesh(entry.gpuMesh);
     }
     tubularPaths.clear();
+    for (const entry of fluxOverlays.values()) {
+      disposeGpuTubularMesh(entry.gpuMesh);
+    }
+    fluxOverlays.clear();
+    for (const entry of satVolumes.values()) {
+      disposeGpuSubsurfaceMesh(entry.gpuMesh);
+    }
+    satVolumes.clear();
     canvas.removeEventListener("contextmenu", onContextMenu);
     canvas.removeEventListener("pointerdown", onPointerDown);
     canvas.removeEventListener("pointermove", onPointerMove);
@@ -9299,6 +9767,69 @@ export function createDigitalTwinRenderer(
     if (!entry) return;
     disposeGpuTubularMesh(entry.gpuMesh);
     tubularPaths.delete(id);
+  }
+
+  function setFluxOverlays(overlays: readonly FluxOverlaySpec[]): void {
+    const nextIds = new Set<string>();
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    for (const ov of overlays) {
+      if (!ov || !ov.id) continue;
+      nextIds.add(ov.id);
+      const existing = fluxOverlays.get(ov.id);
+      if (existing) {
+        disposeGpuTubularMesh(existing.gpuMesh);
+      }
+      const buffers = buildFluxOverlayBuffers(
+        ov,
+        subsurfaceMode,
+        (lat, lon) => demSampler.sampleElevationM(lat, lon),
+        earthR,
+      );
+      const gpuMesh = uploadFluxToGpu(buffers);
+      fluxOverlays.set(ov.id, { spec: { ...ov }, buffers, gpuMesh });
+    }
+    for (const [id, entry] of [...fluxOverlays.entries()]) {
+      if (!nextIds.has(id)) {
+        disposeGpuTubularMesh(entry.gpuMesh);
+        fluxOverlays.delete(id);
+      }
+    }
+  }
+
+  function removeFluxOverlay(id: string): void {
+    const entry = fluxOverlays.get(id);
+    if (!entry) return;
+    disposeGpuTubularMesh(entry.gpuMesh);
+    fluxOverlays.delete(id);
+  }
+
+  function setSatVolumes(volumes: readonly SatVolumeSpec[]): void {
+    const nextIds = new Set<string>();
+    const earthR = getBodyPhysicalRadiusKm("earth");
+    for (const vol of volumes) {
+      if (!vol || !vol.id) continue;
+      nextIds.add(vol.id);
+      const existing = satVolumes.get(vol.id);
+      if (existing) {
+        disposeGpuSubsurfaceMesh(existing.gpuMesh);
+      }
+      const buffers = buildSatVolumeBuffers(vol, subsurfaceMode, earthR);
+      const gpuMesh = uploadSatVolumeToGpu(buffers);
+      satVolumes.set(vol.id, { spec: { ...vol }, buffers, gpuMesh });
+    }
+    for (const [id, entry] of [...satVolumes.entries()]) {
+      if (!nextIds.has(id)) {
+        disposeGpuSubsurfaceMesh(entry.gpuMesh);
+        satVolumes.delete(id);
+      }
+    }
+  }
+
+  function removeSatVolume(id: string): void {
+    const entry = satVolumes.get(id);
+    if (!entry) return;
+    disposeGpuSubsurfaceMesh(entry.gpuMesh);
+    satVolumes.delete(id);
   }
 
   function setDepthClip(clip: DepthClipConfig | null): void {
@@ -9776,6 +10307,10 @@ export function createDigitalTwinRenderer(
     removeCurtainLayer,
     setTubularPaths,
     removeTubularPath,
+    setFluxOverlays,
+    removeFluxOverlay,
+    setSatVolumes,
+    removeSatVolume,
     setDepthClip,
     getDepthClip,
     sampleSubsurface,
@@ -9802,6 +10337,8 @@ export function createDigitalTwinRenderer(
         surfaceMeshCount: surfaceMeshes.size,
         curtainLayerCount: curtainLayers.size,
         tubularPathCount: tubularPaths.size,
+        fluxOverlayCount: fluxOverlays.size,
+        satVolumeCount: satVolumes.size,
         subsurfaceEnabled: subsurfaceMode.enabled,
       };
     },

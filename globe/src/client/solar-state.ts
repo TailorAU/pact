@@ -846,6 +846,32 @@ export function formatLiveSunReadout(state: LiveSunState): string {
   return `${prefix} · Procedural Fallback`;
 }
 
+export const LIVE_SUN_HEMISPHERE_NOTICE =
+  "Earth-facing hemisphere (GOES-19) · Far side unobserved";
+
+export type LiveSunHemisphereSide = "earth-facing" | "limb" | "far-side";
+
+export function formatSunHemisphereViewLabel(
+  side: LiveSunHemisphereSide,
+  channel: LiveSunChannel,
+  subEarthLatDeg?: number,
+): string {
+  if (channel === "off") {
+    return "Procedural 360° photosphere (Live EUV off)";
+  }
+  const b0Suffix =
+    typeof subEarthLatDeg === "number" && Number.isFinite(subEarthLatDeg)
+      ? ` · B₀ ${subEarthLatDeg >= 0 ? "+" : ""}${subEarthLatDeg.toFixed(1)}°`
+      : "";
+  if (side === "earth-facing") {
+    return `Viewing: Earth-facing (GOES-19 live)${b0Suffix}`;
+  }
+  if (side === "limb") {
+    return `Viewing: Earth limb (GOES-19 horizon)${b0Suffix}`;
+  }
+  return `Viewing: Far side (unobserved by GOES-19)${b0Suffix}`;
+}
+
 export interface LiveSunCropRect {
   readonly sx: number;
   readonly sy: number;

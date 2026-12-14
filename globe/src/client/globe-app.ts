@@ -76,13 +76,16 @@ import {
   formatLiveSunReadout,
   formatLocalTimeHm,
   formatSpaceWeatherPill,
+  formatSunHemisphereViewLabel,
   formatUtcAndLocalClockTimestamp,
   formatUtcClockTimestamp,
   LIVE_SUN_CHANNEL_ORDER,
+  LIVE_SUN_HEMISPHERE_NOTICE,
   nextLiveSunChannel,
   resolveVisualParentId,
   SOLAR_TIME_WARP_PRESETS,
   type LiveSunChannel,
+  type LiveSunHemisphereSide,
   type LiveSunState,
   type SolarApiEnvelopeLike,
   type SolarSpaceWeatherSummaryLike,
@@ -327,6 +330,8 @@ function bootGlobeApp(): void {
   let solarInspectorMode: "body" | "weather" | "subsolar" | "deepsky" = "body";
   let trueScaleOn = false;
   let liveSunState: LiveSunState = createInitialLiveSunState("304");
+  let sunCameraHemisphere: LiveSunHemisphereSide = "earth-facing";
+  let sunSubEarthLatDeg: number | undefined = undefined;
   let deepSkyTargets: readonly DeepSkyTargetItem[] = FALLBACK_ROMAN_FIRST_LIGHT_TARGETS;
   let deepSkyVisible = true;
   let selectedDeepSkyId: string | null = null;
@@ -2359,8 +2364,10 @@ function bootGlobeApp(): void {
   let inspectorCoordsLine: HTMLElement | null = null;
   let inspectorLiveSunReadout: HTMLElement | null = null;
   let inspectorLiveSunFrames: HTMLElement | null = null;
+  let inspectorLiveSunHemisphereView: HTMLElement | null = null;
   let weatherLiveSunValue: HTMLElement | null = null;
   const inspectorLiveSunChips = new Map<LiveSunChannel, HTMLButtonElement>();
+  const inspectorSunHemisphereBtns = new Map<LiveSunHemisphereSide, HTMLButtonElement>();
 
   function syncLiveSunButtonUi(): void {
     const ch = liveSunState.channel;
@@ -2368,8 +2375,9 @@ function bootGlobeApp(): void {
     btnSunLive.dataset["sunChannel"] = ch;
     btnSunLive.setAttribute("aria-pressed", String(ch !== "off"));
     btnSunLive.classList.toggle("pg-btn-active", ch !== "off");
-    btnSunLive.title = formatLiveSunReadout(liveSunState);
+    btnSunLive.title = `${formatLiveSunReadout(liveSunState)} · ${LIVE_SUN_HEMISPHERE_NOTICE}`;
     document.body.dataset["sunChannel"] = ch;
+    document.body.dataset["sunHemisphere"] = sunCameraHemisphere;
 
     const readout = formatLiveSunReadout(liveSunState);
     if (inspectorLiveSunReadout) {
@@ -2385,10 +2393,22 @@ function bootGlobeApp(): void {
               ? "Connecting to NOAA SWPC..."
               : "Procedural fallback";
     }
+    if (inspectorLiveSunHemisphereView) {
+      inspectorLiveSunHemisphereView.textContent = formatSunHemisphereViewLabel(
+        sunCameraHemisphere,
+        ch,
+        sunSubEarthLatDeg,
+      );
+    }
     for (const [chipCh, chipBtn] of inspectorLiveSunChips.entries()) {
       const active = chipCh === ch;
       chipBtn.classList.toggle("pg-btn-active", active);
       chipBtn.setAttribute("aria-pressed", String(active));
+    }
+    for (const [side, sideBtn] of inspectorSunHemisphereBtns.entries()) {
+      const active = side === sunCameraHemisphere;
+      sideBtn.classList.toggle("pg-btn-active", active);
+      sideBtn.setAttribute("aria-pressed", String(active));
     }
     if (weatherLiveSunValue) {
       weatherLiveSunValue.textContent = readout;
@@ -2687,8 +2707,10 @@ function bootGlobeApp(): void {
     inspectorRenderedBodyId = body.id;
     inspectorLiveSunReadout = null;
     inspectorLiveSunFrames = null;
+    inspectorLiveSunHemisphereView = null;
     weatherLiveSunValue = null;
     inspectorLiveSunChips.clear();
+    inspectorSunHemisphereBtns.clear();
     clearSubsolarInspectorRefs();
     solarInspectorSwatch.style.background = meta?.color ?? "#38bdf8";
     solarInspectorTitle.textContent = body.name;
@@ -2769,6 +2791,15 @@ function bootGlobeApp(): void {
       );
       inspectorLiveSunReadout = readoutEl;
       inspectorLiveSunFrames = framesEl;
+      const noticeEl = createTextElement("div", "pg-meta-row", LIVE_SUN_HEMISPHERE_NOTICE);
+      noticeEl.id = "pg-sun-hemisphere-notice";
+      const hemisphereViewEl = createTextElement(
+        "div",
+        "pg-meta-row",
+        formatSunHemisphereViewLabel(sunCameraHemisphere, liveSunState.channel, sunSubEarthLatDeg),
+      );
+      hemisphereViewEl.id = "pg-sun-hemisphere-view";
+      inspectorLiveSunHemisphereView = hemisphereViewEl;
       const chipRow = createTextElement("div", "pg-chip-row");
       for (const ch of LIVE_SUN_CHANNEL_ORDER) {
         const label = ch === "off" ? "Off" : `${ch} Å`;
@@ -2791,7 +2822,29 @@ function bootGlobeApp(): void {
         inspectorLiveSunChips.set(ch, chip);
         chipRow.append(chip);
       }
-      liveSunCard.append(readoutEl, framesEl, chipRow);
+      const hemisphereRow = createTextElement("div", "pg-chip-row");
+      const hemisphereChoices: readonly { readonly side: LiveSunHemisphereSide; readonly label: string }[] = [
+        { side: "earth-facing", label: "Earth Side" },
+        { side: "limb", label: "Limb" },
+        { side: "far-side", label: "Far Side" },
+      ];
+      for (const choice of hemisphereChoices) {
+        const active = sunCameraHemisphere === choice.side;
+        const btn = createTextElement(
+          "button",
+          active ? "pg-btn pg-btn-compact pg-btn-active" : "pg-btn pg-btn-compact",
+          choice.label,
+        );
+        btn.type = "button";
+        btn.dataset["sunHemisphereBtn"] = choice.side;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.addEventListener("click", () => {
+          twinController?.flyToSunHemisphere(choice.side);
+        });
+        inspectorSunHemisphereBtns.set(choice.side, btn);
+        hemisphereRow.append(btn);
+      }
+      liveSunCard.append(readoutEl, framesEl, noticeEl, hemisphereViewEl, chipRow, hemisphereRow);
       solarInspectorBody.append(liveSunCard);
     }
 
@@ -3615,9 +3668,13 @@ function bootGlobeApp(): void {
         liveSunState.mode !== telemetry.liveSun.mode ||
         liveSunState.loadedFrames !== telemetry.liveSun.loadedFrames ||
         liveSunState.totalFrames !== telemetry.liveSun.totalFrames ||
-        liveSunState.currentFrameObservedAt !== telemetry.liveSun.currentFrameObservedAt
+        liveSunState.currentFrameObservedAt !== telemetry.liveSun.currentFrameObservedAt ||
+        sunCameraHemisphere !== telemetry.sunCameraHemisphere ||
+        sunSubEarthLatDeg !== telemetry.sunSubEarthLatDeg
       ) {
         liveSunState = telemetry.liveSun;
+        sunCameraHemisphere = telemetry.sunCameraHemisphere;
+        sunSubEarthLatDeg = telemetry.sunSubEarthLatDeg;
         syncLiveSunButtonUi();
       }
       btnSubsolar.setAttribute("aria-pressed", String(subsolarSpotlightOn));
@@ -3838,7 +3895,7 @@ function bootGlobeApp(): void {
 
   solarJumpSelect.addEventListener("change", () => {
     if (solarJumpSelect.value === "sun") {
-      twinController?.flyToBody("sun", { distanceKm: 696_340 * 4.5, lonDeg: 0, latDeg: 8, tiltRad: 0 });
+      twinController?.flyToSunHemisphere("earth-facing");
     } else if (solarJumpSelect.value) {
       twinController?.flyToBody(solarJumpSelect.value);
     }

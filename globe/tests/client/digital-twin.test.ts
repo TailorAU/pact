@@ -4,6 +4,7 @@ import {
   buildRtcViewProjectionMatrix,
   buildSatelliteOrbitalRingUnits,
   clampCameraDistanceKm,
+  classifySunCameraHemisphere,
   clipPolylineToNearPlaneRtc,
   computeAdaptiveBodyRadiusKm,
   computeBodyOrientationBasis,
@@ -11,6 +12,9 @@ import {
   computeGmstRad,
   computeHeliocentricOrbitFade,
   computeMarsRotationRad,
+  computeSolarHemisphereCameraLonLat,
+  computeSolarNorthPoleJ2000,
+  computeSolarObserverHemisphereBasis,
   computeSubsolarAtUtcMs,
   computeSubsolarDwellDensity,
   computeSubsolarPoint,
@@ -22,16 +26,20 @@ import {
   getDefaultFocusDistanceKm,
   getMinCameraDistanceKm,
   latLonToLocalUnit,
+  projectSolarNormalToObserverDiskUv,
   projectWorldKmToScreen,
   raycastFocusSphereLatLon,
   sampleSubsolarTrailSegment,
   sampleSubsolarYearSweep,
   slerpUnitVec3,
+  SOLAR_AXIAL_TILT_DEG,
   subdivideOrbitTrackUnitVectors,
   surfaceLatLonToWorldKm,
+  vec3Cross,
   vec3Dot,
   vec3Length,
   vec3Normalize,
+  vec3Scale,
   vec3Sub,
   type TwinCameraState,
 } from "../../src/client/digital-twin-math.js";
@@ -40,9 +48,11 @@ import {
   createInitialLiveSunState,
   formatLiveSunButtonLabel,
   formatLiveSunReadout,
+  formatSunHemisphereViewLabel,
   getLiveSunChannelId,
   isLiveSunChannel,
   LIVE_SUN_CHANNEL_ORDER,
+  LIVE_SUN_HEMISPHERE_NOTICE,
   nextLiveSunChannel,
 } from "../../src/client/solar-state.js";
 import {
@@ -600,4 +610,144 @@ test("LiveSunChannel state, cycling, readout formatting, and ±0.36 UV NOAA capt
   assert.ok(Math.abs(crop.sh - 921.6) < 0.1);
   assert.ok((crop.sy + crop.sh) / 1280 <= 0.87, "Crop bottom must stay strictly above NOAA v>=0.95 caption strip");
   assert.ok(crop.croppedDiskRadiusUv > 0.41 && crop.croppedDiskRadiusUv < 0.44);
+});
+
+test("Heliocentric Earth-locked GOES-19 solar projection: 7.25° pole, seasonal B0, zero far-side duplication, and STEREO-A extensibility", () => {
+  // 1. Sun's rotational pole has exact 7.25 deg Carrington inclination to J2000 ecliptic +Z
+  const pole = computeSolarNorthPoleJ2000();
+  assert.ok(Math.abs(vec3Length(pole) - 1) < 1e-12);
+  const tiltDeg = (Math.acos(Math.max(-1, Math.min(1, pole.z))) * 180) / Math.PI;
+  assert.ok(Math.abs(tiltDeg - SOLAR_AXIAL_TILT_DEG) < 1e-9, `Expected 7.25 deg tilt, got ${tiltDeg}`);
+
+  // Cross-verify against IAU J2000 equatorial RA=286.13 deg, Dec=+63.87 deg rotated to ecliptic (eps=23.43928 deg)
+  const deg2rad = Math.PI / 180;
+  const ra = 286.13 * deg2rad;
+  const dec = 63.87 * deg2rad;
+  const eps = 23.43928 * deg2rad;
+  const eqX = Math.cos(dec) * Math.cos(ra);
+  const eqY = Math.cos(dec) * Math.sin(ra);
+  const eqZ = Math.sin(dec);
+  const iauPoleEcl = {
+    x: eqX,
+    y: eqY * Math.cos(eps) + eqZ * Math.sin(eps),
+    z: -eqY * Math.sin(eps) + eqZ * Math.cos(eps),
+  };
+  const sepDeg = (Math.acos(Math.max(-1, Math.min(1, vec3Dot(pole, iauPoleEcl)))) * 180) / Math.PI;
+  assert.ok(sepDeg < 0.05, `Expected Carrington pole to match IAU J2000 pole within 0.05 deg, got ${sepDeg}`);
+
+  // 2. Seasonal sub-Earth heliographic latitude B0 over Earth's real Keplerian orbit
+  const basisForDate = (iso: string) => {
+    const snap = computeSolarSystemSnapshot(new Date(iso));
+    const earth = snap.find((b) => b.id === "earth")!;
+    return computeSolarObserverHemisphereBasis({
+      id: "goes-19",
+      label: "GOES-19 SUVI",
+      observerPosKm: { x: earth.xAu * AU_KM, y: earth.yAu * AU_KM, z: earth.zAu * AU_KM },
+    });
+  };
+  const sepBasis = basisForDate("2026-09-08T12:00:00Z");
+  const marBasis = basisForDate("2026-03-06T12:00:00Z");
+  const decBasis = basisForDate("2026-12-07T12:00:00Z");
+  assert.ok(sepBasis.subObserverLatDeg > 7.0 && sepBasis.subObserverLatDeg <= 7.26, `Expected early Sep B0 ~ +7.25, got ${sepBasis.subObserverLatDeg}`);
+  assert.ok(marBasis.subObserverLatDeg < -7.0 && marBasis.subObserverLatDeg >= -7.26, `Expected early Mar B0 ~ -7.25, got ${marBasis.subObserverLatDeg}`);
+  assert.ok(Math.abs(decBasis.subObserverLatDeg) < 0.6, `Expected early Dec B0 ~ 0, got ${decBasis.subObserverLatDeg}`);
+
+  // 3. Strict right-handed orthonormality: (right, north, dir)
+  for (const b of [sepBasis, marBasis, decBasis]) {
+    assert.ok(Math.abs(vec3Length(b.dir) - 1) < 1e-12);
+    assert.ok(Math.abs(vec3Length(b.right) - 1) < 1e-12);
+    assert.ok(Math.abs(vec3Length(b.north) - 1) < 1e-12);
+    assert.ok(Math.abs(vec3Dot(b.dir, b.right)) < 1e-12);
+    assert.ok(Math.abs(vec3Dot(b.dir, b.north)) < 1e-12);
+    assert.ok(Math.abs(vec3Dot(b.right, b.north)) < 1e-12);
+    const crossRN = vec3Cross(b.right, b.north);
+    assert.ok(vec3Dot(crossRN, b.dir) > 1 - 1e-12, "Expected right x north == +dir (right-handed sky basis)");
+  }
+
+  // 4. Orthographic GOES-19 UV projection: Earth-facing hemisphere maps accurately; far side is NEVER duplicated
+  const rUv = 0.424;
+  const subEarthUv = projectSolarNormalToObserverDiskUv(decBasis.dir, decBasis, rUv);
+  assert.equal(subEarthUv.visible, true);
+  assert.ok(Math.abs(subEarthUv.u - 0.5) < 1e-9);
+  assert.ok(Math.abs(subEarthUv.v - 0.5) < 1e-9);
+
+  // Solar North slightly inside Earth-facing hemisphere maps to top of SUVI image (v < 0.5)
+  const northPatch = vec3Normalize({
+    x: decBasis.dir.x * 0.5 + decBasis.north.x * 0.866,
+    y: decBasis.dir.y * 0.5 + decBasis.north.y * 0.866,
+    z: decBasis.dir.z * 0.5 + decBasis.north.z * 0.866,
+  });
+  const northUv = projectSolarNormalToObserverDiskUv(northPatch, decBasis, rUv);
+  assert.equal(northUv.visible, true);
+  assert.ok(Math.abs(northUv.u - 0.5) < 1e-6);
+  assert.ok(northUv.v < 0.2, `Expected Solar North near top (v < 0.2), got v=${northUv.v}`);
+
+  // Solar West (+right) maps to right half (u > 0.5); Solar East (-right) maps to left half (u < 0.5)
+  const westPatch = vec3Normalize({
+    x: decBasis.dir.x * 0.5 + decBasis.right.x * 0.866,
+    y: decBasis.dir.y * 0.5 + decBasis.right.y * 0.866,
+    z: decBasis.dir.z * 0.5 + decBasis.right.z * 0.866,
+  });
+  const eastPatch = vec3Normalize({
+    x: decBasis.dir.x * 0.5 - decBasis.right.x * 0.866,
+    y: decBasis.dir.y * 0.5 - decBasis.right.y * 0.866,
+    z: decBasis.dir.z * 0.5 - decBasis.right.z * 0.866,
+  });
+  assert.ok(projectSolarNormalToObserverDiskUv(westPatch, decBasis, rUv).u > 0.8);
+  assert.ok(projectSolarNormalToObserverDiskUv(eastPatch, decBasis, rUv).u < 0.2);
+
+  // Far side (exact limb dot=0, oblique far side dot<0, anti-Earth dot=-1): strictly visible === false
+  const exactLimb = decBasis.right;
+  const obliqueFar = vec3Normalize({
+    x: -decBasis.dir.x * 0.35 + decBasis.right.x * 0.936,
+    y: -decBasis.dir.y * 0.35 + decBasis.right.y * 0.936,
+    z: -decBasis.dir.z * 0.35 + decBasis.right.z * 0.936,
+  });
+  const antiEarth = vec3Scale(decBasis.dir, -1);
+  assert.equal(projectSolarNormalToObserverDiskUv(exactLimb, decBasis, rUv).visible, false);
+  assert.equal(projectSolarNormalToObserverDiskUv(obliqueFar, decBasis, rUv).visible, false);
+  assert.equal(projectSolarNormalToObserverDiskUv(antiEarth, decBasis, rUv).visible, false);
+
+  // 5. Camera hemisphere helpers & classification for Earth-facing, Limb, and Far-side viewpoints
+  const sunOrigin = { x: 0, y: 0, z: 0 };
+  for (const expectedSide of ["earth-facing", "limb", "far-side"] as const) {
+    const camLonLat = computeSolarHemisphereCameraLonLat(decBasis, expectedSide);
+    const camDir = latLonToLocalUnit(camLonLat.lonDeg, camLonLat.latDeg);
+    const camPos = vec3Scale(camDir, getBodyPhysicalRadiusKm("sun") * 4.5);
+    const classified = classifySunCameraHemisphere(camPos, sunOrigin, decBasis);
+    assert.equal(classified.side, expectedSide);
+  }
+
+  // 6. Extensibility: future spacecraft viewpoint (e.g. STEREO-A 55 deg ahead of Earth) & degenerate edge cases
+  const stereoPos = vec3Scale(latLonToLocalUnit(decBasis.observerEclipticLonDeg + 55, 0), AU_KM);
+  const stereoBasis = computeSolarObserverHemisphereBasis({
+    id: "stereo-a",
+    label: "STEREO-A EUVI",
+    observerPosKm: stereoPos,
+  });
+  assert.equal(stereoBasis.observerId, "stereo-a");
+  assert.ok(Math.abs(vec3Dot(stereoBasis.dir, decBasis.dir) - Math.cos(55 * deg2rad)) < 1e-4);
+
+  const zeroFallback = computeSolarObserverHemisphereBasis({
+    id: "custom",
+    label: "Degenerate",
+    observerPosKm: { x: 0, y: 0, z: 0 },
+  });
+  assert.ok(Math.abs(vec3Length(zeroFallback.dir) - 1) < 1e-12);
+  assert.ok(Math.abs(vec3Dot(zeroFallback.dir, zeroFallback.north)) < 1e-12);
+
+  const polarFallback = computeSolarObserverHemisphereBasis({
+    id: "custom",
+    label: "Polar Orbiter",
+    observerPosKm: vec3Scale(pole, AU_KM),
+  });
+  assert.ok(Math.abs(vec3Length(polarFallback.north) - 1) < 1e-12);
+  assert.ok(Math.abs(vec3Dot(polarFallback.dir, polarFallback.right)) < 1e-12);
+
+  // 7. Honest Sun inspector copy helpers
+  assert.equal(LIVE_SUN_HEMISPHERE_NOTICE, "Earth-facing hemisphere (GOES-19) · Far side unobserved");
+  assert.match(formatSunHemisphereViewLabel("earth-facing", "304", -0.9), /Earth-facing.*GOES-19.*-0\.9°/);
+  assert.match(formatSunHemisphereViewLabel("limb", "171", 7.2), /Earth limb.*\+7\.2°/);
+  assert.match(formatSunHemisphereViewLabel("far-side", "195"), /Far side.*unobserved/i);
+  assert.match(formatSunHemisphereViewLabel("far-side", "off"), /Procedural/);
 });

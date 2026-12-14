@@ -673,6 +673,115 @@ test("QLD routes and /api/globe/catalog enforce strict query validation, public 
     assert.equal(degAirJson.mode, "degraded");
     assert.equal(degAirJson.staleReason, "upstream_unavailable");
     assert.ok(degAirJson.attribution.includes("DESI"));
+
+    // 3. Catalog registers all 6 subsurface/site public-truth endpoints
+    const ids = new Set(catalog.feeds.map((f) => f.id));
+    for (const expectedId of [
+      "demTiles",
+      "demProfile",
+      "imageryMetadata",
+      "auGeology",
+      "auAquifers",
+      "auEnergy",
+    ]) {
+      assert.equal(ids.has(expectedId), true, `Catalog missing expected feed id '${expectedId}'`);
+    }
+    assert.equal(paths.has("/api/globe/dem/{z}/{x}/{y}.png"), true);
+    assert.equal(paths.has("/api/globe/dem/profile"), true);
+    assert.equal(paths.has("/api/globe/imagery/metadata"), true);
+    assert.equal(paths.has("/api/globe/au/geology"), true);
+    assert.equal(paths.has("/api/globe/au/aquifers"), true);
+    assert.equal(paths.has("/api/globe/au/energy"), true);
+
+    // 4. Fallback mode (PACT_LIVE_FEEDS=0 / no handlers) + strict A.1 400/405/413/415 validation on all new endpoints
+    const demTileFallback = await fetch(`${base}/api/globe/dem/10/947/593.png`);
+    assert.equal(demTileFallback.status, 200);
+    assert.equal(demTileFallback.headers.get("content-type"), "image/png");
+    assert.equal(demTileFallback.headers.get("cache-control"), "public, max-age=86400");
+    assert.equal(demTileFallback.headers.get("x-pact-feed-mode"), "fallback");
+    assert.equal(demTileFallback.headers.get("access-control-allow-origin"), "*");
+    const pngBytes = new Uint8Array(await demTileFallback.arrayBuffer());
+    assert.deepEqual([...pngBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+    for (const badDemPath of [
+      "/api/globe/dem/16/0/0.png",
+      "/api/globe/dem/2/4/0.png",
+      "/api/globe/dem/2/0/4.png",
+      "/api/globe/dem/-1/0/0.png",
+      "/api/globe/dem/not-a-tile",
+    ]) {
+      const bad = await fetch(`${base}${badDemPath}`);
+      assert.equal(bad.status, 400, `Expected 400 for ${badDemPath}`);
+      const errJson = (await bad.json()) as { errors: readonly { code: string; description: string }[] };
+      assert.ok(Array.isArray(errJson.errors) && errJson.errors.length === 1);
+      assert.equal(errJson.errors[0]?.code, "dem.invalid_tile");
+    }
+    assert.equal((await fetch(`${base}/api/globe/dem/10/947/593.png`, { method: "POST" })).status, 405);
+
+    const profFallback = await fetch(`${base}/api/globe/dem/profile?points=152.9,-27.5;153.1,-27.4&samples=8`);
+    assert.equal(profFallback.status, 200);
+    const profJson = (await profFallback.json()) as { mode: string; samples: readonly { elevationM: number }[]; summary: { sampleCount: number } };
+    assert.equal(profJson.mode, "fallback");
+    assert.equal(profJson.summary.sampleCount, 8);
+    assert.ok(profJson.samples.every((s) => s.elevationM === 0));
+
+    assert.equal((await fetch(`${base}/api/globe/dem/profile`)).status, 400);
+    assert.equal((await fetch(`${base}/api/globe/dem/profile?points=152.9,-27.5`)).status, 400);
+    assert.equal(
+      (
+        await fetch(`${base}/api/globe/dem/profile`, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: "bad",
+        })
+      ).status,
+      415,
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/globe/dem/profile`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "x".repeat(70 * 1024),
+        })
+      ).status,
+      413,
+    );
+    assert.equal((await fetch(`${base}/api/globe/dem/profile`, { method: "PUT" })).status, 405);
+
+    const metaFallback = await fetch(`${base}/api/globe/imagery/metadata?lat=-27.47&lon=153.02`);
+    assert.equal(metaFallback.status, 200);
+    const metaJson = (await metaFallback.json()) as { mode: string; captureDate: string | null; verified: boolean; provider: string };
+    assert.equal(metaJson.mode, "fallback");
+    assert.equal(metaJson.provider, "Esri World Imagery");
+    assert.equal(metaJson.captureDate, null);
+    assert.equal(metaJson.verified, false);
+    assert.equal((await fetch(`${base}/api/globe/imagery/metadata`)).status, 400);
+    assert.equal((await fetch(`${base}/api/globe/imagery/metadata?lat=95&lon=153`)).status, 400);
+
+    const geolFallback = await fetch(`${base}/api/globe/au/geology?format=mesh`);
+    assert.equal(geolFallback.status, 200);
+    const geolFallbackJson = (await geolFallback.json()) as { mode: string; format: string; count: number; meshes: readonly { vertices: readonly [number, number, number][] }[] };
+    assert.equal(geolFallbackJson.mode, "fallback");
+    assert.equal(geolFallbackJson.format, "mesh");
+    assert.equal(geolFallbackJson.count, 13);
+    assert.ok(geolFallbackJson.meshes.every((m) => m.vertices.every((v) => v[2] < 0)));
+    assert.equal((await fetch(`${base}/api/globe/au/geology?format=bad`)).status, 400);
+
+    const aqFallback = await fetch(`${base}/api/globe/au/aquifers?basin=GAB`);
+    assert.equal(aqFallback.status, 200);
+    const aqFallbackJson = (await aqFallback.json()) as { mode: string; count: number };
+    assert.equal(aqFallbackJson.mode, "fallback");
+    assert.equal(aqFallbackJson.count, 4);
+    assert.equal((await fetch(`${base}/api/globe/au/aquifers?bbox=invalid`)).status, 400);
+
+    const energyFallback = await fetch(`${base}/api/globe/au/energy?layer=pipelines`);
+    assert.equal(energyFallback.status, 200);
+    const energyFallbackJson = (await energyFallback.json()) as { mode: string; nem: unknown; pipelines: readonly { code: string }[] };
+    assert.equal(energyFallbackJson.mode, "fallback");
+    assert.equal(energyFallbackJson.nem, null);
+    assert.equal(energyFallbackJson.pipelines.length, 7);
+    assert.equal((await fetch(`${base}/api/globe/au/energy?layer=unknown`)).status, 400);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

@@ -1,14 +1,28 @@
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
 import {
+  buildAuAquifersResponse,
+  buildAuEnergyResponse,
+  buildAuGeologyResponse,
+  buildDemProfile,
+  buildEsriImageryIdentifyUrl,
+  buildEsriImageryQueryUrl,
+  buildFallbackImageryMetadata,
+  buildLiveImageryMetadata,
   collectMaritimeSocketWindow,
   createStaleGraceCache,
+  CURATED_AU_AQUIFERS,
+  CURATED_AU_GEOLOGY_BASINS,
   decodeMaritimeFramesSynchronously,
   extractBoundedPkzipCsv,
   invokeTelemetryAdapter,
+  isPngSignature,
   MAX_LIVE_SATELLITES,
   MAX_SPATIAL_QUERY_TIMEOUT_MS,
+  mergeLiveGaAquifersGeoJson,
+  mergeLiveGaGeologyGeoJson,
   parseCelesTrakOmmJson,
   parseEnergyDispatchNer393,
+  parseEsriImageryMetadataResponse,
   parseTleApiJson,
   propagateSatelliteWithTrack,
   quantizeSpatialCacheKey,
@@ -16,8 +30,21 @@ import {
   raceAviationUpstreams,
   readBoundedBytes,
   REFERENCE_GP_SATELLITES,
+  SEA_LEVEL_TERRARIUM_256_PNG,
   selectCuratedSatellites,
+  type AuAquifersQuery,
+  type AuAquifersResponse,
+  type AuEnergyQuery,
+  type AuEnergyResponse,
+  type AuGeologyQuery,
+  type AuGeologyResponse,
+  type DemProfileRequest,
+  type DemProfileResponse,
+  type DemTileResult,
   type GpOrbitalElements,
+  type ImageryMetadataCoords,
+  type ImageryMetadataResponse,
+  type LiveNemDispatchInput,
   type MaritimeRawFrame,
   type MaritimeSocketLike,
 } from "../slices/feeds/index.js";
@@ -76,9 +103,18 @@ const RADAR_TILE_TIMEOUT_MS = 2_500;
 const SOLAR_WEATHER_TIMEOUT_MS = 2_500;
 const QLD_TRANSIT_TIMEOUT_MS = 2_500;
 const QLD_FEED_TIMEOUT_MS = 6_000;
+const DEM_TILE_TIMEOUT_MS = 4_000;
+const IMAGERY_METADATA_TIMEOUT_MS = 4_000;
+const GA_SUBSURFACE_TIMEOUT_MS = 5_000;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_RADAR_TILE_BYTES = 256 * 1024;
+const MAX_DEM_TILE_BYTES = 1024 * 1024;
+const TERRARIUM_TILE_BASE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+const GA_GEOLOGY_PROVINCES_URL =
+  "https://services.ga.gov.au/gis/rest/services/GA_Geological_Provinces/MapServer/0/query?where=PROVINCE_TYPE%20LIKE%20%27%25Basin%25%27&outFields=PROVINCE_NAME,PROVINCE_TYPE,AGE,STATE&outSR=4326&maxAllowableOffset=0.05&resultRecordCount=60&f=geojson";
+const GA_GAB_AQUIFERS_URL =
+  "https://services.ga.gov.au/gis/rest/services/GAB_Hydrogeology/MapServer/0/query?where=1%3D1&outFields=*&outSR=4326&maxAllowableOffset=0.05&resultRecordCount=40&f=geojson";
 const MAX_AIRCRAFT_ITEMS = 250;
 const MAX_EARTH_EVENTS = 80;
 const MAX_EONET_ITEMS = 40;
@@ -842,6 +878,12 @@ export type LiveTelemetryHandlers = Record<
     (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>
   > & {
     readonly weatherTile: (upstreamUrl: string, signal?: AbortSignal) => Promise<Uint8Array | null>;
+    readonly demTile: (z: number, x: number, y: number, signal?: AbortSignal) => Promise<DemTileResult>;
+    readonly demProfile: (request: DemProfileRequest, signal?: AbortSignal) => Promise<DemProfileResponse>;
+    readonly imageryMetadata: (coords: ImageryMetadataCoords, signal?: AbortSignal) => Promise<ImageryMetadataResponse>;
+    readonly auGeology: (query: AuGeologyQuery, signal?: AbortSignal) => Promise<AuGeologyResponse>;
+    readonly auAquifers: (query: AuAquifersQuery, signal?: AbortSignal) => Promise<AuAquifersResponse>;
+    readonly auEnergy: (query: AuEnergyQuery, signal?: AbortSignal) => Promise<AuEnergyResponse>;
   };
 
 async function runQldWithClientAbort<T>(
@@ -889,6 +931,9 @@ export function createLiveTelemetryHandlers(
   const solarTimeoutMs = Math.min(timeoutMs, SOLAR_WEATHER_TIMEOUT_MS);
   const qldTransitTimeoutMs = Math.min(timeoutMs, QLD_TRANSIT_TIMEOUT_MS);
   const qldFeedTimeoutMs = Math.min(timeoutMs, QLD_FEED_TIMEOUT_MS);
+  const demTileTimeoutMs = Math.min(timeoutMs, DEM_TILE_TIMEOUT_MS);
+  const imageryMetaTimeoutMs = Math.min(timeoutMs, IMAGERY_METADATA_TIMEOUT_MS);
+  const gaSubsurfaceTimeoutMs = Math.min(timeoutMs, GA_SUBSURFACE_TIMEOUT_MS);
   const rawNow = options.now ?? (() => Date.now());
   const safeNowMs = (): number => {
     const value = rawNow();
@@ -937,6 +982,22 @@ export function createLiveTelemetryHandlers(
   );
   const qldPlanningCache = createStaleGraceCache(
     { namespace: "qld-planning", maxEntries: 4, maxBytes: 4 * 1024 * 1024, ttlMs: 3_600_000, staleGraceMs: 86_400_000 },
+    safeNowMs,
+  );
+  const demTileCache = createStaleGraceCache(
+    { namespace: "dem-tile", maxEntries: 512, maxBytes: 32 * 1024 * 1024, ttlMs: 86_400_000, staleGraceMs: 7 * 86_400_000 },
+    safeNowMs,
+  );
+  const imageryMetaCache = createStaleGraceCache(
+    { namespace: "imagery-meta", maxEntries: 512, maxBytes: 1 * 1024 * 1024, ttlMs: 3_600_000, staleGraceMs: 86_400_000 },
+    safeNowMs,
+  );
+  const auGeologyCache = createStaleGraceCache(
+    { namespace: "au-geology", maxEntries: 2, maxBytes: 4 * 1024 * 1024, ttlMs: 24 * 3_600_000, staleGraceMs: 7 * 24 * 3_600_000 },
+    safeNowMs,
+  );
+  const auAquifersCache = createStaleGraceCache(
+    { namespace: "au-aquifers", maxEntries: 2, maxBytes: 4 * 1024 * 1024, ttlMs: 24 * 3_600_000, staleGraceMs: 7 * 24 * 3_600_000 },
     safeNowMs,
   );
 
@@ -1479,6 +1540,278 @@ export function createLiveTelemetryHandlers(
         },
         items: [],
       }),
+    );
+
+  const runWithClientAbort = async <T>(
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>,
+    onAbort: () => T,
+  ): Promise<T> => {
+    if (!signal) {
+      return work();
+    }
+    if (signal.aborted) {
+      return onAbort();
+    }
+    let onAbortEvent: (() => void) | null = null;
+    const abortRace = new Promise<T>((resolve) => {
+      onAbortEvent = () => resolve(onAbort());
+      signal.addEventListener("abort", onAbortEvent, { once: true });
+    });
+    try {
+      return await Promise.race([work(), abortRace]);
+    } finally {
+      if (onAbortEvent) {
+        signal.removeEventListener("abort", onAbortEvent);
+      }
+    }
+  };
+
+  const handleDemTile = async (
+    z: number,
+    x: number,
+    y: number,
+    reqSignal?: AbortSignal,
+  ): Promise<DemTileResult> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const key = `${z}/${x}/${y}`;
+        const upstreamUrl = `${TERRARIUM_TILE_BASE_URL}/${z}/${x}/${y}.png`;
+        try {
+          const cached = await demTileCache.getOrLoad(key, async () => {
+            const sharedController = new AbortController();
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              upstreamUrl,
+              MAX_DEM_TILE_BYTES,
+              demTileTimeoutMs,
+              sharedController.signal,
+              { Accept: "image/png, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            if (!isPngSignature(bytes)) {
+              throw new Error("Upstream DEM tile payload is not a valid PNG");
+            }
+            return bytes;
+          });
+          return { bytes: cached.value, mode: "live" };
+        } catch {
+          return { bytes: SEA_LEVEL_TERRARIUM_256_PNG, mode: "fallback" };
+        }
+      },
+      () => ({ bytes: SEA_LEVEL_TERRARIUM_256_PNG, mode: "fallback" }),
+    );
+
+  const handleDemProfile = async (
+    request: DemProfileRequest,
+    reqSignal?: AbortSignal,
+  ): Promise<DemProfileResponse> =>
+    buildDemProfile(
+      request,
+      (z, x, y) => handleDemTile(z, x, y, reqSignal),
+      safeIsoTimestamp(safeNowMs()),
+    );
+
+  const handleImageryMetadata = async (
+    coords: ImageryMetadataCoords,
+    reqSignal?: AbortSignal,
+  ): Promise<ImageryMetadataResponse> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const cacheKey = quantizeSpatialCacheKey("imagery-meta", coords.lat, coords.lon, 0.01);
+        const jsonHeaders = { Accept: "application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT };
+        try {
+          const cached = await imageryMetaCache.getOrLoad(cacheKey, async () => {
+            const sharedController = new AbortController();
+            let parsed = null;
+            try {
+              const queryBytes = await fetchBoundedBuffer(
+                fetchImpl,
+                buildEsriImageryQueryUrl(coords.lat, coords.lon),
+                MAX_JSON_STREAM_BYTES,
+                imageryMetaTimeoutMs,
+                sharedController.signal,
+                jsonHeaders,
+              );
+              parsed = parseEsriImageryMetadataResponse(
+                JSON.parse(Buffer.from(queryBytes).toString("utf8")),
+              );
+            } catch {
+              // Fall through to MapServer/identify if primary layer-0 query fails or errors.
+              parsed = null;
+            }
+            if (!parsed || parsed.captureDate === null) {
+              try {
+                const identifyBytes = await fetchBoundedBuffer(
+                  fetchImpl,
+                  buildEsriImageryIdentifyUrl(coords.lat, coords.lon),
+                  MAX_JSON_STREAM_BYTES,
+                  imageryMetaTimeoutMs,
+                  sharedController.signal,
+                  jsonHeaders,
+                );
+                const identifyParsed = parseEsriImageryMetadataResponse(
+                  JSON.parse(Buffer.from(identifyBytes).toString("utf8")),
+                );
+                if (identifyParsed && (identifyParsed.captureDate !== null || !parsed)) {
+                  parsed = identifyParsed;
+                }
+              } catch {
+                // Keep primary query attributes if identify endpoint fails.
+              }
+            }
+            if (!parsed) {
+              throw new Error("Esri World Imagery metadata returned no matching features");
+            }
+            return { parsed, fetchedAtMs: safeNowMs() };
+          });
+          return buildLiveImageryMetadata(
+            coords.lat,
+            coords.lon,
+            cached.value.parsed,
+            safeIsoTimestamp(cached.value.fetchedAtMs),
+          );
+        } catch {
+          return buildFallbackImageryMetadata(coords.lat, coords.lon, safeIsoTimestamp(safeNowMs()));
+        }
+      },
+      () => buildFallbackImageryMetadata(coords.lat, coords.lon, safeIsoTimestamp(safeNowMs())),
+    );
+
+  const handleAuGeology = async (
+    query: AuGeologyQuery,
+    reqSignal?: AbortSignal,
+  ): Promise<AuGeologyResponse> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await auGeologyCache.getOrLoad("ga-geology-provinces", async () => {
+            const sharedController = new AbortController();
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              GA_GEOLOGY_PROVINCES_URL,
+              MAX_JSON_STREAM_BYTES,
+              gaSubsurfaceTimeoutMs,
+              sharedController.signal,
+              { Accept: "application/geo+json, application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+            const merged = mergeLiveGaGeologyGeoJson(parsed, CURATED_AU_GEOLOGY_BASINS);
+            if (!merged.enriched) {
+              throw new Error("Geoscience Australia provinces returned 0 valid features");
+            }
+            return { units: merged.units, fetchedAtMs: safeNowMs() };
+          });
+          return buildAuGeologyResponse(
+            cached.value.units,
+            query,
+            "live",
+            safeIsoTimestamp(cached.value.fetchedAtMs),
+          );
+        } catch {
+          return buildAuGeologyResponse(
+            CURATED_AU_GEOLOGY_BASINS,
+            query,
+            "fallback",
+            safeIsoTimestamp(safeNowMs()),
+          );
+        }
+      },
+      () =>
+        buildAuGeologyResponse(
+          CURATED_AU_GEOLOGY_BASINS,
+          query,
+          "fallback",
+          safeIsoTimestamp(safeNowMs()),
+        ),
+    );
+
+  const handleAuAquifers = async (
+    query: AuAquifersQuery,
+    reqSignal?: AbortSignal,
+  ): Promise<AuAquifersResponse> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        try {
+          const cached = await auAquifersCache.getOrLoad("ga-bom-aquifers", async () => {
+            const sharedController = new AbortController();
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              GA_GAB_AQUIFERS_URL,
+              MAX_JSON_STREAM_BYTES,
+              gaSubsurfaceTimeoutMs,
+              sharedController.signal,
+              { Accept: "application/geo+json, application/json, */*", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            const parsed = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+            const merged = mergeLiveGaAquifersGeoJson(parsed, CURATED_AU_AQUIFERS);
+            if (!merged.enriched) {
+              throw new Error("Geoscience Australia hydrogeology returned 0 valid features");
+            }
+            return { units: merged.units, fetchedAtMs: safeNowMs() };
+          });
+          return buildAuAquifersResponse(
+            cached.value.units,
+            query,
+            "live",
+            safeIsoTimestamp(cached.value.fetchedAtMs),
+          );
+        } catch {
+          return buildAuAquifersResponse(
+            CURATED_AU_AQUIFERS,
+            query,
+            "fallback",
+            safeIsoTimestamp(safeNowMs()),
+          );
+        }
+      },
+      () =>
+        buildAuAquifersResponse(
+          CURATED_AU_AQUIFERS,
+          query,
+          "fallback",
+          safeIsoTimestamp(safeNowMs()),
+        ),
+    );
+
+  const handleAuEnergy = async (
+    query: AuEnergyQuery,
+    reqSignal?: AbortSignal,
+  ): Promise<AuEnergyResponse> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const nowIso = safeIsoTimestamp(safeNowMs());
+        const needNem = query.layer === "all" || query.layer === "nem";
+        let nemInput: LiveNemDispatchInput | null = null;
+        if (needNem) {
+          try {
+            const cached = await loadNemEnergyDispatch();
+            nemInput = {
+              mode: cached.mode,
+              source: "aemo-nemweb-ner393",
+              fetchedAt: safeIsoTimestamp(cached.value.fetchedAtMs),
+              staleReason: cached.mode === "degraded" ? (cached.staleReason ?? "stale_cache") : null,
+              regions: cached.value.regions,
+              interconnectors: cached.value.interconnectors,
+            };
+          } catch {
+            nemInput = {
+              mode: "fallback",
+              source: "pact-globe-fallback:au-energy-nem",
+              fetchedAt: nowIso,
+              staleReason: "aemo_nemweb_unavailable",
+              regions: [],
+              interconnectors: [],
+            };
+          }
+        }
+        return buildAuEnergyResponse(query, nemInput, nowIso);
+      },
+      () => buildAuEnergyResponse(query, null, safeIsoTimestamp(safeNowMs())),
     );
 
   return {
@@ -2051,5 +2384,11 @@ export function createLiveTelemetryHandlers(
     "qld/air-quality": handleQldAirQuality,
     "qld/emergencies": handleQldEmergencies,
     "qld/planning": handleQldPlanning,
+    demTile: handleDemTile,
+    demProfile: handleDemProfile,
+    imageryMetadata: handleImageryMetadata,
+    auGeology: handleAuGeology,
+    auAquifers: handleAuAquifers,
+    auEnergy: handleAuEnergy,
   };
 }

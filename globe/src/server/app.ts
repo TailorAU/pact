@@ -6,6 +6,44 @@ import type { PublicTruthItem } from "../ports/pact-client.js";
 import type { RouteHeaderMap, RouteSecurityTier, SecurityPolicyConfig } from "../ports/security-policy.js";
 import type { TelemetryEnvelope } from "../ports/telemetry-adapter.js";
 import {
+  AU_AQUIFERS_ATTRIBUTION,
+  AU_AQUIFERS_LICENSE,
+  AU_ENERGY_ATTRIBUTION,
+  AU_ENERGY_LICENSE,
+  AU_GEOLOGY_ATTRIBUTION,
+  AU_GEOLOGY_LICENSE,
+  buildAuAquifersResponse,
+  buildAuEnergyResponse,
+  buildAuGeologyResponse,
+  buildDemProfile,
+  buildFallbackImageryMetadata,
+  CURATED_AU_AQUIFERS,
+  CURATED_AU_GEOLOGY_BASINS,
+  DEM_ATTRIBUTION,
+  DEM_LICENSE,
+  IMAGERY_ATTRIBUTION,
+  IMAGERY_LICENSE,
+  parseAuAquifersQuery,
+  parseAuEnergyQuery,
+  parseAuGeologyQuery,
+  parseDemProfileBody,
+  parseDemProfileQuery,
+  parseImageryMetadataQuery,
+  SEA_LEVEL_TERRARIUM_256_PNG,
+  validateDemTileCoords,
+  type AuAquifersQuery,
+  type AuAquifersResponse,
+  type AuEnergyQuery,
+  type AuEnergyResponse,
+  type AuGeologyQuery,
+  type AuGeologyResponse,
+  type DemProfileRequest,
+  type DemProfileResponse,
+  type DemTileResult,
+  type ImageryMetadataCoords,
+  type ImageryMetadataResponse,
+} from "../slices/feeds/index.js";
+import {
   parseStrictBbox,
   QLD_ATTRIBUTION,
   QLD_LICENSE,
@@ -66,8 +104,8 @@ export type QldTelemetryFeedName = (typeof QLD_TELEMETRY_FEEDS)[number];
 export interface GlobeCatalogFeedEntry {
   readonly id: string;
   readonly path: string;
-  readonly method: "GET";
-  readonly group: "qld-live" | "global-live" | "epistemic-truth";
+  readonly method: "GET" | "GET, POST";
+  readonly group: "qld-live" | "global-live" | "epistemic-truth" | "subsurface-truth";
   readonly description: string;
   readonly queryParams: readonly string[];
   readonly ttlSeconds: number | null;
@@ -97,6 +135,12 @@ export type GlobeTelemetryHandlersMap = Partial<
   Record<GlobeTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<TelemetryEnvelope<unknown>>> &
     Record<QldTelemetryFeedName, (url: URL, signal?: AbortSignal) => Promise<QldFeedEnvelope<unknown>>> & {
       readonly weatherTile: (upstreamUrl: string, signal?: AbortSignal) => Promise<Uint8Array | null>;
+      readonly demTile: (z: number, x: number, y: number, signal?: AbortSignal) => Promise<DemTileResult>;
+      readonly demProfile: (request: DemProfileRequest, signal?: AbortSignal) => Promise<DemProfileResponse>;
+      readonly imageryMetadata: (coords: ImageryMetadataCoords, signal?: AbortSignal) => Promise<ImageryMetadataResponse>;
+      readonly auGeology: (query: AuGeologyQuery, signal?: AbortSignal) => Promise<AuGeologyResponse>;
+      readonly auAquifers: (query: AuAquifersQuery, signal?: AbortSignal) => Promise<AuAquifersResponse>;
+      readonly auEnergy: (query: AuEnergyQuery, signal?: AbortSignal) => Promise<AuEnergyResponse>;
     }
 >;
 
@@ -346,6 +390,84 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         ttlSeconds: null,
         attribution: "PACT Protocol Public Truth Plane",
         license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "demTiles",
+        path: "/api/globe/dem/{z}/{x}/{y}.png",
+        method: "GET",
+        group: "subsurface-truth",
+        description:
+          "Same-origin Terrarium RGB DEM elevation PNG tiles (z=0..15) backed by public Mapzen/AWS Elevation Tiles with deterministic sea-level PNG fallback.",
+        queryParams: [],
+        ttlSeconds: 86400,
+        attribution: DEM_ATTRIBUTION,
+        license: DEM_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "demProfile",
+        path: "/api/globe/dem/profile",
+        method: "GET, POST",
+        group: "subsurface-truth",
+        description:
+          "Multi-point surface elevation transect sampled from Terrarium DEM tiles with bilinear interpolation and relief summary.",
+        queryParams: ["points", "samples", "zoom"],
+        ttlSeconds: 3600,
+        attribution: DEM_ATTRIBUTION,
+        license: DEM_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "imageryMetadata",
+        path: "/api/globe/imagery/metadata",
+        method: "GET",
+        group: "subsurface-truth",
+        description:
+          "Satellite basemap vintage, ground resolution, and zoom metadata for WGS84 (lat, lon) from Esri World Imagery public REST metadata with honest fallback.",
+        queryParams: ["lat", "lon"],
+        ttlSeconds: 3600,
+        attribution: IMAGERY_ATTRIBUTION,
+        license: IMAGERY_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "auGeology",
+        path: "/api/globe/au/geology",
+        method: "GET",
+        group: "subsurface-truth",
+        description:
+          "Major Australian geological basins and stratigraphic boundaries with negative top/base elevations in GeoJSON or 3D indexed surface mesh format.",
+        queryParams: ["bbox", "state", "basin", "format"],
+        ttlSeconds: 86400,
+        attribution: AU_GEOLOGY_ATTRIBUTION,
+        license: AU_GEOLOGY_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "auAquifers",
+        path: "/api/globe/au/aquifers",
+        method: "GET",
+        group: "subsurface-truth",
+        description:
+          "Major Australian groundwater aquifers and Great Artesian Basin hydrostratigraphic units with confinement, salinity, and GeoJSON or 3D mesh output.",
+        queryParams: ["bbox", "basin", "format"],
+        ttlSeconds: 86400,
+        attribution: AU_AQUIFERS_ATTRIBUTION,
+        license: AU_AQUIFERS_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "auEnergy",
+        path: "/api/globe/au/energy",
+        method: "GET",
+        group: "subsurface-truth",
+        description:
+          "Australian national energy infrastructure (NEM/SWIS/NWIS transmission corridors, gas pipelines, generation/storage/substations) bundled with live AEMO NEM market telemetry.",
+        queryParams: ["bbox", "region", "layer"],
+        ttlSeconds: 60,
+        attribution: AU_ENERGY_ATTRIBUTION,
+        license: AU_ENERGY_LICENSE,
         cors: "*",
       },
     ],
@@ -651,6 +773,7 @@ type ResponseHeaders = RouteHeaderMap & {
   readonly Connection?: string;
   readonly "Cache-Control"?: string;
   readonly "Access-Control-Allow-Origin"?: string;
+  readonly "X-Pact-Feed-Mode"?: string;
 };
 
 function sendBody(
@@ -1351,6 +1474,421 @@ async function handleRequest(
       },
       { ...secHeaders, ...PUBLIC_READONLY_CORS_HEADERS, "Cache-Control": "no-store" },
     );
+    return;
+  }
+
+  if (url.pathname === "/api/globe/dem/profile") {
+    if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        405,
+        "http.method_not_allowed",
+        "GET, HEAD, or POST is required for /api/globe/dem/profile",
+        { ...secHeaders, Allow: "GET, HEAD, POST" },
+      );
+      return;
+    }
+    const profileHeaders: ResponseHeaders =
+      method === "POST" ? { ...secHeaders } : { ...secHeaders, ...PUBLIC_READONLY_CORS_HEADERS };
+
+    let profileReq: DemProfileRequest;
+    if (method === "POST") {
+      if (!isJsonMediaType(req.headers["content-type"])) {
+        req.resume();
+        sendPactError(
+          req,
+          res,
+          415,
+          "http.unsupported_media_type",
+          "Content-Type must be application/json",
+          { ...secHeaders, Connection: "close" },
+        );
+        return;
+      }
+      let body: unknown;
+      try {
+        body = await readBoundedJsonBody(req, MAX_JSON_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          req.resume();
+          sendPactError(
+            req,
+            res,
+            413,
+            "request.body_too_large",
+            err.message,
+            { ...secHeaders, Connection: "close" },
+            () => {
+              req.socket?.end();
+            },
+          );
+          return;
+        }
+        sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", profileHeaders);
+        return;
+      }
+      try {
+        profileReq = parseDemProfileBody(body);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid DEM profile request body";
+        sendPactError(req, res, 400, "dem.invalid_profile_body", msg, profileHeaders);
+        return;
+      }
+    } else {
+      if (hasDuplicateSearchParams(url)) {
+        sendPactError(
+          req,
+          res,
+          400,
+          "dem.invalid_query",
+          "Duplicate query parameters are not permitted",
+          profileHeaders,
+        );
+        return;
+      }
+      try {
+        profileReq = parseDemProfileQuery(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid DEM profile query parameters";
+        sendPactError(req, res, 400, "dem.invalid_profile_query", msg, profileHeaders);
+        return;
+      }
+    }
+
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    if (res.destroyed && !res.writableFinished) {
+      reqAbort.abort(new Error("client disconnected"));
+    }
+    try {
+      const profileHandler = options.telemetryHandlers?.demProfile;
+      const payload = profileHandler
+        ? await profileHandler(profileReq, reqAbort.signal)
+        : await buildDemProfile(profileReq, async () => ({
+            bytes: SEA_LEVEL_TERRARIUM_256_PNG,
+            mode: "fallback",
+          }));
+      sendJson(req, res, 200, payload, {
+        ...profileHeaders,
+        "Cache-Control": method === "POST" ? "no-store" : "public, max-age=3600",
+      });
+    } catch (err) {
+      if (err instanceof RangeError) {
+        sendPactError(req, res, 400, "dem.invalid_profile_query", err.message, profileHeaders);
+      } else {
+        const fallbackPayload = await buildDemProfile(profileReq, async () => ({
+          bytes: SEA_LEVEL_TERRARIUM_256_PNG,
+          mode: "fallback",
+        }));
+        sendJson(req, res, 200, fallbackPayload, {
+          ...profileHeaders,
+          "Cache-Control": "no-store",
+        });
+      }
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
+
+  if (url.pathname.startsWith("/api/globe/dem/")) {
+    if (!requireGetOrHead(method, "/api/globe/dem/{z}/{x}/{y}.png", req, res, secHeaders)) {
+      return;
+    }
+    const demHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "dem.invalid_query",
+        "Duplicate query parameters are not permitted",
+        demHeaders,
+      );
+      return;
+    }
+    const tail = url.pathname.slice("/api/globe/dem/".length);
+    const parts = tail.split("/");
+    if (parts.length !== 3 || !parts[2]!.endsWith(".png")) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "dem.invalid_tile",
+        "DEM tile path must match /api/globe/dem/{z}/{x}/{y}.png",
+        demHeaders,
+      );
+      return;
+    }
+    let coord: { readonly z: number; readonly x: number; readonly y: number };
+    try {
+      coord = validateDemTileCoords(parts[0]!, parts[1]!, parts[2]!.slice(0, -4));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid DEM tile coordinates";
+      sendPactError(req, res, 400, "dem.invalid_tile", msg, demHeaders);
+      return;
+    }
+
+    const demHandler = options.telemetryHandlers?.demTile;
+    let result: DemTileResult = { bytes: SEA_LEVEL_TERRARIUM_256_PNG, mode: "fallback" };
+    if (demHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      if (res.destroyed && !res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+      try {
+        const fetched = await demHandler(coord.z, coord.x, coord.y, reqAbort.signal);
+        if (fetched && fetched.bytes.byteLength > 0) {
+          result = fetched;
+        }
+      } catch {
+        result = { bytes: SEA_LEVEL_TERRARIUM_256_PNG, mode: "fallback" };
+      } finally {
+        res.off("close", onClose);
+      }
+    }
+
+    sendBody(req, res, 200, "image/png", Buffer.from(result.bytes), {
+      ...demHeaders,
+      "Cache-Control": "public, max-age=86400",
+      "X-Pact-Feed-Mode": result.mode,
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/imagery/metadata") {
+    if (!requireGetOrHead(method, "/api/globe/imagery/metadata", req, res, secHeaders)) {
+      return;
+    }
+    const metaHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "imagery.invalid_query",
+        "Duplicate query parameters are not permitted",
+        metaHeaders,
+      );
+      return;
+    }
+    let coords: ImageryMetadataCoords;
+    try {
+      coords = parseImageryMetadataQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid lat/lon coordinates";
+      sendPactError(req, res, 400, "imagery.invalid_coords", msg, metaHeaders);
+      return;
+    }
+
+    const metaHandler = options.telemetryHandlers?.imageryMetadata;
+    let payload: ImageryMetadataResponse;
+    if (metaHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      try {
+        payload = await metaHandler(coords, reqAbort.signal);
+      } catch {
+        payload = buildFallbackImageryMetadata(coords.lat, coords.lon);
+      } finally {
+        res.off("close", onClose);
+      }
+    } else {
+      payload = buildFallbackImageryMetadata(coords.lat, coords.lon);
+    }
+    sendJson(req, res, 200, payload, {
+      ...metaHeaders,
+      "Cache-Control": "public, max-age=3600",
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/au/geology") {
+    if (!requireGetOrHead(method, "/api/globe/au/geology", req, res, secHeaders)) {
+      return;
+    }
+    const geolHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "au_geology.invalid_query",
+        "Duplicate query parameters are not permitted",
+        geolHeaders,
+      );
+      return;
+    }
+    let query: AuGeologyQuery;
+    try {
+      query = parseAuGeologyQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid geology query parameters";
+      sendPactError(req, res, 400, "au_geology.invalid_query", msg, geolHeaders);
+      return;
+    }
+
+    const geolHandler = options.telemetryHandlers?.auGeology;
+    let payload: AuGeologyResponse;
+    if (geolHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      try {
+        payload = await geolHandler(query, reqAbort.signal);
+      } catch {
+        payload = buildAuGeologyResponse(CURATED_AU_GEOLOGY_BASINS, query, "fallback");
+      } finally {
+        res.off("close", onClose);
+      }
+    } else {
+      payload = buildAuGeologyResponse(CURATED_AU_GEOLOGY_BASINS, query, "fallback");
+    }
+    sendJson(req, res, 200, payload, {
+      ...geolHeaders,
+      "Cache-Control": "public, max-age=3600",
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/au/aquifers") {
+    if (!requireGetOrHead(method, "/api/globe/au/aquifers", req, res, secHeaders)) {
+      return;
+    }
+    const aqHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "au_aquifers.invalid_query",
+        "Duplicate query parameters are not permitted",
+        aqHeaders,
+      );
+      return;
+    }
+    let query: AuAquifersQuery;
+    try {
+      query = parseAuAquifersQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid aquifers query parameters";
+      sendPactError(req, res, 400, "au_aquifers.invalid_query", msg, aqHeaders);
+      return;
+    }
+
+    const aqHandler = options.telemetryHandlers?.auAquifers;
+    let payload: AuAquifersResponse;
+    if (aqHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      try {
+        payload = await aqHandler(query, reqAbort.signal);
+      } catch {
+        payload = buildAuAquifersResponse(CURATED_AU_AQUIFERS, query, "fallback");
+      } finally {
+        res.off("close", onClose);
+      }
+    } else {
+      payload = buildAuAquifersResponse(CURATED_AU_AQUIFERS, query, "fallback");
+    }
+    sendJson(req, res, 200, payload, {
+      ...aqHeaders,
+      "Cache-Control": "public, max-age=3600",
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/au/energy") {
+    if (!requireGetOrHead(method, "/api/globe/au/energy", req, res, secHeaders)) {
+      return;
+    }
+    const energyHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(
+        req,
+        res,
+        400,
+        "au_energy.invalid_query",
+        "Duplicate query parameters are not permitted",
+        energyHeaders,
+      );
+      return;
+    }
+    let query: AuEnergyQuery;
+    try {
+      query = parseAuEnergyQuery(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid energy query parameters";
+      sendPactError(req, res, 400, "au_energy.invalid_query", msg, energyHeaders);
+      return;
+    }
+
+    const energyHandler = options.telemetryHandlers?.auEnergy;
+    let payload: AuEnergyResponse;
+    if (energyHandler) {
+      const reqAbort = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableFinished) {
+          reqAbort.abort(new Error("client disconnected"));
+        }
+      };
+      res.once("close", onClose);
+      try {
+        payload = await energyHandler(query, reqAbort.signal);
+      } catch {
+        payload = buildAuEnergyResponse(query, null);
+      } finally {
+        res.off("close", onClose);
+      }
+    } else {
+      payload = buildAuEnergyResponse(query, null);
+    }
+    sendJson(req, res, 200, payload, {
+      ...energyHeaders,
+      "Cache-Control": "no-store",
+    });
     return;
   }
 

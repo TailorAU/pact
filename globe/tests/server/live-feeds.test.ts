@@ -21,6 +21,8 @@ import {
 } from "../../src/server/reference-graph.js";
 import { getCompiledPactSchema } from "../../src/slices/pact/index.js";
 import { validateExternalEntityUrl } from "../../src/slices/security/index.js";
+import { decodePngToRgb, decodeTerrariumElevationM, encodeConstantTerrariumPng } from "../../src/slices/feeds/index.js";
+import "../feeds/subsurface-endpoints.test.js";
 
 function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;
@@ -1179,6 +1181,319 @@ test("Satellites live SGP4 cache (per-request motion, TLE-API fallback, stale-gr
     assert.equal((await fetch(`${base}/api/globe/weather/tile/2/99/2.png?path=%2Fv2%2Fradar%2F123`)).status, 400);
     assert.equal((await fetch(`${base}/api/globe/weather/tile/2/1/1.png?path=%2Fetc%2Fpasswd`)).status, 400);
     assert.equal((await fetch(`${base}/api/globe/weather/tile/2/1/1.png?path=%2Fv2%2Fradar%2F123`, { method: "POST" })).status, 405);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("Public-truth subsurface & site HTTP endpoints: live DEM tiles/profile, Esri imagery metadata, GA geology/aquifers, and AU energy+NEM", async () => {
+  const nowMs = Date.UTC(2026, 11, 14, 10, 0, 0);
+  let demFetchCount = 0;
+  let esriFetchCount = 0;
+  let failDem = false;
+  let omitCaptureDate = false;
+  const liveTile312m = encodeConstantTerrariumPng(16, 16, 312.5);
+
+  const nemCsv = [
+    "I,DISPATCH,PRICE,2,SETTLEMENTDATE,RUNNO,REGIONID,DISPATCHINTERVAL,INTERVENTION,RRP",
+    "D,DISPATCH,PRICE,2,2026/12/14 10:00:00,1,NSW1,1,0,91.20",
+    "D,DISPATCH,PRICE,2,2026/12/14 10:00:00,1,QLD1,1,0,68.40",
+    "D,DISPATCH,PRICE,2,2026/12/14 10:00:00,1,VIC1,1,0,52.10",
+    "D,DISPATCH,PRICE,2,2026/12/14 10:00:00,1,SA1,1,0,74.80",
+    "D,DISPATCH,PRICE,2,2026/12/14 10:00:00,1,TAS1,1,0,46.00",
+    "I,DISPATCH,REGIONSUM,5,SETTLEMENTDATE,RUNNO,REGIONID,DISPATCHINTERVAL,INTERVENTION,TOTALDEMAND",
+    "D,DISPATCH,REGIONSUM,5,2026/12/14 10:00:00,1,NSW1,1,0,8100.5",
+    "D,DISPATCH,REGIONSUM,5,2026/12/14 10:00:00,1,QLD1,1,0,6412.3",
+    "D,DISPATCH,REGIONSUM,5,2026/12/14 10:00:00,1,VIC1,1,0,5020.0",
+    "D,DISPATCH,REGIONSUM,5,2026/12/14 10:00:00,1,SA1,1,0,1390.2",
+    "D,DISPATCH,REGIONSUM,5,2026/12/14 10:00:00,1,TAS1,1,0,1080.4",
+    "I,DISPATCH,INTERCONNECTORRES,4,SETTLEMENTDATE,RUNNO,INTERCONNECTORID,DISPATCHINTERVAL,INTERVENTION,MWFLOW",
+    "D,DISPATCH,INTERCONNECTORRES,4,2026/12/14 10:00:00,1,NSW1-QLD1,1,0,415.2",
+  ].join("\n");
+  const nemZip = buildStoredPkzip("PUBLIC_DISPATCHIS_202612141000_0000000552139999.CSV", nemCsv);
+
+  const gaGeolGeoJson = JSON.stringify({
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { PROVINCE_NAME: "Surat Basin", AGE: "Early Jurassic - Early Cretaceous" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[147.2, -25.1], [151.7, -25.3], [151.2, -29.4], [147.0, -28.0], [147.2, -25.1]]],
+        },
+      },
+    ],
+  });
+  const gaAquiferGeoJson = JSON.stringify({
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { AQUIFER_NAME: "Cadna-owie–Hooray Aquifer" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[138.0, -21.5], [149.8, -22.0], [148.5, -30.0], [137.0, -26.0], [138.0, -21.5]]],
+        },
+      },
+    ],
+  });
+
+  const handlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 2_000,
+    fetchImpl: async (input) => {
+      const u = new URL(input);
+      if (u.hostname === "s3.amazonaws.com" && u.pathname.startsWith("/elevation-tiles-prod/terrarium/")) {
+        demFetchCount += 1;
+        if (failDem) {
+          return makeStreamingMockResponse(503, "s3 outage");
+        }
+        return makeStreamingMockResponse(200, liveTile312m);
+      }
+      if (u.hostname === "server.arcgisonline.com" && u.pathname.includes("World_Imagery")) {
+        esriFetchCount += 1;
+        if (omitCaptureDate) {
+          return makeStreamingMockResponse(
+            200,
+            JSON.stringify({
+              features: [{ attributes: { SRC_RES: 0.3, NICE_NAME: "World Imagery", MAX_MAP_LEVEL: 18 } }],
+            }),
+          );
+        }
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify({
+            features: [
+              {
+                attributes: {
+                  SRC_DATE2: 20250912,
+                  SRC_RES: 0.15,
+                  NICE_NAME: "Maxar Vivid 15cm",
+                  MAX_MAP_LEVEL: 19,
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (u.hostname === "services.ga.gov.au") {
+        if (u.pathname.includes("GA_Geological_Provinces")) {
+          return makeStreamingMockResponse(200, gaGeolGeoJson);
+        }
+        if (u.pathname.includes("GAB_Hydrogeology")) {
+          return makeStreamingMockResponse(200, gaAquiferGeoJson);
+        }
+      }
+      if (u.hostname === "nemweb.com.au" && u.pathname.endsWith("/DispatchIS_Reports/")) {
+        return makeStreamingMockResponse(200, '<a href="PUBLIC_DISPATCHIS_202612141000_0000000552139999.zip">latest</a>');
+      }
+      if (u.hostname === "nemweb.com.au" && u.pathname.endsWith(".zip")) {
+        return makeStreamingMockResponse(200, nemZip);
+      }
+      return makeStreamingMockResponse(404, "not found");
+    },
+  });
+
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG, telemetryHandlers: handlers });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Live DEM tile + single-flight LRU cache + fallback on upstream outage
+    const tile1 = await fetch(`${base}/api/globe/dem/10/947/593.png`);
+    assert.equal(tile1.status, 200);
+    assert.equal(tile1.headers.get("content-type"), "image/png");
+    assert.equal(tile1.headers.get("cache-control"), "public, max-age=86400");
+    assert.equal(tile1.headers.get("x-pact-feed-mode"), "live");
+    assert.equal(tile1.headers.get("access-control-allow-origin"), "*");
+    const tile1Dec = decodePngToRgb(new Uint8Array(await tile1.arrayBuffer()));
+    assert.ok(Math.abs(decodeTerrariumElevationM(tile1Dec.rgb[0]!, tile1Dec.rgb[1]!, tile1Dec.rgb[2]!) - 312.5) < 0.02);
+    assert.equal(demFetchCount, 1);
+
+    // Cached second hit
+    const tile2 = await fetch(`${base}/api/globe/dem/10/947/593.png`);
+    assert.equal(tile2.status, 200);
+    assert.equal(tile2.headers.get("x-pact-feed-mode"), "live");
+    assert.equal(demFetchCount, 1);
+
+    // Upstream failure -> deterministic 256x256 sea-level Terrarium PNG with X-Pact-Feed-Mode: fallback
+    failDem = true;
+    const tileFail = await fetch(`${base}/api/globe/dem/10/948/593.png`);
+    assert.equal(tileFail.status, 200);
+    assert.equal(tileFail.headers.get("x-pact-feed-mode"), "fallback");
+    const seaDec = decodePngToRgb(new Uint8Array(await tileFail.arrayBuffer()));
+    assert.equal(seaDec.width, 256);
+    assert.equal(seaDec.height, 256);
+    assert.equal(decodeTerrariumElevationM(seaDec.rgb[0]!, seaDec.rgb[1]!, seaDec.rgb[2]!), 0);
+    failDem = false;
+
+    // 2. Live DEM profile via GET and POST
+    const profGet = await fetch(`${base}/api/globe/dem/profile?points=152.9,-27.5;153.1,-27.4&samples=16&zoom=10`);
+    assert.equal(profGet.status, 200);
+    const profGetJson = (await profGet.json()) as {
+      mode: string;
+      samples: readonly { elevationM: number }[];
+      summary: { sampleCount: number; zoomUsed: number; minElevM: number; maxElevM: number; totalDistanceM: number };
+      attribution: string;
+    };
+    assert.equal(profGetJson.mode, "live");
+    assert.equal(profGetJson.samples.length, 16);
+    assert.equal(profGetJson.summary.sampleCount, 16);
+    assert.equal(profGetJson.summary.zoomUsed, 10);
+    assert.equal(profGetJson.summary.minElevM, 312.5);
+    assert.equal(profGetJson.summary.maxElevM, 312.5);
+    assert.ok(profGetJson.summary.totalDistanceM > 20_000);
+
+    const profPost = await fetch(`${base}/api/globe/dem/profile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ points: [[152.9, -27.5], [153.1, -27.4]], samples: 8, zoom: 10 }),
+    });
+    assert.equal(profPost.status, 200);
+    const profPostJson = (await profPost.json()) as { mode: string; samples: readonly { elevationM: number }[] };
+    assert.equal(profPostJson.mode, "live");
+    assert.equal(profPostJson.samples.length, 8);
+
+    // 3. Live Imagery metadata + cache + honest null captureDate when upstream omits SRC_DATE2
+    const meta1 = await fetch(`${base}/api/globe/imagery/metadata?lat=-27.47&lon=153.02`);
+    assert.equal(meta1.status, 200);
+    const meta1Json = (await meta1.json()) as {
+      mode: string;
+      captureDate: string | null;
+      resolutionM: number;
+      maxZoom: number;
+      verified: boolean;
+      provider: string;
+    };
+    assert.equal(meta1Json.mode, "live");
+    assert.equal(meta1Json.captureDate, "2025-09-12");
+    assert.equal(meta1Json.resolutionM, 0.15);
+    assert.equal(meta1Json.maxZoom, 19);
+    assert.equal(meta1Json.verified, true);
+    assert.equal(esriFetchCount, 1);
+
+    // Same cell cached
+    const meta1Cached = await fetch(`${base}/api/globe/imagery/metadata?lat=-27.4701&lon=153.0201`);
+    assert.equal(meta1Cached.status, 200);
+    assert.equal(esriFetchCount, 1);
+
+    // Different cell with omitted SRC_DATE2 -> never fabricates captureDate!
+    omitCaptureDate = true;
+    const metaUndated = await fetch(`${base}/api/globe/imagery/metadata?lat=-33.86&lon=151.21`);
+    assert.equal(metaUndated.status, 200);
+    const metaUndatedJson = (await metaUndated.json()) as {
+      mode: string;
+      captureDate: string | null;
+      verified: boolean;
+    };
+    assert.equal(metaUndatedJson.mode, "live");
+    assert.equal(metaUndatedJson.captureDate, null);
+    assert.equal(metaUndatedJson.verified, false);
+
+    // 4. Live GA Geology (GeoJSON + format=mesh) & Aquifers (GAB + format=mesh)
+    const geolRes = await fetch(`${base}/api/globe/au/geology?state=QLD`);
+    assert.equal(geolRes.status, 200);
+    const geolJson = (await geolRes.json()) as { mode: string; type: string; features: readonly { properties: { topElevM: number } }[] };
+    assert.equal(geolJson.mode, "live");
+    assert.equal(geolJson.type, "FeatureCollection");
+    assert.ok(geolJson.features.length >= 4);
+    assert.ok(geolJson.features.every((f) => f.properties.topElevM < 0));
+
+    const geolMeshRes = await fetch(`${base}/api/globe/au/geology?basin=surat&format=mesh`);
+    assert.equal(geolMeshRes.status, 200);
+    const geolMeshJson = (await geolMeshRes.json()) as {
+      mode: string;
+      format: string;
+      meshes: readonly { id: string; vertices: readonly [number, number, number][]; indices: readonly number[] }[];
+    };
+    assert.equal(geolMeshJson.mode, "live");
+    assert.equal(geolMeshJson.format, "mesh");
+    assert.equal(geolMeshJson.meshes.length, 1);
+    assert.ok(geolMeshJson.meshes[0]!.vertices.every((v) => v[2] < 0));
+
+    const aqMeshRes = await fetch(`${base}/api/globe/au/aquifers?basin=GAB&format=mesh`);
+    assert.equal(aqMeshRes.status, 200);
+    const aqMeshJson = (await aqMeshRes.json()) as {
+      mode: string;
+      format: string;
+      meshes: readonly { id: string; vertices: readonly [number, number, number][]; indices: readonly number[] }[];
+    };
+    assert.equal(aqMeshJson.mode, "live");
+    assert.equal(aqMeshJson.format, "mesh");
+    assert.equal(aqMeshJson.meshes.length, 4);
+    assert.ok(aqMeshJson.meshes.every((m) => m.vertices.every((v) => v[2] < 0)));
+
+    // 5. Live AU Energy combining AEMO NEM telemetry + GA infrastructure
+    const energyRes = await fetch(`${base}/api/globe/au/energy?region=QLD1`);
+    assert.equal(energyRes.status, 200);
+    const energyJson = (await energyRes.json()) as {
+      mode: string;
+      nem: { mode: string; regions: readonly { id: string; rrp: number; demandMw: number }[]; interconnectors: readonly { id: string; mwFlow: number }[] };
+      transmissionLines: readonly { id: string }[];
+      pipelines: readonly { code: string }[];
+      facilities: readonly { id: string }[];
+      summary: { nemRegionsCount: number; totalNemDemandMw: number };
+    };
+    assert.equal(energyJson.mode, "live");
+    assert.equal(energyJson.nem.mode, "live");
+    assert.equal(energyJson.nem.regions.length, 1);
+    assert.equal(energyJson.nem.regions[0]?.id, "QLD1");
+    assert.equal(energyJson.nem.regions[0]?.rrp, 68.4);
+    assert.equal(energyJson.nem.regions[0]?.demandMw, 6412.3);
+    assert.equal(energyJson.nem.interconnectors[0]?.id, "NSW1-QLD1");
+    assert.ok(energyJson.transmissionLines.length >= 3);
+    assert.ok(energyJson.pipelines.some((p) => p.code === "QGP"));
+    assert.ok(energyJson.facilities.length >= 4);
+    assert.equal(energyJson.summary.totalNemDemandMw, 6412.3);
+
+    // 6. Esri MapServer/0/query HTTP 200 {"error":...} falls through to MapServer/identify with real alias keys
+    let queryCalls = 0;
+    let identifyCalls = 0;
+    const identifyFallbackHandlers = createLiveTelemetryHandlers({
+      now: () => nowMs,
+      timeoutMs: 2_000,
+      fetchImpl: async (input) => {
+        const u = new URL(input);
+        if (u.pathname.endsWith("/MapServer/0/query")) {
+          queryCalls += 1;
+          return makeStreamingMockResponse(
+            200,
+            JSON.stringify({ error: { code: 400, message: "Failed to execute query." } }),
+          );
+        }
+        if (u.pathname.endsWith("/MapServer/identify")) {
+          identifyCalls += 1;
+          return makeStreamingMockResponse(
+            200,
+            JSON.stringify({
+              results: [
+                {
+                  attributes: {
+                    "DATE (YYYYMMDD)": "20251117",
+                    "RESOLUTION (M)": "0.34",
+                    SOURCE: "Maxar",
+                    SOURCE_INFO: "Maxar Vivid",
+                    MaxMapLevel: "19",
+                  },
+                },
+              ],
+            }),
+          );
+        }
+        return makeStreamingMockResponse(404, "not found");
+      },
+    });
+    const fallbackMeta = await identifyFallbackHandlers.imageryMetadata({ lat: -27.47, lon: 153.02 });
+    assert.equal(queryCalls, 1);
+    assert.equal(identifyCalls, 1);
+    assert.equal(fallbackMeta.mode, "live");
+    assert.equal(fallbackMeta.captureDate, "2025-11-17");
+    assert.equal(fallbackMeta.resolutionM, 0.34);
+    assert.equal(fallbackMeta.maxZoom, 19);
+    assert.equal(fallbackMeta.verified, true);
+    assert.equal(fallbackMeta.source, "Maxar");
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

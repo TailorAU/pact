@@ -23,6 +23,8 @@ import { getCompiledPactSchema } from "../../src/slices/pact/index.js";
 import { validateExternalEntityUrl } from "../../src/slices/security/index.js";
 import { decodePngToRgb, decodeTerrariumElevationM, encodeConstantTerrariumPng } from "../../src/slices/feeds/index.js";
 import "../feeds/subsurface-endpoints.test.js";
+import "../physics/physics-kernel.test.js";
+import "./physics-endpoints.test.js";
 
 function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;

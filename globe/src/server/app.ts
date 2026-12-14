@@ -19,11 +19,15 @@ import {
   buildFallbackImageryMetadata,
   buildFallbackSolarImageryResponse,
   CURATED_AU_AQUIFERS,
+  CURATED_AU_GAS_PIPELINES,
   CURATED_AU_GEOLOGY_BASINS,
+  CURATED_AU_TRANSMISSION_LINES,
   DEM_ATTRIBUTION,
   DEM_LICENSE,
+  haversineDistanceM,
   IMAGERY_ATTRIBUTION,
   IMAGERY_LICENSE,
+  MAX_DEM_MERCATOR_LAT,
   parseAuAquifersQuery,
   parseAuEnergyQuery,
   parseAuGeologyQuery,
@@ -72,6 +76,29 @@ import {
   queryPublicTruthEndpoint,
   verifySeamManifestEndpoint,
 } from "../slices/pact/index.js";
+import {
+  buildReferenceConservationLedger,
+  CONSERVATION_LEDGER_ATTRIBUTION,
+  ConservationLedgerValidationError,
+  CounterfactualValidationError,
+  evaluateConservationLedger,
+  evaluatePhysicsCounterfactual,
+  evaluateSeamBoundaryProof,
+  MAX_VERIFY_BODY_BYTES,
+  parseConservationLedgerRequest,
+  parseCounterfactualVerifyRequest,
+  parsePhysicsResolveBody,
+  parsePhysicsResolveQuery,
+  parseSeamProofRequest,
+  PHYSICS_RESOLVER_ATTRIBUTION,
+  PHYSICS_RESOLVER_LICENSE,
+  queryStandardsPhysicsOverlay,
+  resolveBoundaryConditions,
+  SeamProofValidationError,
+  STANDARDS_PHYSICS_ATTRIBUTION,
+  type CorridorReference,
+  type ResolvedEarthContext,
+} from "../slices/physics/index.js";
 import { buildRouteSecurityHeaders, validateRadarHostUrl } from "../slices/security/index.js";
 import {
   buildLeanProofSuiteManifest,
@@ -79,6 +106,11 @@ import {
   ROMAN_FIRST_LIGHT_TARGETS,
   type LeanProofDomain,
 } from "../slices/solar/index.js";
+import {
+  buildPactPhysicsSuiteManifest,
+  PACT_PHYSICS_DOMAINS,
+  type PactPhysicsDomain,
+} from "../slices/solar/lean-proofs-manifest.js";
 import {
   buildVisibleGraphEdges,
   PROJECTED_REFERENCE_GRAPH,
@@ -113,8 +145,8 @@ export type QldTelemetryFeedName = (typeof QLD_TELEMETRY_FEEDS)[number];
 export interface GlobeCatalogFeedEntry {
   readonly id: string;
   readonly path: string;
-  readonly method: "GET" | "GET, POST";
-  readonly group: "qld-live" | "global-live" | "epistemic-truth" | "subsurface-truth";
+  readonly method: "GET" | "POST" | "GET, POST";
+  readonly group: "qld-live" | "global-live" | "epistemic-truth" | "subsurface-truth" | "physics-truth";
   readonly description: string;
   readonly queryParams: readonly string[];
   readonly ttlSeconds: number | null;
@@ -185,6 +217,7 @@ const TRANSPARENT_1X1_PNG = Buffer.from(
 const GLOBE_FEED_SET: ReadonlySet<string> = new Set(GLOBE_TELEMETRY_FEEDS);
 const QLD_FEED_SET: ReadonlySet<string> = new Set(QLD_TELEMETRY_FEEDS);
 const LEAN_PROOF_DOMAIN_SET: ReadonlySet<string> = new Set(LEAN_PROOF_DOMAINS);
+const PACT_PHYSICS_DOMAIN_SET: ReadonlySet<string> = new Set(PACT_PHYSICS_DOMAINS);
 
 export function buildGlobeCatalog(generatedAt = new Date().toISOString()): GlobeCatalogResponse {
   return {
@@ -403,10 +436,10 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         method: "GET",
         group: "epistemic-truth",
         description:
-          "Machine-checked Lean 4.36.0 first-principles physics proof catalog covering orbital mechanics, SO(3) planetary reference frames, subsolar geometry, and PACT §25 relativistic causality bounds.",
-        queryParams: ["domain"],
+          "Machine-checked Lean 4.36.0 first-principles physics proof catalog covering PactSolarPhysics (39 theorems) and PactPhysics (CODATA 2022, 118 IUPAC elements, certified materials, and 5 conservation-law modules).",
+        queryParams: ["domain", "suite"],
         ttlSeconds: 300,
-        attribution: "PACT Protocol Lean 4 Formal Physics Suite (PactSolarPhysics)",
+        attribution: "PACT Protocol Lean 4 Formal Physics Suites (PactSolarPhysics & PactPhysics)",
         license: "MIT",
         cors: "*",
       },
@@ -498,6 +531,71 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         ttlSeconds: 60,
         attribution: AU_ENERGY_ATTRIBUTION,
         license: AU_ENERGY_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "physicsResolve",
+        path: "/api/globe/physics/resolve",
+        method: "GET, POST",
+        group: "physics-truth",
+        description:
+          "4D Earth-to-Physics boundary-condition resolver returning certified BigInt rational intervals (wind, thermal, solar, corrosivity, seismic PGA, soil resistivity, slope) with open geotechnical Hold Points and public corridor references.",
+        queryParams: ["lat", "lon", "elevM", "t"],
+        ttlSeconds: 300,
+        attribution: PHYSICS_RESOLVER_ATTRIBUTION,
+        license: PHYSICS_RESOLVER_LICENSE,
+        cors: "*",
+      },
+      {
+        id: "physicsSeamProof",
+        path: "/api/globe/physics/seam-proof",
+        method: "POST",
+        group: "physics-truth",
+        description:
+          "Confidential cross-Seam boundary proof evaluator (RFC #133 pact.mediated.impact-assessment/v0.1) running exact rational interval checks (SAT 3D/4D, IEEE 80 EPR, bunding, ISO 9613-2 noise, thermal plume, Stefan-Boltzmann flux) with fail-closed proprietary interior rejection.",
+        queryParams: [],
+        ttlSeconds: null,
+        attribution: "PACT Protocol Confidential Seam Physical Proof Engine (RFC #133)",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "physicsStandards",
+        path: "/api/globe/physics/standards",
+        method: "GET",
+        group: "physics-truth",
+        description:
+          "Standards-to-Physics Z-Truth overlay mapping public engineering codes (AS/NZS 1170.2, AS 4100, AS 3600, IEEE 80, AS/NZS 7000, ISO 9613-2, AS 1940, NER 3.9.3, QLD EP Act) to PactPhysics laws, empirical safety envelopes, unmodelled failure modes, and mandatory RPEQ/CPEng sign-off.",
+        queryParams: ["jurisdiction", "code"],
+        ttlSeconds: 3600,
+        attribution: STANDARDS_PHYSICS_ATTRIBUTION,
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "physicsVerify",
+        path: "/api/globe/physics/verify",
+        method: "POST",
+        group: "physics-truth",
+        description:
+          "Sandboxed, injection-hardened counterfactual first-principles stress-tester evaluating certified BigInt rational interval inequalities across thermodynamics, wind/buckling, 1/V^2 Joule loss, IEEE 80 EPR, Paschen clearance, radiant flux, and 4D SAT clearance.",
+        queryParams: [],
+        ttlSeconds: null,
+        attribution: "PACT Protocol Certified Counterfactual Physics Verifier (PactPhysics)",
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "physicsLedger",
+        path: "/api/globe/physics/ledger",
+        method: "GET, POST",
+        group: "physics-truth",
+        description:
+          "Conservation-checked mass, energy, water, circularity, and embodied carbon ledger verifying exact stoichiometric closure (sum w_i = 1), zero-water cooling balance, 1st Law P_in = P_out + P_loss, and 2nd Law Carnot bounds.",
+        queryParams: [],
+        ttlSeconds: 300,
+        attribution: CONSERVATION_LEDGER_ATTRIBUTION,
+        license: "MIT",
         cors: "*",
       },
     ],
@@ -1237,6 +1335,125 @@ function sanitizeQldEnvelope(
   return base;
 }
 
+function minDistanceToPolylineKm(
+  lat: number,
+  lon: number,
+  coords: readonly (readonly [number, number])[],
+): number {
+  let bestM = Number.POSITIVE_INFINITY;
+  for (const [cLon, cLat] of coords) {
+    const dM = haversineDistanceM(lat, lon, cLat, cLon);
+    if (dM < bestM) bestM = dM;
+  }
+  return Math.round((bestM / 1000) * 10) / 10;
+}
+
+async function buildEarthContextForLocation(
+  lat: number,
+  lon: number,
+  options: GlobeServerOptions,
+  signal?: AbortSignal,
+): Promise<ResolvedEarthContext> {
+  const MAX_CORRIDOR_KM = 600;
+
+  const electricity: CorridorReference[] = CURATED_AU_TRANSMISSION_LINES.map((line) => ({
+    id: line.id,
+    name: line.name,
+    kind: "electricity" as const,
+    distanceKm: minDistanceToPolylineKm(lat, lon, line.coordinates),
+    detail: `${line.network} ${line.voltageKv} kV (${line.states.join("/")})`,
+  }))
+    .filter((c) => c.distanceKm <= MAX_CORRIDOR_KM)
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, 3);
+
+  const gas: CorridorReference[] = CURATED_AU_GAS_PIPELINES.map((pipe) => ({
+    id: pipe.id,
+    name: pipe.name,
+    kind: "gas" as const,
+    distanceKm: minDistanceToPolylineKm(lat, lon, pipe.coordinates),
+    detail: `${pipe.code} ${pipe.diameterMm} mm (${pipe.states.join("/")})`,
+  }))
+    .filter((c) => c.distanceKm <= MAX_CORRIDOR_KM)
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, 3);
+
+  const water: CorridorReference[] = CURATED_AU_AQUIFERS.map((aq) => ({
+    id: aq.id,
+    name: aq.name,
+    kind: "water_aquifer" as const,
+    distanceKm: Math.round((haversineDistanceM(lat, lon, aq.centroid[1], aq.centroid[0]) / 1000) * 10) / 10,
+    detail: `${aq.basinName} (${aq.confinement}, ${aq.salinityClass})`,
+  }))
+    .filter((c) => c.distanceKm <= MAX_CORRIDOR_KM)
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, 3);
+
+  const matchingBasins = CURATED_AU_GEOLOGY_BASINS.map((basin) => {
+    const insideBbox =
+      lon >= basin.bbox[0] && lon <= basin.bbox[2] && lat >= basin.bbox[1] && lat <= basin.bbox[3];
+    const distKm = insideBbox
+      ? 0
+      : Math.round((haversineDistanceM(lat, lon, basin.centroid[1], basin.centroid[0]) / 1000) * 10) / 10;
+    return { basin, distKm };
+  })
+    .filter((entry) => entry.distKm <= MAX_CORRIDOR_KM)
+    .sort((a, b) => a.distKm - b.distKm);
+
+  const environmental: CorridorReference[] = matchingBasins.slice(0, 3).map(({ basin, distKm }) => ({
+    id: basin.id,
+    name: basin.name,
+    kind: "geology_basin" as const,
+    distanceKm: distKm,
+    detail: `${basin.age} — ${basin.lithology}`,
+  }));
+
+  const primaryBasin = matchingBasins[0]?.basin;
+
+  let demElevationM: number | undefined;
+  let demSlopeDeg: number | undefined;
+  let demMode: "live" | "fallback" = "fallback";
+  const demProfileHandler = options.telemetryHandlers?.demProfile;
+  if (demProfileHandler && Math.abs(lat) <= MAX_DEM_MERCATOR_LAT - 0.01) {
+    try {
+      const deltaDeg = 0.0005; // ~55 m north-south stencil
+      const prof = await demProfileHandler(
+        {
+          points: [
+            [lon, Math.max(-MAX_DEM_MERCATOR_LAT, lat - deltaDeg)],
+            [lon, Math.min(MAX_DEM_MERCATOR_LAT, lat + deltaDeg)],
+          ],
+          samples: 3,
+          zoom: 12,
+        },
+        signal,
+      );
+      if (prof && prof.samples.length >= 2) {
+        const mid = prof.samples[Math.floor(prof.samples.length / 2)]!;
+        demElevationM = mid.elevationM;
+        const distM = Math.max(1, prof.summary.totalDistanceM);
+        demSlopeDeg = (Math.atan(prof.summary.reliefM / distM) * 180) / Math.PI;
+        demMode = prof.mode;
+      }
+    } catch {
+      demMode = "fallback";
+    }
+  }
+
+  return {
+    ...(demElevationM !== undefined ? { demElevationM } : {}),
+    ...(demSlopeDeg !== undefined ? { demSlopeDeg } : {}),
+    demMode,
+    ...(primaryBasin ? { geologyLithology: primaryBasin.lithology, geologyBasinName: primaryBasin.name } : {}),
+    corridors: {
+      electricity,
+      gas,
+      water,
+      environmental,
+    },
+  };
+}
+
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -1410,7 +1627,47 @@ async function handleRequest(
       sendPactError(req, res, 400, "proofs.invalid_query", "Duplicate query parameters are not permitted", proofHeaders);
       return;
     }
+    const rawSuite = url.searchParams.get("suite");
     const rawDomain = url.searchParams.get("domain");
+
+    if (rawSuite !== null) {
+      const suiteNorm = rawSuite.trim();
+      if (suiteNorm === "PactPhysics") {
+        let physicsDomain: PactPhysicsDomain | undefined;
+        if (rawDomain !== null) {
+          const domNorm = rawDomain.trim().toLowerCase();
+          if (!PACT_PHYSICS_DOMAIN_SET.has(domNorm)) {
+            sendPactError(
+              req,
+              res,
+              400,
+              "proofs.invalid_domain",
+              `domain for PactPhysics must be one of: ${PACT_PHYSICS_DOMAINS.join(", ")}`,
+              proofHeaders,
+            );
+            return;
+          }
+          physicsDomain = domNorm as PactPhysicsDomain;
+        }
+        sendJson(req, res, 200, buildPactPhysicsSuiteManifest(physicsDomain), {
+          ...proofHeaders,
+          "Cache-Control": "public, max-age=300",
+        });
+        return;
+      }
+      if (suiteNorm !== "PactSolarPhysics") {
+        sendPactError(
+          req,
+          res,
+          400,
+          "proofs.invalid_suite",
+          "suite must be one of: PactSolarPhysics, PactPhysics",
+          proofHeaders,
+        );
+        return;
+      }
+    }
+
     let domain: LeanProofDomain | undefined;
     if (rawDomain !== null) {
       const normalized = rawDomain.trim().toLowerCase();
@@ -1431,6 +1688,361 @@ async function handleRequest(
       ...proofHeaders,
       "Cache-Control": "public, max-age=300",
     });
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/resolve") {
+    if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        405,
+        "http.method_not_allowed",
+        "GET, HEAD, or POST is required for /api/globe/physics/resolve",
+        { ...secHeaders, Allow: "GET, HEAD, POST" },
+      );
+      return;
+    }
+    const physHeaders: ResponseHeaders =
+      method === "POST" ? { ...secHeaders } : { ...secHeaders, ...PUBLIC_READONLY_CORS_HEADERS };
+
+    let resolveReq;
+    if (method === "POST") {
+      if (!isJsonMediaType(req.headers["content-type"])) {
+        req.resume();
+        sendPactError(
+          req,
+          res,
+          415,
+          "http.unsupported_media_type",
+          "Content-Type must be application/json",
+          { ...secHeaders, Connection: "close" },
+        );
+        return;
+      }
+      let body: unknown;
+      try {
+        body = await readBoundedJsonBody(req, MAX_VERIFY_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          req.resume();
+          sendPactError(
+            req,
+            res,
+            413,
+            "request.body_too_large",
+            err.message,
+            { ...secHeaders, Connection: "close" },
+            () => {
+              req.socket?.end();
+            },
+          );
+          return;
+        }
+        sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", physHeaders);
+        return;
+      }
+      try {
+        resolveReq = parsePhysicsResolveBody(body);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid physics resolve body";
+        sendPactError(req, res, 400, "physics_resolve.invalid_request", msg, physHeaders);
+        return;
+      }
+    } else {
+      if (hasDuplicateSearchParams(url)) {
+        sendPactError(
+          req,
+          res,
+          400,
+          "physics_resolve.invalid_query",
+          "Duplicate query parameters are not permitted",
+          physHeaders,
+        );
+        return;
+      }
+      try {
+        resolveReq = parsePhysicsResolveQuery(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid physics resolve query parameters";
+        sendPactError(req, res, 400, "physics_resolve.invalid_query", msg, physHeaders);
+        return;
+      }
+    }
+
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    try {
+      const earthCtx = await buildEarthContextForLocation(resolveReq.lat, resolveReq.lon, options, reqAbort.signal);
+      const payload = resolveBoundaryConditions(resolveReq, earthCtx);
+      sendJson(req, res, 200, payload, {
+        ...physHeaders,
+        "Cache-Control": method === "POST" ? "no-store" : "public, max-age=300",
+      });
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/seam-proof") {
+    if (method !== "POST") {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        405,
+        "http.method_not_allowed",
+        "POST is required for /api/globe/physics/seam-proof",
+        { ...secHeaders, Allow: "POST" },
+      );
+      return;
+    }
+    if (!isJsonMediaType(req.headers["content-type"])) {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        415,
+        "http.unsupported_media_type",
+        "Content-Type must be application/json",
+        { ...secHeaders, Connection: "close" },
+      );
+      return;
+    }
+    let body: unknown;
+    try {
+      body = await readBoundedJsonBody(req, MAX_VERIFY_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        req.resume();
+        sendPactError(
+          req,
+          res,
+          413,
+          "request.body_too_large",
+          err.message,
+          { ...secHeaders, Connection: "close" },
+          () => {
+            req.socket?.end();
+          },
+        );
+        return;
+      }
+      sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
+      return;
+    }
+    try {
+      const parsed = parseSeamProofRequest(body);
+      const receipt = evaluateSeamBoundaryProof(parsed);
+      sendJson(req, res, 200, receipt, { ...secHeaders, "Cache-Control": "no-store" });
+    } catch (err) {
+      if (err instanceof SeamProofValidationError) {
+        sendPactError(req, res, 400, err.code, err.message, secHeaders);
+        return;
+      }
+      sendPactError(req, res, 400, "seam_proof.invalid_request", "Invalid seam proof request", secHeaders);
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/standards") {
+    if (!requireGetOrHead(method, "/api/globe/physics/standards", req, res, secHeaders)) {
+      return;
+    }
+    const stdHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "physics_standards.invalid_query", "Duplicate query parameters are not permitted", stdHeaders);
+      return;
+    }
+    for (const key of url.searchParams.keys()) {
+      if (key !== "jurisdiction" && key !== "code") {
+        sendPactError(
+          req,
+          res,
+          400,
+          "physics_standards.invalid_query",
+          `Unsupported query parameter '${key}'`,
+          stdHeaders,
+        );
+        return;
+      }
+    }
+    const jurisdiction = url.searchParams.get("jurisdiction") ?? undefined;
+    const code = url.searchParams.get("code") ?? undefined;
+    try {
+      const payload = queryStandardsPhysicsOverlay({
+        ...(jurisdiction !== undefined ? { jurisdiction } : {}),
+        ...(code !== undefined ? { code } : {}),
+      });
+      sendJson(req, res, 200, payload, { ...stdHeaders, "Cache-Control": "public, max-age=3600" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid standards query parameters";
+      sendPactError(req, res, 400, "physics_standards.invalid_query", msg, stdHeaders);
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/verify") {
+    if (method !== "POST") {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        405,
+        "http.method_not_allowed",
+        "POST is required for /api/globe/physics/verify",
+        { ...secHeaders, Allow: "POST" },
+      );
+      return;
+    }
+    if (!isJsonMediaType(req.headers["content-type"])) {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        415,
+        "http.unsupported_media_type",
+        "Content-Type must be application/json",
+        { ...secHeaders, Connection: "close" },
+      );
+      return;
+    }
+    let body: unknown;
+    try {
+      body = await readBoundedJsonBody(req, MAX_VERIFY_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        req.resume();
+        sendPactError(
+          req,
+          res,
+          413,
+          "request.body_too_large",
+          err.message,
+          { ...secHeaders, Connection: "close" },
+          () => {
+            req.socket?.end();
+          },
+        );
+        return;
+      }
+      sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
+      return;
+    }
+    let parsed;
+    try {
+      parsed = parseCounterfactualVerifyRequest(body);
+    } catch (err) {
+      if (err instanceof CounterfactualValidationError) {
+        sendPactError(req, res, 400, err.code, err.message, secHeaders);
+        return;
+      }
+      sendPactError(req, res, 400, "physics_verify.invalid_body", "Invalid counterfactual verification body", secHeaders);
+      return;
+    }
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    try {
+      const earthCtx = parsed.location
+        ? await buildEarthContextForLocation(parsed.location.lat, parsed.location.lon, options, reqAbort.signal)
+        : undefined;
+      const result = evaluatePhysicsCounterfactual(parsed, earthCtx);
+      sendJson(req, res, 200, result, { ...secHeaders, "Cache-Control": "no-store" });
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/ledger") {
+    if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        405,
+        "http.method_not_allowed",
+        "GET, HEAD, or POST is required for /api/globe/physics/ledger",
+        { ...secHeaders, Allow: "GET, HEAD, POST" },
+      );
+      return;
+    }
+    if (method === "GET" || method === "HEAD") {
+      const ledgerHeaders: ResponseHeaders = {
+        ...secHeaders,
+        ...PUBLIC_READONLY_CORS_HEADERS,
+      };
+      if (hasDuplicateSearchParams(url)) {
+        sendPactError(req, res, 400, "ledger.invalid_query", "Duplicate query parameters are not permitted", ledgerHeaders);
+        return;
+      }
+      sendJson(req, res, 200, buildReferenceConservationLedger(), {
+        ...ledgerHeaders,
+        "Cache-Control": "public, max-age=300",
+      });
+      return;
+    }
+
+    if (!isJsonMediaType(req.headers["content-type"])) {
+      req.resume();
+      sendPactError(
+        req,
+        res,
+        415,
+        "http.unsupported_media_type",
+        "Content-Type must be application/json",
+        { ...secHeaders, Connection: "close" },
+      );
+      return;
+    }
+    let body: unknown;
+    try {
+      body = await readBoundedJsonBody(req, MAX_JSON_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        req.resume();
+        sendPactError(
+          req,
+          res,
+          413,
+          "request.body_too_large",
+          err.message,
+          { ...secHeaders, Connection: "close" },
+          () => {
+            req.socket?.end();
+          },
+        );
+        return;
+      }
+      sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
+      return;
+    }
+    try {
+      const parsed = parseConservationLedgerRequest(body);
+      const result = evaluateConservationLedger(parsed, "evaluated");
+      sendJson(req, res, 200, result, { ...secHeaders, "Cache-Control": "no-store" });
+    } catch (err) {
+      if (err instanceof ConservationLedgerValidationError) {
+        sendPactError(req, res, 400, err.code, err.message, secHeaders);
+        return;
+      }
+      sendPactError(req, res, 400, "ledger.invalid_request", "Invalid conservation ledger request", secHeaders);
+    }
     return;
   }
 

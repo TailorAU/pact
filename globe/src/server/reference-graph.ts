@@ -1,5 +1,9 @@
 import type { EpistemicRecordInput, ProjectedNode4D } from "../ports/epistemic-graph.js";
 import { projectEpistemicGraph4D } from "../slices/graph/index.js";
+import {
+  getStandardsPhysicsBindingsForGraphNode,
+  type StandardPhysicsBinding,
+} from "../slices/physics/index.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
 
 export interface ReferenceEpistemicMeta {
@@ -11,6 +15,7 @@ export interface ReferenceEpistemicMeta {
   readonly effectiveAt: string;
   readonly dependsOn: readonly string[];
   readonly leanProofIds?: readonly string[];
+  readonly standardsPhysicsBindings?: readonly StandardPhysicsBinding[];
 }
 
 export interface EnrichedGraphEdge {
@@ -392,6 +397,7 @@ const metadataNullProto: Record<string, ReferenceEpistemicMeta> = Object.create(
   ReferenceEpistemicMeta
 >;
 for (const entry of REFERENCE_SEEDS) {
+  const stdBindings = getStandardsPhysicsBindingsForGraphNode(entry.record.id);
   metadataNullProto[entry.record.id] = {
     id: entry.record.id,
     title: entry.record.title,
@@ -401,6 +407,7 @@ for (const entry of REFERENCE_SEEDS) {
     effectiveAt: entry.record.effectiveAt,
     dependsOn: entry.record.dependsOn,
     ...(entry.leanProofIds ? { leanProofIds: entry.leanProofIds } : {}),
+    ...(stdBindings.length > 0 ? { standardsPhysicsBindings: stdBindings } : {}),
   };
 }
 

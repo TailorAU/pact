@@ -193,7 +193,7 @@ export function buildEsriImageryQueryUrl(lat: number, lon: number): string {
     geometryType: "esriGeometryPoint",
     inSR: "4326",
     spatialRel: "esriSpatialRelIntersects",
-    outFields: "SRC_DATE2,SRC_RES,NICE_NAME,SRC_DESC,MIN_MAP_LEVEL,MAX_MAP_LEVEL",
+    outFields: "SRC_DATE,SRC_DATE2,SRC_RES,NICE_NAME,NICE_DESC,SRC_DESC,MinMapLevel,MaxMapLevel",
     returnGeometry: "false",
   });
   return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/0/query?${params.toString()}`;
@@ -293,14 +293,33 @@ export function parseEsriImageryMetadataResponse(
 
   for (const attrs of records) {
     const captureDate = normalizeEsriCaptureDate(
-      attrs["SRC_DATE2"] ?? attrs["SRC_DATE"] ?? attrs["CaptureDate"],
+      attrs["SRC_DATE2"] ??
+        attrs["SRC_DATE"] ??
+        attrs["DATE (YYYYMMDD)"] ??
+        attrs["CaptureDate"],
     );
-    const resolutionM = parsePositiveNumber(attrs["SRC_RES"] ?? attrs["Resolution"]);
+    const resolutionM = parsePositiveNumber(
+      attrs["SRC_RES"] ?? attrs["RESOLUTION (M)"] ?? attrs["Resolution"],
+    );
     const maxZoom = parseZoomLevel(
-      attrs["MAX_ZOOM"] ?? attrs["MAX_MAP_LEVEL"] ?? attrs["MaxZoom"] ?? attrs["MaxMapLevel"],
+      attrs["MAX_ZOOM"] ??
+        attrs["MaxZoom"] ??
+        attrs["MaxMapLevel"] ??
+        attrs["MAX_MAP_LEVEL"] ??
+        attrs["MAX_LEVEL"],
     );
-    const niceName = cleanString(attrs["NICE_NAME"] ?? attrs["NiceName"], 120);
-    const srcDesc = cleanString(attrs["SRC_DESC"] ?? attrs["SourceDesc"] ?? attrs["SOURCE_INFO"], 160);
+    const niceName = cleanString(
+      attrs["NICE_NAME"] ?? attrs["NiceName"] ?? attrs["SOURCE"] ?? attrs["Source"],
+      120,
+    );
+    const srcDesc = cleanString(
+      attrs["NICE_DESC"] ??
+        attrs["SRC_DESC"] ??
+        attrs["SourceDesc"] ??
+        attrs["SOURCE_INFO"] ??
+        attrs["SOURCE"],
+      160,
+    );
     const source = niceName ?? srcDesc;
 
     // Prefer records that have a real captureDate, finer resolution (smaller m), and higher maxZoom

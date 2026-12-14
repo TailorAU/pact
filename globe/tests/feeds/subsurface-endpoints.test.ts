@@ -6,6 +6,7 @@ import {
   buildAuEnergyResponse,
   buildAuGeologyResponse,
   buildDemProfile,
+  buildEsriImageryQueryUrl,
   buildFallbackImageryMetadata,
   buildLiveImageryMetadata,
   CURATED_AU_AQUIFERS,
@@ -275,6 +276,32 @@ test("Imagery metadata: coordinate validation, SRC_DATE2 normalization, Esri par
   const liveUndated = buildLiveImageryMetadata(-27.47, 153.02, undated);
   assert.equal(liveUndated.captureDate, null);
   assert.equal(liveUndated.verified, false);
+
+  // Verify query URL uses Esri PascalCase MinMapLevel,MaxMapLevel (never uppercase MIN_MAP_LEVEL)
+  const queryUrl = buildEsriImageryQueryUrl(-27.47, 153.02);
+  assert.ok(queryUrl.includes("MinMapLevel"));
+  assert.ok(queryUrl.includes("MaxMapLevel"));
+  assert.equal(queryUrl.includes("MIN_MAP_LEVEL"), false);
+
+  // Esri identify response with real alias keys ("DATE (YYYYMMDD)", "RESOLUTION (M)", "SOURCE", "NICE_DESC")
+  const identifyAliases = parseEsriImageryMetadataResponse({
+    results: [
+      {
+        attributes: {
+          "DATE (YYYYMMDD)": "20251117",
+          "RESOLUTION (M)": "0.34",
+          SOURCE: "Maxar",
+          NICE_DESC: "Maxar Vivid 34cm",
+          MaxMapLevel: "19",
+        },
+      },
+    ],
+  });
+  assert.ok(identifyAliases);
+  assert.equal(identifyAliases.captureDate, "2025-11-17");
+  assert.equal(identifyAliases.resolutionM, 0.34);
+  assert.equal(identifyAliases.maxZoom, 19);
+  assert.equal(identifyAliases.source, "Maxar");
 
   // Honest fallback
   const fallback = buildFallbackImageryMetadata(-27.47, 153.02, "2026-12-14T10:00:00.000Z");

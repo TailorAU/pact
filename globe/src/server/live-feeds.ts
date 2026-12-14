@@ -1624,17 +1624,23 @@ export function createLiveTelemetryHandlers(
         try {
           const cached = await imageryMetaCache.getOrLoad(cacheKey, async () => {
             const sharedController = new AbortController();
-            const queryBytes = await fetchBoundedBuffer(
-              fetchImpl,
-              buildEsriImageryQueryUrl(coords.lat, coords.lon),
-              MAX_JSON_STREAM_BYTES,
-              imageryMetaTimeoutMs,
-              sharedController.signal,
-              jsonHeaders,
-            );
-            let parsed = parseEsriImageryMetadataResponse(
-              JSON.parse(Buffer.from(queryBytes).toString("utf8")),
-            );
+            let parsed = null;
+            try {
+              const queryBytes = await fetchBoundedBuffer(
+                fetchImpl,
+                buildEsriImageryQueryUrl(coords.lat, coords.lon),
+                MAX_JSON_STREAM_BYTES,
+                imageryMetaTimeoutMs,
+                sharedController.signal,
+                jsonHeaders,
+              );
+              parsed = parseEsriImageryMetadataResponse(
+                JSON.parse(Buffer.from(queryBytes).toString("utf8")),
+              );
+            } catch {
+              // Fall through to MapServer/identify if primary layer-0 query fails or errors.
+              parsed = null;
+            }
             if (!parsed || parsed.captureDate === null) {
               try {
                 const identifyBytes = await fetchBoundedBuffer(

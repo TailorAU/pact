@@ -1447,6 +1447,53 @@ test("Public-truth subsurface & site HTTP endpoints: live DEM tiles/profile, Esr
     assert.ok(energyJson.pipelines.some((p) => p.code === "QGP"));
     assert.ok(energyJson.facilities.length >= 4);
     assert.equal(energyJson.summary.totalNemDemandMw, 6412.3);
+
+    // 6. Esri MapServer/0/query HTTP 200 {"error":...} falls through to MapServer/identify with real alias keys
+    let queryCalls = 0;
+    let identifyCalls = 0;
+    const identifyFallbackHandlers = createLiveTelemetryHandlers({
+      now: () => nowMs,
+      timeoutMs: 2_000,
+      fetchImpl: async (input) => {
+        const u = new URL(input);
+        if (u.pathname.endsWith("/MapServer/0/query")) {
+          queryCalls += 1;
+          return makeStreamingMockResponse(
+            200,
+            JSON.stringify({ error: { code: 400, message: "Failed to execute query." } }),
+          );
+        }
+        if (u.pathname.endsWith("/MapServer/identify")) {
+          identifyCalls += 1;
+          return makeStreamingMockResponse(
+            200,
+            JSON.stringify({
+              results: [
+                {
+                  attributes: {
+                    "DATE (YYYYMMDD)": "20251117",
+                    "RESOLUTION (M)": "0.34",
+                    SOURCE: "Maxar",
+                    SOURCE_INFO: "Maxar Vivid",
+                    MaxMapLevel: "19",
+                  },
+                },
+              ],
+            }),
+          );
+        }
+        return makeStreamingMockResponse(404, "not found");
+      },
+    });
+    const fallbackMeta = await identifyFallbackHandlers.imageryMetadata({ lat: -27.47, lon: 153.02 });
+    assert.equal(queryCalls, 1);
+    assert.equal(identifyCalls, 1);
+    assert.equal(fallbackMeta.mode, "live");
+    assert.equal(fallbackMeta.captureDate, "2025-11-17");
+    assert.equal(fallbackMeta.resolutionM, 0.34);
+    assert.equal(fallbackMeta.maxZoom, 19);
+    assert.equal(fallbackMeta.verified, true);
+    assert.equal(fallbackMeta.source, "Maxar");
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

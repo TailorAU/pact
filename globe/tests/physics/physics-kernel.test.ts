@@ -291,4 +291,22 @@ test("PactPhysics manifest has exact 1:1 parity with globe/proofs/PactPhysics/Au
   for (const tid of ledgerSample.theoremIds) {
     assert.equal(validIds.has(tid), true, `Ledger references unknown theoremId ${tid}`);
   }
+
+  // Static scan: EVERY `lean4:physics:*` string literal anywhere in globe/src/slices/physics/*.ts must exist in PACT_PHYSICS_THEOREMS
+  const physicsSliceDir = path.join(GLOBE_PACKAGE_ROOT, "src", "slices", "physics");
+  const literalRe = /lean4:physics:[a-z0-9_]+:[a-z0-9_]+/g;
+  let scannedLiterals = 0;
+  for (const entry of fs.readdirSync(physicsSliceDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".ts")) continue;
+    const src = fs.readFileSync(path.join(physicsSliceDir, entry.name), "utf8");
+    for (const match of src.matchAll(literalRe)) {
+      scannedLiterals += 1;
+      assert.equal(
+        validIds.has(match[0]),
+        true,
+        `Stale/unknown theoremId literal '${match[0]}' in globe/src/slices/physics/${entry.name}`,
+      );
+    }
+  }
+  assert.ok(scannedLiterals >= 20, `Expected >= 20 scanned lean4:physics:* literals, found ${scannedLiterals}`);
 });

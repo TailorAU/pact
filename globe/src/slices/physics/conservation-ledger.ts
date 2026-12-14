@@ -583,7 +583,7 @@ export function evaluateConservationLedger(
           assetViolations.push({
             assetId: asset.assetId,
             law: "SECOND_LAW_CARNOT",
-            theoremId: "lean4:physics:thermo:carnot_efficiency_bound",
+            theoremId: "lean4:physics:thermo:carnot_efficiency_upper_bound",
             residualRational: [excess[0].toString(), excess[1].toString()],
             residualApprox: Number(qToNumber(excess).toPrecision(8)),
             detail: "Second Law Carnot violation: thermal conversion efficiency exceeds 1 - T_c / T_h.",

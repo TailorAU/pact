@@ -463,7 +463,16 @@ public static class PactOob1Cbor
 
             case PactCborTextString t:
             {
-                byte[] utf8 = StrictUtf8.GetBytes(t.Value);
+                byte[] utf8;
+                try
+                {
+                    utf8 = StrictUtf8.GetBytes(t.Value);
+                }
+                catch (EncoderFallbackException ex)
+                {
+                    throw new PactOob1CborException("Invalid UTF-16 surrogate in CBOR text string.", innerException: ex);
+                }
+
                 WriteHead(output, 3, (ulong)utf8.Length);
                 output.Write(utf8);
                 break;

@@ -52,7 +52,7 @@ public sealed record ReassembledFrameResult(string FrameId, int TotalSegments, b
 /// </summary>
 public static partial class PactOob1Framing
 {
-    [GeneratedRegex(@"^P1F\.([A-Za-z0-9_-]{6})\.([1-9][0-9]*)/([1-9][0-9]*)\.([0-9a-f]{4})\.([A-Za-z0-9_-]+)$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\AP1F\.([A-Za-z0-9_-]{6})\.([1-9][0-9]*)/([1-9][0-9]*)\.([0-9a-f]{4})\.([A-Za-z0-9_-]+)\z", RegexOptions.CultureInvariant)]
     private static partial Regex AsciiFrameRegex();
 
     /// <summary>
@@ -129,13 +129,15 @@ public static partial class PactOob1Framing
 
         string frameId = PactOob1Crypto.EncodeBase64Url(frameIdBytes4); // exact 6 chars
         string fullB64 = PactOob1Crypto.EncodeBase64Url(payloadBytes);
-        int total = (fullB64.Length + maxChunkChars - 1) / maxChunkChars;
-        if (total < 1 || total > PactOob1Constants.MaxSegments)
+        long totalLong = ((long)fullB64.Length + maxChunkChars - 1L) / maxChunkChars;
+        if (totalLong < 1 || totalLong > PactOob1Constants.MaxSegments)
         {
             throw new PactOob1FramingException(
                 PactOob1ErrorCodes.FrameMalformed,
-                $"Segment count {total} exceeds PACT-OOB-1 limit (1..{PactOob1Constants.MaxSegments}).");
+                $"Segment count {totalLong} exceeds PACT-OOB-1 limit (1..{PactOob1Constants.MaxSegments}).");
         }
+
+        int total = (int)totalLong;
 
         string[] frames = new string[total];
         for (int i = 0; i < total; i++)
@@ -270,13 +272,15 @@ public static partial class PactOob1Framing
             throw new PactOob1FramingException(PactOob1ErrorCodes.FrameMalformed, "maxChunkBytes must be >= 1.");
         }
 
-        int total = (payloadBytes.Length + maxChunkBytes - 1) / maxChunkBytes;
-        if (total < 1 || total > PactOob1Constants.MaxSegments)
+        long totalLong = ((long)payloadBytes.Length + maxChunkBytes - 1L) / maxChunkBytes;
+        if (totalLong < 1 || totalLong > PactOob1Constants.MaxSegments)
         {
             throw new PactOob1FramingException(
                 PactOob1ErrorCodes.FrameMalformed,
-                $"Segment count {total} exceeds PACT-OOB-1 limit (1..{PactOob1Constants.MaxSegments}).");
+                $"Segment count {totalLong} exceeds PACT-OOB-1 limit (1..{PactOob1Constants.MaxSegments}).");
         }
+
+        int total = (int)totalLong;
 
         byte[][] frames = new byte[total][];
         for (int i = 0; i < total; i++)

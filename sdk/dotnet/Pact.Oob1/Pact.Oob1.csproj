@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+
+    <PackageId>Pact.Oob1</PackageId>
+    <Version>0.1.0-draft</Version>
+    <Authors>PACT Protocol Contributors</Authors>
+    <Description>Transport-agnostic .NET 10 implementation of the PACT-OOB-1 compact out-of-band signed/encrypted envelope and framing profile (RFC 8949 §4.2 deterministic CBOR, ES256, ECDH-ES+A256GCM, P1/P1F/binary framing).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/TailorAU/pact</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/TailorAU/pact</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>pact;oob;cbor;es256;ecdh;aes-gcm;offline;framing</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

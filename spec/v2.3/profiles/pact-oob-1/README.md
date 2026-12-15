@@ -44,7 +44,13 @@ node spec/v2.3/profiles/pact-oob-1/generate-vectors.mjs --check
 
 ## Cross-Language Interoperability Guide
 
-### .NET 10 (`System.Formats.Cbor` & `System.Security.Cryptography`)
+### .NET 10 Reference SDK (`sdk/dotnet/Pact.Oob1/`)
+
+A complete, zero-external-dependency MIT `.NET 10` library and 14/14 conformance parity xUnit suite lives at [`sdk/dotnet/Pact.Oob1/`](../../../../sdk/dotnet/Pact.Oob1/README.md):
+
+```bash
+dotnet test sdk/dotnet/Pact.Oob1.Tests/Pact.Oob1.Tests.csproj --configuration Release --verbosity normal
+```
 
 Every primitive in `PACT-OOB-1` maps directly to .NET 10 BCL types with zero third-party packages:
 

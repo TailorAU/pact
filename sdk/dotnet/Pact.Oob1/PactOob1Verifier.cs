@@ -7,8 +7,9 @@ namespace Pact.Oob1;
 /// <summary>
 /// Replay-protection state store enforcing per-<c>kid</c> strictly monotonic sequence numbers
 /// (<c>seq &gt; last_seen_seq</c>) and seen-nonce rejection.
-/// Implementations MUST keep <see cref="TryCheck"/> side-effect-free; state MUST only mutate in <see cref="Commit"/>
-/// after full cryptographic, freshness, and semantic validation has succeeded.
+/// Implementations MUST keep <see cref="TryCheck"/> side-effect-free and MUST perform an atomic
+/// re-check and state mutation inside <see cref="TryCommit"/> so concurrent verification of the same
+/// or out-of-order envelopes cannot double-accept or roll back <c>last_seen_seq</c>.
 /// </summary>
 public interface IPactOob1ReplayStore
 {
@@ -25,13 +26,17 @@ public interface IPactOob1ReplayStore
     bool TryCheck(string kid, ulong seq, ReadOnlySpan<byte> nonce, out string? errorCode, out string? reason);
 
     /// <summary>
-    /// Atomically commits an accepted <paramref name="seq"/> and <paramref name="nonce"/> for <paramref name="kid"/>.
-    /// Called ONLY after full envelope verification passes.
+    /// Atomically re-checks monotonicity and nonce uniqueness, then commits <paramref name="seq"/> and
+    /// <paramref name="nonce"/> for <paramref name="kid"/>.
+    /// Called ONLY after full cryptographic, freshness, and semantic validation passes.
     /// </summary>
     /// <param name="kid">Signer key identifier.</param>
     /// <param name="seq">Accepted sequence number.</param>
     /// <param name="nonce">Accepted nonce bytes.</param>
-    void Commit(string kid, ulong seq, ReadOnlySpan<byte> nonce);
+    /// <param name="errorCode">Populated with <c>oob.replay_seq</c> or <c>oob.replay_nonce</c> if a concurrent commit raced ahead.</param>
+    /// <param name="reason">Populated with diagnostic details on rejection.</param>
+    /// <returns><c>true</c> if committed atomically; <c>false</c> if rejected due to replay or non-monotonic <paramref name="seq"/>.</returns>
+    bool TryCommit(string kid, ulong seq, ReadOnlySpan<byte> nonce, out string? errorCode, out string? reason);
 }
 
 /// <summary>
@@ -49,32 +54,21 @@ public sealed class InMemoryPactOob1ReplayStore : IPactOob1ReplayStore
         string nonceHex = Convert.ToHexStringLower(nonce);
         lock (_gate)
         {
-            if (_lastSeqByKid.TryGetValue(kid, out ulong lastSeq) && seq <= lastSeq)
-            {
-                errorCode = PactOob1ErrorCodes.ReplaySeq;
-                reason = $"Non-monotonic seq for {kid}: got {seq}, last seen {lastSeq}.";
-                return false;
-            }
-
-            if (_seenNoncesByKid.TryGetValue(kid, out HashSet<string>? seen) && seen.Contains(nonceHex))
-            {
-                errorCode = PactOob1ErrorCodes.ReplayNonce;
-                reason = $"Replayed nonce for {kid}: {nonceHex}.";
-                return false;
-            }
-
-            errorCode = null;
-            reason = null;
-            return true;
+            return TryCheckLocked(kid, seq, nonceHex, out errorCode, out reason);
         }
     }
 
     /// <inheritdoc />
-    public void Commit(string kid, ulong seq, ReadOnlySpan<byte> nonce)
+    public bool TryCommit(string kid, ulong seq, ReadOnlySpan<byte> nonce, out string? errorCode, out string? reason)
     {
         string nonceHex = Convert.ToHexStringLower(nonce);
         lock (_gate)
         {
+            if (!TryCheckLocked(kid, seq, nonceHex, out errorCode, out reason))
+            {
+                return false;
+            }
+
             _lastSeqByKid[kid] = seq;
             if (!_seenNoncesByKid.TryGetValue(kid, out HashSet<string>? seen))
             {
@@ -83,7 +77,29 @@ public sealed class InMemoryPactOob1ReplayStore : IPactOob1ReplayStore
             }
 
             seen.Add(nonceHex);
+            return true;
         }
+    }
+
+    private bool TryCheckLocked(string kid, ulong seq, string nonceHex, out string? errorCode, out string? reason)
+    {
+        if (_lastSeqByKid.TryGetValue(kid, out ulong lastSeq) && seq <= lastSeq)
+        {
+            errorCode = PactOob1ErrorCodes.ReplaySeq;
+            reason = $"Non-monotonic seq for {kid}: got {seq}, last seen {lastSeq}.";
+            return false;
+        }
+
+        if (_seenNoncesByKid.TryGetValue(kid, out HashSet<string>? seen) && seen.Contains(nonceHex))
+        {
+            errorCode = PactOob1ErrorCodes.ReplayNonce;
+            reason = $"Replayed nonce for {kid}: {nonceHex}.";
+            return false;
+        }
+
+        errorCode = null;
+        reason = null;
+        return true;
     }
 
     /// <summary>
@@ -631,8 +647,14 @@ public static class PactOob1Verifier
             return PactOob1VerificationResult.Fail(bodyErrorCode!, bodyErrorReason!);
         }
 
-        // Commit replay state ONLY after every cryptographic, freshness, replay, and semantic check passes.
-        options.ReplayStore?.Commit(kid, seqInt.Value, nonceBstr.Memory.Span);
+        // Atomically re-check and commit replay state ONLY after every cryptographic, freshness, replay, and semantic check passes.
+        if (options.ReplayStore is not null
+            && !options.ReplayStore.TryCommit(kid, seqInt.Value, nonceBstr.Memory.Span, out string? commitCode, out string? commitReason))
+        {
+            return PactOob1VerificationResult.Fail(
+                commitCode ?? PactOob1ErrorCodes.ReplaySeq,
+                commitReason ?? "Replay protection rejected concurrent or non-monotonic commit.");
+        }
 
         var envelope = new PactOob1SignedEnvelope(
             Version: PactOob1Constants.Version,
@@ -960,8 +982,12 @@ public static class PactOob1Verifier
                 if (pendingEscalation is not null)
                 {
                     bool idMatches = string.Equals(pendingEscalation.EscalationId, escalationId, StringComparison.Ordinal);
-                    bool challengeMatches = pendingEscalation.ChallengeNonce.AsSpan().SequenceEqual(chBstr.Memory.Span);
-                    bool digestMatches = pendingEscalation.ActionDigest.AsSpan().SequenceEqual(digestBstr.Memory.Span);
+                    bool challengeMatches = CryptographicOperations.FixedTimeEquals(
+                        pendingEscalation.ChallengeNonce,
+                        chBstr.Memory.Span);
+                    bool digestMatches = CryptographicOperations.FixedTimeEquals(
+                        pendingEscalation.ActionDigest,
+                        digestBstr.Memory.Span);
                     if (!idMatches || !challengeMatches || !digestMatches)
                     {
                         errorCode = PactOob1ErrorCodes.EscalationBindingMismatch;

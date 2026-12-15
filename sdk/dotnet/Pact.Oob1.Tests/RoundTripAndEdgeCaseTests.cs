@@ -330,4 +330,126 @@ public sealed class RoundTripAndEdgeCaseTests
         Assert.False(missingKeyRes.Ok);
         Assert.Equal(PactOob1ErrorCodes.E2eDecryptFailed, missingKeyRes.ErrorCode);
     }
+
+    [Fact]
+    public async Task ReplayStore_ConcurrentVerifyNeverDoubleAccepts_And_NeverRollsBackSeq()
+    {
+        var (keySet, signerPriv, _) = CreateFreshKeySet();
+        long now = 1797300000;
+
+        // Direct monotonic rollback guard
+        var store = new InMemoryPactOob1ReplayStore();
+        Assert.True(store.TryCommit("k1", 10, RandomNumberGenerator.GetBytes(12), out _, out _));
+        Assert.False(store.TryCommit("k1", 5, RandomNumberGenerator.GetBytes(12), out string? errCode, out _));
+        Assert.Equal(PactOob1ErrorCodes.ReplaySeq, errCode);
+        Assert.Equal(10UL, store.GetLastSeq("k1"));
+
+        // 50 rounds x 8 concurrent threads racing on the exact same valid envelope
+        var raceStore = new InMemoryPactOob1ReplayStore();
+        for (int round = 1; round <= 50; round++)
+        {
+            var body = new MandateRevoke("agent", $"agent-{round}", "drill", (ulong)now);
+            PactOob1SignResult signed = PactOob1Verifier.Sign(
+                "live-node-sig-1",
+                body,
+                seq: (ulong)round,
+                nonce: RandomNumberGenerator.GetBytes(12),
+                iat: (ulong)now,
+                exp: (ulong)(now + 300),
+                privateKeyBytes32: signerPriv);
+
+            var opts = new PactOob1VerificationOptions
+            {
+                PinnedKeys = keySet,
+                NowUnixSeconds = now,
+                ReplayStore = raceStore,
+            };
+
+            const int threadCount = 8;
+            using var barrier = new Barrier(threadCount);
+            var results = new PactOob1VerificationResult[threadCount];
+
+            Task[] tasks = Enumerable.Range(0, threadCount).Select(idx => Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                results[idx] = PactOob1Verifier.VerifyOffline(signed.CborBytes, opts);
+            })).ToArray();
+            await Task.WhenAll(tasks);
+
+            Assert.Equal(1, results.Count(r => r.Ok));
+            foreach (PactOob1VerificationResult rejected in results.Where(r => !r.Ok))
+            {
+                Assert.True(
+                    rejected.ErrorCode is PactOob1ErrorCodes.ReplaySeq or PactOob1ErrorCodes.ReplayNonce,
+                    $"Unexpected error code under contention: {rejected.ErrorCode}");
+            }
+        }
+
+        Assert.Equal(50UL, raceStore.GetLastSeq("live-node-sig-1"));
+    }
+
+    [Fact]
+    public void ParseAsciiFrame_RejectsTrailingNewlines_And_MaxIntChunkDoesNotOverflow()
+    {
+        byte[] payload = [0xa1, 0x01, 0x01];
+        byte[] frameId = [0x01, 0x02, 0x03, 0x04];
+
+        string[] frames = PactOob1Framing.EncodeAsciiFrames(payload, frameId, maxChunkChars: int.MaxValue);
+        Assert.Single(frames);
+        byte[][] binFrames = PactOob1Framing.EncodeBinaryFrames(payload, frameId, maxChunkBytes: int.MaxValue);
+        Assert.Single(binFrames);
+
+        string valid = frames[0];
+        var lfEx = Assert.Throws<PactOob1FramingException>(() => PactOob1Framing.ParseAsciiFrame(valid + "\n"));
+        Assert.Equal(PactOob1ErrorCodes.FrameMalformed, lfEx.ErrorCode);
+
+        var crlfEx = Assert.Throws<PactOob1FramingException>(() => PactOob1Framing.ParseAsciiFrame(valid + "\r\n"));
+        Assert.Equal(PactOob1ErrorCodes.FrameMalformed, crlfEx.ErrorCode);
+    }
+
+    [Fact]
+    public void InvalidRecipientScalar_NullJwksEntries_And_LoneUtf16Surrogate_FailClosed()
+    {
+        var (keySet, signerPriv, _) = CreateFreshKeySet();
+        long now = 1797300000;
+
+        // Invalid 32-byte recipient scalars (d == 0 and d == n) fail closed with oob.e2e_decrypt_failed
+        var body = new MandateRevoke("agent", "agent-01", "drill", (ulong)now);
+        PactOob1SignResult signed = PactOob1Verifier.Sign(
+            "live-node-sig-1",
+            body,
+            seq: 1,
+            nonce: RandomNumberGenerator.GetBytes(12),
+            iat: (ulong)now,
+            exp: (ulong)(now + 300),
+            privateKeyBytes32: signerPriv);
+        PactOob1E2eEncryptResult encrypted = PactOob1Verifier.Encrypt(
+            signed.CborBytes,
+            keySet.FindByKid("live-node-enc-1")!);
+
+        byte[] zeroScalar = new byte[32];
+        byte[] orderScalar = PactOob1Crypto.BigIntegerToBytes32(PactOob1Crypto.P256N);
+        foreach (byte[] badScalar in new[] { zeroScalar, orderScalar })
+        {
+            PactOob1VerificationResult res = PactOob1Verifier.VerifyOffline(
+                encrypted.CborBytes,
+                new PactOob1VerificationOptions
+                {
+                    PinnedKeys = keySet,
+                    RecipientPrivateKeys = new Dictionary<string, byte[]> { ["live-node-enc-1"] = badScalar },
+                    NowUnixSeconds = now,
+                });
+            Assert.False(res.Ok);
+            Assert.Equal(PactOob1ErrorCodes.E2eDecryptFailed, res.ErrorCode);
+        }
+
+        // Null JWKS entries rejected cleanly without NRE
+        Assert.Throws<System.Text.Json.JsonException>(() => PactOob1PinnedKeySet.FromJson("{\"keys\":[null]}"));
+        Assert.Throws<ArgumentException>(() => new PactOob1PinnedKeySet([null!]));
+
+        // Lone UTF-16 surrogate rejected cleanly with PactOob1CborException (oob.non_canonical_cbor)
+        var cborEx = Assert.Throws<PactOob1CborException>(() =>
+            PactOob1Cbor.Encode(PactCborValue.FromString("\uD800")));
+        Assert.Equal(PactOob1ErrorCodes.NonCanonicalCbor, cborEx.ErrorCode);
+    }
 }

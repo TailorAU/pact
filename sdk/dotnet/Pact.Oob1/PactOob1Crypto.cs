@@ -238,7 +238,8 @@ public static class PactOob1Crypto
     }
 
     /// <summary>
-    /// Derives the NIST P-256 public point from a 32-byte big-endian private scalar <c>d</c>.
+    /// Derives the NIST P-256 public point from a 32-byte big-endian private scalar <c>d</c>
+    /// using constant-time platform elliptic-curve cryptography (<see cref="ECDiffieHellman"/>).
     /// </summary>
     /// <param name="privateKeyBytes32">Exact 32-byte P-256 private scalar in <c>[1, n - 1]</c>.</param>
     /// <returns>Derived <see cref="P256PublicKeyPoint"/>.</returns>
@@ -249,18 +250,53 @@ public static class PactOob1Crypto
             throw new ArgumentException("P-256 private scalar must be exact 32 bytes.", nameof(privateKeyBytes32));
         }
 
-        BigInteger d = BytesToBigInteger(privateKeyBytes32);
-        var pt = ScalarMultiply(d, (P256Gx, P256Gy));
-        if (pt is null || !IsOnP256Curve(pt.Value.X, pt.Value.Y))
+        if (!IsValidP256PrivateScalar(privateKeyBytes32))
         {
-            throw new InvalidOperationException("Failed to derive valid NIST P-256 public point.");
+            throw new ArgumentOutOfRangeException(nameof(privateKeyBytes32), "P-256 private scalar out of range [1, n-1].");
         }
 
-        byte[] xBytes = BigIntegerToBytes32(pt.Value.X);
-        byte[] yBytes = BigIntegerToBytes32(pt.Value.Y);
-        byte[] compressed = CompressP256Point(xBytes, yBytes);
-        byte[] uncompressed = EncodeUncompressedP256Point(xBytes, yBytes);
-        return new P256PublicKeyPoint(xBytes, yBytes, compressed, uncompressed);
+        byte[] dCopy = privateKeyBytes32.ToArray();
+        try
+        {
+            var ecParams = new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                D = dCopy,
+            };
+
+            using ECDiffieHellman ecdh = ECDiffieHellman.Create(ecParams);
+            ECParameters pubParams = ecdh.ExportParameters(includePrivateParameters: false);
+            byte[] xBytes = pubParams.Q.X!;
+            byte[] yBytes = pubParams.Q.Y!;
+            if (!IsOnP256Curve(xBytes, yBytes))
+            {
+                throw new CryptographicException("Failed to derive valid NIST P-256 public point.");
+            }
+
+            byte[] compressed = CompressP256Point(xBytes, yBytes);
+            byte[] uncompressed = EncodeUncompressedP256Point(xBytes, yBytes);
+            return new P256PublicKeyPoint(xBytes, yBytes, compressed, uncompressed);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dCopy);
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a 32-byte big-endian private scalar lies strictly within <c>[1, n - 1]</c>.
+    /// </summary>
+    /// <param name="privateKeyBytes32">Candidate 32-byte NIST P-256 private scalar.</param>
+    /// <returns><c>true</c> if valid; otherwise <c>false</c>.</returns>
+    public static bool IsValidP256PrivateScalar(ReadOnlySpan<byte> privateKeyBytes32)
+    {
+        if (privateKeyBytes32.Length != 32)
+        {
+            return false;
+        }
+
+        BigInteger d = BytesToBigInteger(privateKeyBytes32);
+        return d >= BigInteger.One && d < P256N;
     }
 
     /// <summary>
@@ -487,7 +523,7 @@ public static class PactOob1Crypto
     }
 
     /// <summary>
-    /// Signs message bytes with ES256 (ECDSA NIST P-256 + SHA-256) using <see cref="ECDsa"/>,
+    /// Signs message bytes with ES256 (ECDSA NIST P-256 + SHA-256) using constant-time platform <see cref="ECDsa"/>,
     /// returning an exact 64-byte IEEE P1363 (<c>r || s</c>) signature.
     /// </summary>
     /// <param name="privateKeyBytes32">Exact 32-byte NIST P-256 private scalar.</param>
@@ -495,16 +531,32 @@ public static class PactOob1Crypto
     /// <returns>Exact 64-byte IEEE P1363 signature.</returns>
     public static byte[] SignEs256P1363(ReadOnlySpan<byte> privateKeyBytes32, ReadOnlySpan<byte> messageBytes)
     {
-        P256PublicKeyPoint pub = DeriveP256PublicKey(privateKeyBytes32);
-        var ecParams = new ECParameters
+        if (privateKeyBytes32.Length != 32)
         {
-            Curve = ECCurve.NamedCurves.nistP256,
-            D = privateKeyBytes32.ToArray(),
-            Q = new ECPoint { X = pub.X, Y = pub.Y },
-        };
+            throw new ArgumentException("P-256 private scalar must be exact 32 bytes.", nameof(privateKeyBytes32));
+        }
 
-        using ECDsa ecdsa = ECDsa.Create(ecParams);
-        return SignEs256P1363(ecdsa, messageBytes);
+        if (!IsValidP256PrivateScalar(privateKeyBytes32))
+        {
+            throw new ArgumentOutOfRangeException(nameof(privateKeyBytes32), "P-256 private scalar out of range [1, n-1].");
+        }
+
+        byte[] dCopy = privateKeyBytes32.ToArray();
+        try
+        {
+            var ecParams = new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                D = dCopy,
+            };
+
+            using ECDsa ecdsa = ECDsa.Create(ecParams);
+            return SignEs256P1363(ecdsa, messageBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dCopy);
+        }
     }
 
     /// <summary>
@@ -651,28 +703,39 @@ public static class PactOob1Crypto
                 "Peer ECDH public key does not lie on NIST P-256 curve.");
         }
 
-        P256PublicKeyPoint localPub = DeriveP256PublicKey(privateKeyBytes32);
-        var localParams = new ECParameters
+        if (privateKeyBytes32.Length != 32 || !IsValidP256PrivateScalar(privateKeyBytes32))
         {
-            Curve = ECCurve.NamedCurves.nistP256,
-            D = privateKeyBytes32.ToArray(),
-            Q = new ECPoint { X = localPub.X, Y = localPub.Y },
-        };
-        var peerParams = new ECParameters
-        {
-            Curve = ECCurve.NamedCurves.nistP256,
-            Q = new ECPoint { X = peerPublicKeyX.ToArray(), Y = peerPublicKeyY.ToArray() },
-        };
-
-        using ECDiffieHellman localEcdh = ECDiffieHellman.Create(localParams);
-        using ECDiffieHellman peerEcdh = ECDiffieHellman.Create(peerParams);
-        byte[] secret = localEcdh.DeriveRawSecretAgreement(peerEcdh.PublicKey);
-        if (secret.Length != 32)
-        {
-            throw new CryptographicException($"ECDH P-256 shared secret must be 32 bytes (got {secret.Length}).");
+            throw new CryptographicException("Local ECDH P-256 private scalar must be 32 bytes in [1, n-1].");
         }
 
-        return secret;
+        byte[] dCopy = privateKeyBytes32.ToArray();
+        try
+        {
+            var localParams = new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                D = dCopy,
+            };
+            var peerParams = new ECParameters
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                Q = new ECPoint { X = peerPublicKeyX.ToArray(), Y = peerPublicKeyY.ToArray() },
+            };
+
+            using ECDiffieHellman localEcdh = ECDiffieHellman.Create(localParams);
+            using ECDiffieHellman peerEcdh = ECDiffieHellman.Create(peerParams);
+            byte[] secret = localEcdh.DeriveRawSecretAgreement(peerEcdh.PublicKey);
+            if (secret.Length != 32)
+            {
+                throw new CryptographicException($"ECDH P-256 shared secret must be 32 bytes (got {secret.Length}).");
+            }
+
+            return secret;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dCopy);
+        }
     }
 
     /// <summary>
@@ -722,25 +785,6 @@ public static class PactOob1Crypto
             throw new PactOob1Exception(keyCheck.ErrorCode!, keyCheck.Reason!);
         }
 
-        byte[] epkPriv;
-        if (ephemeralPrivateKeyBytes32.IsEmpty)
-        {
-            using var gen = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-            ECParameters generated = gen.ExportParameters(includePrivateParameters: true);
-            epkPriv = generated.D!;
-        }
-        else
-        {
-            if (ephemeralPrivateKeyBytes32.Length != 32)
-            {
-                throw new ArgumentException("Ephemeral private key must be exact 32 bytes.", nameof(ephemeralPrivateKeyBytes32));
-            }
-
-            epkPriv = ephemeralPrivateKeyBytes32.ToArray();
-        }
-
-        P256PublicKeyPoint epkPub = DeriveP256PublicKey(epkPriv);
-
         byte[] iv;
         if (ivBytes12.IsEmpty)
         {
@@ -756,10 +800,62 @@ public static class PactOob1Crypto
             iv = ivBytes12.ToArray();
         }
 
-        byte[] sharedSecret = ComputeEcdhP256SharedSecret(epkPriv, keyCheck.X!, keyCheck.Y!);
-        byte[] info = BuildE2eHkdfInfo(recipientKey.Kid, epkPub.Compressed);
+        byte[] epkCompressed;
+        byte[] sharedSecret;
+        var recipientParams = new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256,
+            Q = new ECPoint { X = keyCheck.X!, Y = keyCheck.Y! },
+        };
+
+        using (ECDiffieHellman recipientEcdh = ECDiffieHellman.Create(recipientParams))
+        {
+            if (ephemeralPrivateKeyBytes32.IsEmpty)
+            {
+                using ECDiffieHellman ephemeralEcdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+                ECParameters epkPubParams = ephemeralEcdh.ExportParameters(includePrivateParameters: false);
+                epkCompressed = CompressP256Point(epkPubParams.Q.X!, epkPubParams.Q.Y!);
+                sharedSecret = ephemeralEcdh.DeriveRawSecretAgreement(recipientEcdh.PublicKey);
+            }
+            else
+            {
+                if (ephemeralPrivateKeyBytes32.Length != 32)
+                {
+                    throw new ArgumentException("Ephemeral private key must be exact 32 bytes.", nameof(ephemeralPrivateKeyBytes32));
+                }
+
+                if (!IsValidP256PrivateScalar(ephemeralPrivateKeyBytes32))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(ephemeralPrivateKeyBytes32), "Ephemeral private scalar out of range [1, n-1].");
+                }
+
+                byte[] dCopy = ephemeralPrivateKeyBytes32.ToArray();
+                try
+                {
+                    using ECDiffieHellman ephemeralEcdh = ECDiffieHellman.Create(new ECParameters
+                    {
+                        Curve = ECCurve.NamedCurves.nistP256,
+                        D = dCopy,
+                    });
+                    ECParameters epkPubParams = ephemeralEcdh.ExportParameters(includePrivateParameters: false);
+                    epkCompressed = CompressP256Point(epkPubParams.Q.X!, epkPubParams.Q.Y!);
+                    sharedSecret = ephemeralEcdh.DeriveRawSecretAgreement(recipientEcdh.PublicKey);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(dCopy);
+                }
+            }
+        }
+
+        if (sharedSecret.Length != 32)
+        {
+            throw new CryptographicException($"ECDH P-256 shared secret must be 32 bytes (got {sharedSecret.Length}).");
+        }
+
+        byte[] info = BuildE2eHkdfInfo(recipientKey.Kid, epkCompressed);
         byte[] cek = DeriveE2eCek(sharedSecret, info);
-        byte[] aad = BuildE2eAad(recipientKey.Kid, epkPub.Compressed, iv);
+        byte[] aad = BuildE2eAad(recipientKey.Kid, epkCompressed, iv);
 
         byte[] ciphertext = new byte[plaintextSignedEnvelopeBytes.Length];
         byte[] tag = new byte[16];
@@ -773,7 +869,7 @@ public static class PactOob1Crypto
             Mode: PactOob1Constants.ModeEncrypted,
             Enc: PactOob1Constants.AllowedEncryptionAlgorithm,
             Rkid: recipientKey.Kid,
-            Epk: epkPub.Compressed,
+            Epk: epkCompressed,
             Iv: iv,
             Ciphertext: ciphertext,
             Tag: tag);
@@ -782,7 +878,7 @@ public static class PactOob1Crypto
         string asciiP1 = PactOob1Framing.EncodeSingleAscii(cborBytes);
 
         var intermediates = new PactOob1E2eIntermediates(
-            EpkCompressed: epkPub.Compressed.ToArray(),
+            EpkCompressed: epkCompressed.ToArray(),
             SharedSecret: sharedSecret,
             Salt: _e2eHkdfSalt.ToArray(),
             Info: info,
@@ -882,12 +978,12 @@ public static class PactOob1Crypto
                 null);
         }
 
-        if (recipientPrivateKeyBytes32.Length != 32)
+        if (recipientPrivateKeyBytes32.Length != 32 || !IsValidP256PrivateScalar(recipientPrivateKeyBytes32))
         {
             return new PactOob1E2eDecryptResult(
                 false,
                 PactOob1ErrorCodes.E2eDecryptFailed,
-                "Recipient private key must be exact 32 bytes.",
+                "Recipient private key must be a valid 32-byte NIST P-256 scalar in [1, n-1].",
                 null,
                 null);
         }

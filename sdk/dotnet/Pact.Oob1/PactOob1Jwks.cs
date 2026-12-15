@@ -175,11 +175,17 @@ public sealed class PactOob1PinnedKeySet
     private readonly List<PactOob1Jwk> _keys;
 
     /// <summary>Creates a pinned key set from the provided JWK entries.</summary>
-    /// <param name="keys">Pinned JWKs.</param>
+    /// <param name="keys">Pinned JWKs (cannot contain <c>null</c> entries).</param>
     public PactOob1PinnedKeySet(IEnumerable<PactOob1Jwk> keys)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        _keys = keys.ToList();
+        var list = keys.ToList();
+        if (list.Any(static k => k is null))
+        {
+            throw new ArgumentException("JWKS keys collection cannot contain null entries.", nameof(keys));
+        }
+
+        _keys = list;
     }
 
     /// <summary>Gets all pinned JWK entries in this key set.</summary>
@@ -222,12 +228,17 @@ public sealed class PactOob1PinnedKeySet
             throw new JsonException("JWKS document must contain a \"keys\" array.");
         }
 
-        return new PactOob1PinnedKeySet(doc.Keys);
+        if (doc.Keys.Any(static k => k is null))
+        {
+            throw new JsonException("JWKS \"keys\" array cannot contain null entries.");
+        }
+
+        return new PactOob1PinnedKeySet(doc.Keys!);
     }
 
     private sealed class JwksDocument
     {
         [JsonPropertyName("keys")]
-        public List<PactOob1Jwk>? Keys { get; init; }
+        public List<PactOob1Jwk?>? Keys { get; init; }
     }
 }

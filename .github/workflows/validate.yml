@@ -131,6 +131,21 @@ jobs:
           node spec/v2.3/profiles/pact-oob-1/test-oob-1.mjs
           node spec/v2.3/profiles/pact-oob-1/generate-vectors.mjs --check
 
+  validate-oob-1-dotnet:
+    name: v2.3 PACT-OOB-1 (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run .NET 10 PACT-OOB-1 14/14 conformance suite and NuGet pack check
+        run: |
+          dotnet test sdk/dotnet/Pact.Oob1.Tests/Pact.Oob1.Tests.csproj --configuration Release --verbosity normal
+          dotnet pack sdk/dotnet/Pact.Oob1/Pact.Oob1.csproj --configuration Release --no-build
+
   check-links:
     name: Check Markdown Links
     runs-on: ubuntu-latest

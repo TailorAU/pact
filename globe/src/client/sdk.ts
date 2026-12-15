@@ -27,6 +27,8 @@ import {
   type TwinFlightItem,
 } from "./digital-twin.js";
 import type {
+  ConfidentialSeamDemoOptions,
+  ConfidentialSeamDemoResult,
   FeatureSelectEvent,
   GeoJsonOverlaySpec,
   PactGlobeBasemap,
@@ -39,10 +41,16 @@ import type {
 import {
   fetchOrEvaluateConservationLedger,
   fetchPhysicsBoundary,
+  fetchPhysicsJwks,
   fetchStandardsPhysics,
   postPhysicsCounterfactual,
   postSeamProof,
 } from "./physics-client.js";
+import {
+  CONFIDENTIAL_SEAM_FLUX_IDS,
+  CONFIDENTIAL_SEAM_SAT_IDS,
+  executeConfidentialSeamDemo,
+} from "./physics-seam-demo.js";
 import {
   createPhysicsProvenancePanel,
   type PhysicsProvenancePanelController,
@@ -76,6 +84,8 @@ export type {
   Aabb3D,
   AltitudeMode,
   CameraOrientationInput,
+  ConfidentialSeamDemoOptions,
+  ConfidentialSeamDemoResult,
   ConservationLedgerRequest,
   ConservationLedgerResponse,
   ConservationViolation,
@@ -125,10 +135,18 @@ export type {
   PactGlobeInitialView,
   PermittedQuantum,
   PhysicsAssetClass,
+  PhysicsBoundaryResolveResponse,
   PhysicsCounterfactualRequest,
   PhysicsCounterfactualResponse,
+  PhysicsDataSourceProvenance,
   PhysicsInspectorOptions,
+  PhysicsJwksKey,
+  PhysicsJwksResponse,
+  PhysicsKeyTrustMode,
   PhysicsOpenHoldPoint,
+  PhysicsProofEvaluator,
+  PhysicsProofReceipt,
+  PhysicsResolveDataSources,
   PhysicsResolveRequest,
   PhysicsResolveResponse,
   PublicFeedsConfig,
@@ -137,9 +155,11 @@ export type {
   SatVolumeSpec,
   SatVolumeStatus,
   SeamCheckResult,
+  SeamDemoScenario,
   SeamProofCheckKind,
   SeamProofReceipt,
   SeamProofRequest,
+  SeamProofResponse,
   SerializedQInterval,
   SerializedRational,
   StandardPhysicsBinding,
@@ -187,13 +207,29 @@ export {
 export {
   fetchOrEvaluateConservationLedger,
   fetchPhysicsBoundary,
+  fetchPhysicsJwks,
   fetchStandardsPhysics,
+  isPhysicsProofReceipt,
   PactPhysicsApiError,
+  PHYSICS_PROOF_EVALUATOR_ID,
   postPhysicsCounterfactual,
   postSeamProof,
   type PhysicsClientCallOptions,
   type PhysicsFetchLike,
 } from "./physics-client.js";
+
+export {
+  buildConfidentialSeamDemoVisuals,
+  buildSyntheticTwoFabricSeamRequest,
+  CONFIDENTIAL_SEAM_ALL_CHECKS,
+  CONFIDENTIAL_SEAM_FLUX_IDS,
+  CONFIDENTIAL_SEAM_SAT_IDS,
+  executeConfidentialSeamDemo,
+  SYNTHETIC_FABRIC_A_LABEL,
+  SYNTHETIC_FABRIC_B_LABEL,
+  SYNTHETIC_SEAM_DEMO_LOCATION,
+  type ConfidentialSeamDemoHostAdapter,
+} from "./physics-seam-demo.js";
 
 export {
   barycentricInTriangle2D,
@@ -764,6 +800,16 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
           const cam = twin.getCameraView();
           return Number.isFinite(cam.lat) && Number.isFinite(cam.lon) ? { lat: cam.lat, lon: cam.lon } : null;
         },
+        onApplySeamVisuals: ({ satVolumes, fluxOverlays }) => {
+          twin.setSatVolumes(satVolumes);
+          twin.setFluxOverlays(fluxOverlays);
+        },
+        onClearSeamVisuals: () => {
+          clearConfidentialSeamDemo();
+        },
+        onFlyToSite: (loc) => {
+          flyToSeamDemoSite(loc);
+        },
       });
       body.append(physicsPanel.element);
       physicsDrawerEl.append(head, body);
@@ -1090,6 +1136,47 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     }
   }
 
+  function flyToSeamDemoSite(loc: { readonly lat: number; readonly lon: number }): void {
+    const r = getBodyPhysicalRadiusKm("earth");
+    const altKm = 0.56;
+    const tiltRad = 0.62;
+    const bearingRad = 0.14;
+    const groundShiftKm = altKm * Math.tan(tiltRad);
+    const shiftDeg = (groundShiftKm / r) * (180 / Math.PI);
+    const cosLat = Math.max(0.15, Math.cos(loc.lat * DEG2RAD));
+    twin.flyToBody("earth", {
+      latDeg: loc.lat - shiftDeg * Math.cos(bearingRad),
+      lonDeg: loc.lon - (shiftDeg * Math.sin(bearingRad)) / cosLat,
+      distanceKm: r + altKm,
+      tiltRad,
+      bearingRad,
+      durationMs: 900,
+    });
+  }
+
+  function clearConfidentialSeamDemo(): void {
+    for (const id of CONFIDENTIAL_SEAM_SAT_IDS) {
+      twin.removeSatVolume(id);
+    }
+    for (const id of CONFIDENTIAL_SEAM_FLUX_IDS) {
+      twin.removeFluxOverlay(id);
+    }
+  }
+
+  function handleRunConfidentialSeamDemo(
+    opts?: ConfidentialSeamDemoOptions,
+  ): Promise<ConfidentialSeamDemoResult> {
+    return executeConfidentialSeamDemo(
+      {
+        postSeamProof: (req) => postSeamProof(baseUrl, req, { signal: feedAbort.signal }),
+        setSatVolumes: (volumes) => twin.setSatVolumes(volumes),
+        setFluxOverlays: (overlays) => twin.setFluxOverlays(overlays),
+        flyToSite: (loc) => flyToSeamDemoSite(loc),
+      },
+      opts,
+    );
+  }
+
   return {
     sampleElevationM: (lat, lon) => twin.sampleElevationM(lat, lon),
     sampleElevationAsync: (lat, lon) => twin.sampleElevationAsync(lat, lon),
@@ -1122,6 +1209,9 @@ export function mountPactGlobe(el: HTMLElement, config: PactGlobeConfig = {}): P
     resolvePhysicsBoundary: (req) => fetchPhysicsBoundary(baseUrl, req, { signal: feedAbort.signal }),
     verifyPhysicsCounterfactual: (req) => postPhysicsCounterfactual(baseUrl, req, { signal: feedAbort.signal }),
     verifySeamProof: (req) => postSeamProof(baseUrl, req, { signal: feedAbort.signal }),
+    fetchPhysicsJwks: () => fetchPhysicsJwks(baseUrl, { signal: feedAbort.signal }),
+    runConfidentialSeamDemo: (opts) => handleRunConfidentialSeamDemo(opts),
+    clearConfidentialSeamDemo,
     fetchStandardsPhysicsBindings: (query) => fetchStandardsPhysics(baseUrl, query, { signal: feedAbort.signal }),
     evaluateConservationLedger: (req) => fetchOrEvaluateConservationLedger(baseUrl, req, { signal: feedAbort.signal }),
     openPhysicsInspector,

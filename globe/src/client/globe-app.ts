@@ -32,6 +32,10 @@ import {
   createPhysicsProvenancePanel,
 } from "./physics-drawer.js";
 import {
+  CONFIDENTIAL_SEAM_FLUX_IDS,
+  CONFIDENTIAL_SEAM_SAT_IDS,
+} from "./physics-seam-demo.js";
+import {
   listEmbodimentProfiles,
   shouldSpacebarTriggerEstop,
   STALE_ESTOP_SUPPRESS_WINDOW_MS,
@@ -49,6 +53,7 @@ import {
   type PovPollState,
 } from "../slices/ux/index.js";
 import {
+  getBodyPhysicalRadiusKm,
   getDefaultFocusDistanceKm,
   type SubsolarPointState,
   type TwinCameraState,
@@ -1006,6 +1011,35 @@ function bootGlobeApp(): void {
     getLocation: () => {
       const cam = twinController?.getCameraView();
       return cam && Number.isFinite(cam.lat) && Number.isFinite(cam.lon) ? { lat: cam.lat, lon: cam.lon } : null;
+    },
+    onApplySeamVisuals: ({ satVolumes, fluxOverlays }) => {
+      twinController?.setSatVolumes(satVolumes);
+      twinController?.setFluxOverlays(fluxOverlays);
+    },
+    onClearSeamVisuals: () => {
+      for (const id of CONFIDENTIAL_SEAM_SAT_IDS) {
+        twinController?.removeSatVolume(id);
+      }
+      for (const id of CONFIDENTIAL_SEAM_FLUX_IDS) {
+        twinController?.removeFluxOverlay(id);
+      }
+    },
+    onFlyToSite: (loc) => {
+      const earthR = getBodyPhysicalRadiusKm("earth");
+      const altKm = 0.56;
+      const tiltRad = 0.62;
+      const bearingRad = 0.14;
+      const groundShiftKm = altKm * Math.tan(tiltRad);
+      const shiftDeg = (groundShiftKm / earthR) * (180 / Math.PI);
+      const cosLat = Math.max(0.15, Math.cos((loc.lat * Math.PI) / 180));
+      twinController?.flyToBody("earth", {
+        latDeg: loc.lat - shiftDeg * Math.cos(bearingRad),
+        lonDeg: loc.lon - (shiftDeg * Math.sin(bearingRad)) / cosLat,
+        distanceKm: earthR + altKm,
+        tiltRad,
+        bearingRad,
+        durationMs: 900,
+      });
     },
   });
   const axiomsBody = createTextElement("div", "pg-axioms-nodes-host");

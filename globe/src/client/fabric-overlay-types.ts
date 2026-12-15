@@ -355,6 +355,18 @@ export interface PhysicsResolveRequest {
   readonly t?: string;
 }
 
+export interface PhysicsDataSourceProvenance {
+  readonly mode: "live" | "prior-fallback" | "fallback";
+  readonly provider: string;
+  readonly observationWindow?: string;
+}
+
+export interface PhysicsResolveDataSources {
+  readonly climate?: PhysicsDataSourceProvenance;
+  readonly terrain?: PhysicsDataSourceProvenance;
+  readonly corridors?: PhysicsDataSourceProvenance;
+}
+
 export interface PhysicsResolveResponse {
   readonly resolvedAt: string;
   readonly location: {
@@ -365,10 +377,17 @@ export interface PhysicsResolveResponse {
   };
   readonly windRegion: string;
   readonly lithologyPrior: string;
+  readonly sizingBasis?: string;
+  readonly climatologyDryBulbC?: SerializedQInterval;
+  readonly designExtremeDryBulbC?: SerializedQInterval;
+  readonly designExtremeWetBulbC?: SerializedQInterval;
   readonly intervals: {
     readonly windGustMs: SerializedQInterval;
     readonly dryBulbC: SerializedQInterval;
     readonly wetBulbC: SerializedQInterval;
+    readonly climatologyDryBulbC?: SerializedQInterval;
+    readonly designExtremeDryBulbC?: SerializedQInterval;
+    readonly designExtremeWetBulbC?: SerializedQInterval;
     readonly solarIrradianceWm2: SerializedQInterval;
     readonly distanceToCoastKm: SerializedQInterval;
     readonly corrosionClass: Iso9223CorrosionClass;
@@ -383,8 +402,52 @@ export interface PhysicsResolveResponse {
     readonly water: readonly CorridorReference[];
     readonly environmental: readonly CorridorReference[];
   };
+  readonly dataSources?: PhysicsResolveDataSources;
   readonly leanCompatible: true;
   readonly attribution: string;
+}
+
+export type PhysicsBoundaryResolveResponse = PhysicsResolveResponse;
+
+export type PhysicsProofEvaluator = "deterministic-bigint-interval-mirror-of-lean4-theorem";
+
+export type PhysicsKeyTrustMode = "ephemeral-process-key" | "configured-key";
+
+export interface PhysicsProofReceipt {
+  readonly receiptVersion: string;
+  readonly evaluator: PhysicsProofEvaluator;
+  readonly leanVersion: string;
+  readonly oleanManifestDigest: string;
+  readonly sourceBundleDigest: string;
+  readonly theoremIds: readonly string[];
+  readonly inputDigest: string;
+  readonly outputDigest: string;
+  readonly verdict: "PROVED" | "REJECTED" | "no_impact_confirmed" | "impact_identified" | "unconfirmed";
+  readonly executionAuthorised: false;
+  readonly statutorySignOffRequired: true;
+  readonly issuedAt: string;
+  readonly alg: string;
+  readonly signingKeyId: string;
+  readonly keyTrustMode: PhysicsKeyTrustMode;
+  readonly signature: string;
+}
+
+export interface PhysicsJwksKey {
+  readonly kty: string;
+  readonly crv?: string;
+  readonly x?: string;
+  readonly y?: string;
+  readonly kid?: string;
+  readonly alg?: string;
+  readonly use?: string;
+  readonly key_ops?: readonly string[];
+}
+
+export interface PhysicsJwksResponse {
+  readonly keys: readonly PhysicsJwksKey[];
+  readonly keyTrustMode?: PhysicsKeyTrustMode;
+  readonly issuer?: string;
+  readonly generatedAt?: string;
 }
 
 export type PhysicsAssetClass =
@@ -452,6 +515,7 @@ export interface PhysicsCounterfactualResponse {
   readonly statutorySignOffRequired: true;
   readonly statutoryRole: string;
   readonly executionAuthorised: false;
+  readonly proofReceipt?: PhysicsProofReceipt;
 }
 
 export type SeamProofCheckKind =
@@ -512,6 +576,7 @@ export interface SeamProofRequest {
   readonly proposedRevisionDigest: string;
   readonly opaqueScopeRef: string;
   readonly seamId: string;
+  readonly location?: PhysicsResolveRequest;
   readonly fabricABoundary: FabricBoundaryEnvelope;
   readonly fabricBBoundary: FabricBoundaryEnvelope;
   readonly permittedQuantum?: PermittedQuantum;
@@ -548,6 +613,33 @@ export interface SeamProofReceipt {
   readonly quantum_applied: PermittedQuantum;
   readonly checks: readonly SeamCheckResult[];
   readonly canonical_digest: string;
+  readonly resolvedLocation?: {
+    readonly lat: number;
+    readonly lon: number;
+    readonly elevM: number;
+    readonly t: string;
+  } | null;
+  readonly proofReceipt?: PhysicsProofReceipt;
+}
+
+export type SeamProofResponse = SeamProofReceipt;
+
+export type SeamDemoScenario = "clear" | "perturbed";
+
+export interface ConfidentialSeamDemoOptions {
+  readonly scenario?: SeamDemoScenario;
+  readonly location?: { readonly lat: number; readonly lon: number; readonly elevM?: number };
+  readonly flyToSite?: boolean;
+  readonly includeLocationInRequest?: boolean;
+}
+
+export interface ConfidentialSeamDemoResult {
+  readonly scenario: SeamDemoScenario;
+  readonly location: { readonly lat: number; readonly lon: number };
+  readonly request: SeamProofRequest;
+  readonly receipt: SeamProofReceipt;
+  readonly satVolumes: readonly SatVolumeSpec[];
+  readonly fluxOverlays: readonly FluxOverlaySpec[];
 }
 
 export interface StandardPhysicsBinding {
@@ -749,7 +841,7 @@ export interface Sat3dClashResult {
 }
 
 export interface PhysicsInspectorOptions {
-  readonly section?: "proofs" | "standards" | "counterfactual" | "ledger";
+  readonly section?: "seam" | "proofs" | "standards" | "counterfactual" | "ledger";
   readonly assetClass?: PhysicsAssetClass;
   readonly lat?: number;
   readonly lon?: number;
@@ -895,6 +987,9 @@ export interface PactGlobeHandle {
   resolvePhysicsBoundary(req: PhysicsResolveRequest): Promise<PhysicsResolveResponse>;
   verifyPhysicsCounterfactual(req: PhysicsCounterfactualRequest): Promise<PhysicsCounterfactualResponse>;
   verifySeamProof(req: SeamProofRequest): Promise<SeamProofReceipt>;
+  fetchPhysicsJwks(): Promise<PhysicsJwksResponse>;
+  runConfidentialSeamDemo(opts?: ConfidentialSeamDemoOptions): Promise<ConfidentialSeamDemoResult>;
+  clearConfidentialSeamDemo(): void;
   fetchStandardsPhysicsBindings(query?: StandardsPhysicsQuery): Promise<StandardsPhysicsResponse>;
   evaluateConservationLedger(req?: ConservationLedgerRequest): Promise<ConservationLedgerResponse>;
   openPhysicsInspector(opts?: PhysicsInspectorOptions): void;

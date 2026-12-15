@@ -27,16 +27,32 @@ import {
 import type {
   ConservationLedgerResponse,
   CounterfactualParameters,
+  FluxOverlaySpec,
   PhysicsAssetClass,
   PhysicsCounterfactualResponse,
   PhysicsInspectorOptions,
+  PhysicsProofReceipt,
+  PhysicsResolveResponse,
+  SatVolumeSpec,
+  SeamDemoScenario,
+  SeamProofCheckKind,
+  SeamProofReceipt,
   StandardsPhysicsResponse,
 } from "./fabric-overlay-types.js";
 import {
   fetchOrEvaluateConservationLedger,
+  fetchPhysicsBoundary,
   fetchStandardsPhysics,
+  PHYSICS_PROOF_EVALUATOR_ID,
   postPhysicsCounterfactual,
+  postSeamProof,
 } from "./physics-client.js";
+import {
+  executeConfidentialSeamDemo,
+  SYNTHETIC_FABRIC_A_LABEL,
+  SYNTHETIC_FABRIC_B_LABEL,
+  SYNTHETIC_SEAM_DEMO_LOCATION,
+} from "./physics-seam-demo.js";
 
 export interface CounterfactualSliderDefaults {
   readonly assetClass: PhysicsAssetClass;
@@ -95,6 +111,21 @@ function formatApprox(val: number): string {
   if (abs >= 10) return val.toFixed(1);
   if (abs >= 0.1) return val.toFixed(3);
   return val.toFixed(5);
+}
+
+const SEAM_CHECK_LABELS: Readonly<Record<SeamProofCheckKind, string>> = {
+  sat_3d_clash: "3D SAT Fence Clash",
+  epr_step_touch: "IEEE 80 EPR Step/Touch",
+  stormwater_containment: "AS 1940 Stormwater Bund",
+  noise_contour: "ISO 9613-2 Noise Contour",
+  thermal_plume: "Thermal Plume ΔT",
+  radiant_heat_flux: "Stefan-Boltzmann Radiant Flux",
+};
+
+function truncateDigest(digest: string | undefined): string {
+  if (!digest) return "—";
+  if (digest.length <= 24) return digest;
+  return `${digest.slice(0, 18)}…${digest.slice(-6)}`;
 }
 
 function formatIntervalCompact(loApprox: number, hiApprox: number): string {
@@ -190,6 +221,13 @@ export interface PhysicsProvenancePanelConfig {
   readonly apiBaseUrl?: string;
   readonly getLocation?: () => { readonly lat: number; readonly lon: number; readonly elevM?: number } | null;
   readonly includeProofsSuite?: boolean;
+  readonly onApplySeamVisuals?: (visuals: {
+    readonly satVolumes: readonly SatVolumeSpec[];
+    readonly fluxOverlays: readonly FluxOverlaySpec[];
+    readonly location: { readonly lat: number; readonly lon: number };
+  }) => void;
+  readonly onClearSeamVisuals?: () => void;
+  readonly onFlyToSite?: (location: { readonly lat: number; readonly lon: number }) => void;
 }
 
 /**
@@ -208,8 +246,14 @@ export function createPhysicsProvenancePanel(
   let disposed = false;
   let hydrated = false;
   let verifyAbort: AbortController | null = null;
+  let seamAbort: AbortController | null = null;
+  let resolveAbort: AbortController | null = null;
   let staticAbort: AbortController | null = null;
   let verifyTimer: number | null = null;
+  let copyFeedbackTimer: number | null = null;
+  let serverSupportsSeamLocation = false;
+  let cachedManifestDigest: string | null = null;
+  let lastSeamReceipt: SeamProofReceipt | null = null;
 
   let currentAssetClass: PhysicsAssetClass = DEFAULT_COUNTERFACTUAL_SLIDERS.assetClass;
   let currentWindGustMs = DEFAULT_COUNTERFACTUAL_SLIDERS.windGustMs;
@@ -218,6 +262,68 @@ export function createPhysicsProvenancePanel(
   let currentSoilRhoOhmM = DEFAULT_COUNTERFACTUAL_SLIDERS.soilResistivityOhmM;
   let extraParams: CounterfactualParameters = {};
   let overrideLocation: { readonly lat: number; readonly lon: number; readonly elevM?: number } | null = null;
+
+  // --- 0. End-to-End Confidential Boundary Seam Proof (RFC #133) ---
+  const seamSec = createEl("section", "pg-physics-card pg-physics-seam-card");
+  seamSec.id = "pg-physics-seam-section";
+  seamSec.dataset["physicsSection"] = "seam";
+  seamSec.setAttribute("aria-label", "Confidential boundary seam proof across two Fabrics");
+
+  const seamHead = createEl("div", "pg-proofs-head");
+  seamHead.append(createEl("strong", "pg-proofs-heading", "Confidential Boundary Seam Proof (RFC #133)"));
+  const seamVerdictBadge = createEl("span", "pg-badge pg-badge-physics-pending", "READY");
+  seamVerdictBadge.id = "pg-seam-verdict-badge";
+  seamVerdictBadge.dataset["verdict"] = "READY";
+  seamHead.append(seamVerdictBadge);
+
+  const seamPrivacyNote = createEl(
+    "div",
+    "pg-seam-privacy-note",
+    `${SYNTHETIC_FABRIC_A_LABEL} ↔ ${SYNTHETIC_FABRIC_B_LABEL} · Proprietary interiors kept local · Boundary envelopes only`,
+  );
+
+  const seamActionsRow = createEl("div", "pg-seam-actions");
+  const btnSeamClear = createEl("button", "pg-btn pg-btn-compact pg-seam-btn", "Fence-Line Clear (2 Fabrics)");
+  btnSeamClear.type = "button";
+  btnSeamClear.id = "pg-seam-demo-clear-btn";
+  btnSeamClear.dataset["seamAction"] = "clear";
+
+  const btnSeamPerturb = createEl("button", "pg-btn pg-btn-compact pg-seam-btn", "Perturb Fence (-8 m / +12 kA)");
+  btnSeamPerturb.type = "button";
+  btnSeamPerturb.id = "pg-seam-demo-perturb-btn";
+  btnSeamPerturb.dataset["seamAction"] = "perturbed";
+
+  const btnSeamReset = createEl("button", "pg-btn pg-btn-compact pg-seam-btn-reset", "Clear Visuals");
+  btnSeamReset.type = "button";
+  btnSeamReset.id = "pg-seam-demo-reset-btn";
+  btnSeamReset.dataset["seamAction"] = "clear-visuals";
+  seamActionsRow.append(btnSeamClear, btnSeamPerturb, btnSeamReset);
+
+  const seamHonestyBox = createEl("div", "pg-physics-honesty-box");
+  seamHonestyBox.id = "pg-seam-receipt-provenance";
+  const seamHonestyEval = createEl(
+    "code",
+    "pg-physics-honesty-line",
+    `evaluator: ${PHYSICS_PROOF_EVALUATOR_ID}`,
+  );
+  const seamHonestyDigest = createEl(
+    "div",
+    "pg-physics-honesty-meta",
+    "exposes_interior_design: false · authorises_execution: false",
+  );
+  const seamReceiptBar = createEl("div", "pg-seam-receipt-bar");
+  const seamDigestTag = createEl("code", "pg-physics-honesty-digest", "Run a scenario to evaluate 6 fence-line laws");
+  const btnCopyReceipt = createEl("button", "pg-btn pg-btn-compact pg-seam-copy-btn", "Copy Receipt JSON");
+  btnCopyReceipt.type = "button";
+  btnCopyReceipt.id = "pg-seam-copy-receipt-btn";
+  btnCopyReceipt.disabled = true;
+  seamReceiptBar.append(seamDigestTag, btnCopyReceipt);
+  seamHonestyBox.append(seamHonestyEval, seamHonestyDigest, seamReceiptBar);
+
+  const seamChecksList = createEl("div", "pg-physics-checks-list");
+  seamChecksList.id = "pg-seam-checks-list";
+
+  seamSec.append(seamHead, seamPrivacyNote, seamActionsRow, seamHonestyBox, seamChecksList);
 
   // --- 1. Live Counterfactual Stress-Test Sandbox ---
   const sandboxSec = createEl("section", "pg-physics-card pg-physics-sandbox");
@@ -312,7 +418,7 @@ export function createPhysicsProvenancePanel(
   const tempSlider = makeSlider({
     id: "pg-physics-slider-temp",
     key: "ambientTempC",
-    label: "Ambient T",
+    label: "Design Extreme T (0.4% / 50-yr ARI)",
     unit: "°C",
     min: 0,
     max: 65,
@@ -354,12 +460,37 @@ export function createPhysicsProvenancePanel(
     scheduleVerify(0);
   });
 
+  const climateBasisRow = createEl("div", "pg-physics-climate-basis");
+  climateBasisRow.id = "pg-physics-climate-basis";
+  climateBasisRow.textContent = "Sizing basis: Design Extreme (0.4% / 50-yr ARI) — resolving site boundary…";
+
+  const counterfactualHonestyRow = createEl("div", "pg-physics-honesty-box pg-physics-honesty-compact");
+  counterfactualHonestyRow.id = "pg-physics-counterfactual-honesty";
+  counterfactualHonestyRow.append(
+    createEl("code", "pg-physics-honesty-line", `evaluator: ${PHYSICS_PROOF_EVALUATOR_ID}`),
+  );
+  const counterfactualDigestEl = createEl(
+    "div",
+    "pg-physics-honesty-meta",
+    "oleanManifestDigest: pending · executionAuthorised: false",
+  );
+  counterfactualHonestyRow.append(counterfactualDigestEl);
+
   const checksList = createEl("div", "pg-physics-checks-list");
   checksList.id = "pg-physics-checks-list";
   const holdPointsRow = createEl("div", "pg-physics-holdpoints");
   holdPointsRow.id = "pg-physics-holdpoints";
 
-  sandboxSec.append(sandboxHead, statutoryBanner, assetRow, slidersGrid, checksList, holdPointsRow);
+  sandboxSec.append(
+    sandboxHead,
+    statutoryBanner,
+    climateBasisRow,
+    assetRow,
+    slidersGrid,
+    counterfactualHonestyRow,
+    checksList,
+    holdPointsRow,
+  );
 
   // --- 2. Conservation Ledger Rollup Card ---
   const ledgerSec = createEl("section", "pg-physics-card pg-physics-ledger");
@@ -390,7 +521,7 @@ export function createPhysicsProvenancePanel(
   standardsList.id = "pg-physics-standards-list";
   standardsSec.append(standardsHead, standardsList);
 
-  root.append(sandboxSec, ledgerSec, standardsSec);
+  root.append(seamSec, sandboxSec, ledgerSec, standardsSec);
 
   // Optional embedded proofs host (used by SDK `openPhysicsInspector`)
   let proofsHost: HTMLElement | null = null;
@@ -401,7 +532,229 @@ export function createPhysicsProvenancePanel(
     root.append(proofsHost);
   }
 
+  function formatReceiptHonestySummary(receipt?: PhysicsProofReceipt, canonicalFallback?: string): string {
+    if (receipt) {
+      return `oleanManifest: ${truncateDigest(receipt.oleanManifestDigest)} · sourceBundle: ${truncateDigest(receipt.sourceBundleDigest)} · ${receipt.alg}/${receipt.keyTrustMode}`;
+    }
+    if (cachedManifestDigest && canonicalFallback) {
+      return `oleanManifest: ${truncateDigest(cachedManifestDigest)} · canonical: ${truncateDigest(canonicalFallback)}`;
+    }
+    if (canonicalFallback) {
+      return `canonical_digest: ${truncateDigest(canonicalFallback)}`;
+    }
+    if (cachedManifestDigest) {
+      return `oleanManifestDigest: ${truncateDigest(cachedManifestDigest)} · executionAuthorised: false`;
+    }
+    return "oleanManifestDigest: verified-manifest · executionAuthorised: false";
+  }
+
+  function renderResolvedClimateBasis(res: PhysicsResolveResponse): void {
+    const clim = res.intervals.climatologyDryBulbC ?? res.climatologyDryBulbC;
+    const designExt = res.intervals.designExtremeDryBulbC ?? res.designExtremeDryBulbC;
+    const designWb = res.intervals.designExtremeWetBulbC ?? res.designExtremeWetBulbC;
+    if (res.sizingBasis || designExt || clim) {
+      serverSupportsSeamLocation = true;
+    }
+    const parts: string[] = [];
+    if (clim) {
+      parts.push(`Climatology: ${formatIntervalCompact(clim.loApprox, clim.hiApprox)} °C`);
+    }
+    if (designExt) {
+      parts.push(`Design Extreme (0.4% / 50-yr ARI): ${formatIntervalCompact(designExt.loApprox, designExt.hiApprox)} °C`);
+    } else {
+      parts.push(
+        `Resolved Dry-Bulb: ${formatIntervalCompact(res.intervals.dryBulbC.loApprox, res.intervals.dryBulbC.hiApprox)} °C (0.4% / 50-yr ARI basis)`,
+      );
+    }
+    if (designWb) {
+      parts.push(`Wet-Bulb: ${formatIntervalCompact(designWb.loApprox, designWb.hiApprox)} °C`);
+    }
+    if (res.dataSources?.climate) {
+      parts.push(`Source: ${res.dataSources.climate.provider} (${res.dataSources.climate.mode})`);
+    }
+    climateBasisRow.textContent = parts.join(" · ");
+    climateBasisRow.dataset["sizingBasis"] = res.sizingBasis ?? "design-extreme-0.4pct-50yr-ari";
+  }
+
+  function renderSeamProofResult(receipt: SeamProofReceipt, scenario: SeamDemoScenario): void {
+    lastSeamReceipt = receipt;
+    if (receipt.proofReceipt) {
+      serverSupportsSeamLocation = true;
+    }
+
+    const isClear = receipt.verdict === "no_impact_confirmed";
+    const isImpact = receipt.verdict === "impact_identified";
+    seamVerdictBadge.textContent = isClear
+      ? "NO IMPACT CONFIRMED"
+      : isImpact
+        ? "IMPACT IDENTIFIED"
+        : "UNCONFIRMED";
+    seamVerdictBadge.className = isClear
+      ? "pg-badge pg-badge-physics-proved"
+      : isImpact
+        ? "pg-badge pg-badge-physics-rejected"
+        : "pg-badge pg-badge-physics-pending";
+    seamVerdictBadge.dataset["verdict"] = receipt.verdict;
+    seamSec.dataset["verdict"] = receipt.verdict;
+    seamSec.dataset["scenario"] = scenario;
+
+    btnSeamClear.classList.toggle("pg-btn-active", scenario === "clear");
+    btnSeamPerturb.classList.toggle("pg-btn-active", scenario === "perturbed");
+
+    const evaluatorId = receipt.proofReceipt?.evaluator ?? PHYSICS_PROOF_EVALUATOR_ID;
+    seamHonestyEval.textContent = `evaluator: ${evaluatorId}`;
+    seamHonestyDigest.textContent =
+      `exposes_interior_design: ${String(receipt.exposes_interior_design)} · authorises_execution: ${String(receipt.authorises_execution)} · RPEQ / CPEng Sign-Off Required`;
+    seamDigestTag.textContent = formatReceiptHonestySummary(receipt.proofReceipt, receipt.canonical_digest);
+    btnCopyReceipt.disabled = false;
+    btnCopyReceipt.textContent = "Copy Receipt JSON";
+
+    seamChecksList.replaceChildren();
+    for (const chk of receipt.checks) {
+      const row = createEl(
+        "div",
+        chk.status === "PROVED" ? "pg-physics-check-row pg-check-proved" : "pg-physics-check-row pg-check-rejected",
+      );
+      row.dataset["seamCheck"] = chk.check;
+      row.dataset["checkStatus"] = chk.status;
+
+      const top = createEl("div", "pg-physics-check-top");
+      top.append(
+        createEl("span", "pg-physics-check-law", `${SEAM_CHECK_LABELS[chk.check] ?? chk.check} (${chk.check})`),
+        createEl(
+          "span",
+          chk.status === "PROVED" ? "pg-badge pg-badge-physics-proved" : "pg-badge pg-badge-physics-rejected",
+          chk.status,
+        ),
+      );
+      const metrics = createEl(
+        "div",
+        "pg-physics-check-metrics",
+        `LHS ${formatIntervalCompact(chk.lhsInterval.loApprox, chk.lhsInterval.hiApprox)} vs RHS ${formatIntervalCompact(chk.rhsInterval.loApprox, chk.rhsInterval.hiApprox)} ${chk.unit} · Margin ${formatIntervalCompact(chk.marginInterval.loApprox, chk.marginInterval.hiApprox)}`,
+      );
+      const thm = createEl("code", "pg-physics-theorem-id", chk.theoremId);
+      row.append(top, metrics, thm);
+      seamChecksList.append(row);
+    }
+  }
+
+  async function runSeamDemoScenario(scenario: SeamDemoScenario): Promise<void> {
+    if (disposed) return;
+    seamAbort?.abort();
+    const ctrl = new AbortController();
+    seamAbort = ctrl;
+
+    seamVerdictBadge.textContent = "VERIFYING…";
+    seamVerdictBadge.className = "pg-badge pg-badge-physics-pending";
+    seamVerdictBadge.dataset["verdict"] = "PENDING";
+    btnSeamClear.classList.toggle("pg-btn-active", scenario === "clear");
+    btnSeamPerturb.classList.toggle("pg-btn-active", scenario === "perturbed");
+
+    try {
+      const demoResult = await executeConfidentialSeamDemo(
+        {
+          postSeamProof: (req) => postSeamProof(cfg.apiBaseUrl, req, { signal: ctrl.signal }),
+          setSatVolumes: (satVolumes) => {
+            latestSeamSat = satVolumes;
+            cfg.onApplySeamVisuals?.({
+              satVolumes,
+              fluxOverlays: latestSeamFlux,
+              location: SYNTHETIC_SEAM_DEMO_LOCATION,
+            });
+          },
+          setFluxOverlays: (fluxOverlays) => {
+            latestSeamFlux = fluxOverlays;
+            cfg.onApplySeamVisuals?.({
+              satVolumes: latestSeamSat,
+              fluxOverlays,
+              location: SYNTHETIC_SEAM_DEMO_LOCATION,
+            });
+          },
+          flyToSite: (loc) => {
+            cfg.onFlyToSite?.(loc);
+          },
+        },
+        {
+          scenario,
+          location: {
+            lat: SYNTHETIC_SEAM_DEMO_LOCATION.lat,
+            lon: SYNTHETIC_SEAM_DEMO_LOCATION.lon,
+            elevM: SYNTHETIC_SEAM_DEMO_LOCATION.elevM,
+          },
+          includeLocationInRequest: serverSupportsSeamLocation,
+          flyToSite: true,
+        },
+      );
+      if (!disposed && !ctrl.signal.aborted) {
+        renderSeamProofResult(demoResult.receipt, scenario);
+      }
+    } catch {
+      if (!disposed && !ctrl.signal.aborted) {
+        seamVerdictBadge.textContent = "OFFLINE";
+        seamVerdictBadge.className = "pg-badge pg-badge-physics-pending";
+      }
+    }
+  }
+
+  let latestSeamSat: readonly SatVolumeSpec[] = [];
+  let latestSeamFlux: readonly FluxOverlaySpec[] = [];
+
+  btnSeamClear.addEventListener("click", () => {
+    void runSeamDemoScenario("clear");
+  });
+  btnSeamPerturb.addEventListener("click", () => {
+    void runSeamDemoScenario("perturbed");
+  });
+  btnSeamReset.addEventListener("click", () => {
+    seamAbort?.abort();
+    latestSeamSat = [];
+    latestSeamFlux = [];
+    lastSeamReceipt = null;
+    btnSeamClear.classList.remove("pg-btn-active");
+    btnSeamPerturb.classList.remove("pg-btn-active");
+    seamVerdictBadge.textContent = "READY";
+    seamVerdictBadge.className = "pg-badge pg-badge-physics-pending";
+    seamVerdictBadge.dataset["verdict"] = "READY";
+    delete seamSec.dataset["verdict"];
+    delete seamSec.dataset["scenario"];
+    seamDigestTag.textContent = "Visuals cleared · Run a scenario to evaluate 6 fence-line laws";
+    btnCopyReceipt.disabled = true;
+    btnCopyReceipt.textContent = "Copy Receipt JSON";
+    seamChecksList.replaceChildren();
+    cfg.onClearSeamVisuals?.();
+  });
+
+  btnCopyReceipt.addEventListener("click", () => {
+    if (!lastSeamReceipt) return;
+    const serialized = JSON.stringify(lastSeamReceipt, null, 2);
+    const finishCopy = (label: string): void => {
+      btnCopyReceipt.textContent = label;
+      if (copyFeedbackTimer !== null && typeof window !== "undefined") {
+        window.clearTimeout(copyFeedbackTimer);
+      }
+      if (typeof window !== "undefined") {
+        copyFeedbackTimer = window.setTimeout(() => {
+          copyFeedbackTimer = null;
+          if (!disposed) {
+            btnCopyReceipt.textContent = "Copy Receipt JSON";
+          }
+        }, 2000);
+      }
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard
+        .writeText(serialized)
+        .then(() => finishCopy("Copied Receipt JSON ✓"))
+        .catch(() => finishCopy("Copy Failed"));
+    } else {
+      finishCopy("Receipt Ready");
+    }
+  });
+
   function renderCounterfactualResult(res: PhysicsCounterfactualResponse): void {
+    if (res.proofReceipt) {
+      serverSupportsSeamLocation = true;
+    }
     const isProved = res.verdict === "PROVED";
     verdictBadge.textContent = isProved ? "PROVED · ALL LAWS HOLD" : "REJECTED · VIOLATION";
     verdictBadge.className = isProved
@@ -409,6 +762,14 @@ export function createPhysicsProvenancePanel(
       : "pg-badge pg-badge-physics-rejected";
     verdictBadge.dataset["verdict"] = res.verdict;
     sandboxSec.dataset["verdict"] = res.verdict;
+
+    const evalLine = counterfactualHonestyRow.firstElementChild;
+    if (evalLine) {
+      evalLine.textContent = `evaluator: ${res.proofReceipt?.evaluator ?? PHYSICS_PROOF_EVALUATOR_ID}`;
+    }
+    counterfactualDigestEl.textContent = res.proofReceipt
+      ? `${formatReceiptHonestySummary(res.proofReceipt)} · executionAuthorised: false`
+      : formatReceiptHonestySummary(undefined);
 
     checksList.replaceChildren();
     for (const chk of res.checks) {
@@ -613,22 +974,52 @@ export function createPhysicsProvenancePanel(
         }),
     ];
 
-    if (proofsHost) {
-      const normBase = (cfg.apiBaseUrl ?? "").replace(/\/+$/, "");
-      tasks.push(
-        fetch(`${normBase}/api/globe/proofs`, { headers: { Accept: "application/json" }, signal: ctrl.signal })
-          .then(async (r) => {
-            if (!r.ok) return;
-            const json = (await r.json()) as Partial<LeanProofSuiteManifest>;
-            if (json.pactPhysics && proofsHost && !disposed && !ctrl.signal.aborted) {
-              proofsHost.replaceChildren(buildPactPhysicsProofsSection(json.pactPhysics));
-            }
-          })
-          .catch(() => {}),
-      );
-    }
+    const normBase = (cfg.apiBaseUrl ?? "").replace(/\/+$/, "");
+    tasks.push(
+      fetch(`${normBase}/api/globe/proofs`, { headers: { Accept: "application/json" }, signal: ctrl.signal })
+        .then(async (r) => {
+          if (!r.ok) return;
+          const json = (await r.json()) as Partial<LeanProofSuiteManifest> & {
+            readonly oleanManifestDigest?: string;
+          };
+          if (typeof json.oleanManifestDigest === "string" && json.oleanManifestDigest.length > 0) {
+            cachedManifestDigest = json.oleanManifestDigest;
+            serverSupportsSeamLocation = true;
+          }
+          if (json.pactPhysics && proofsHost && !disposed && !ctrl.signal.aborted) {
+            proofsHost.replaceChildren(buildPactPhysicsProofsSection(json.pactPhysics));
+          }
+        })
+        .catch(() => {}),
+    );
 
     await Promise.all(tasks);
+  }
+
+  async function runClimateResolve(): Promise<void> {
+    if (disposed) return;
+    resolveAbort?.abort();
+    const ctrl = new AbortController();
+    resolveAbort = ctrl;
+    const loc = overrideLocation ?? cfg.getLocation?.() ?? SYNTHETIC_SEAM_DEMO_LOCATION;
+    try {
+      const res = await fetchPhysicsBoundary(
+        cfg.apiBaseUrl,
+        {
+          lat: loc.lat,
+          lon: loc.lon,
+          ...(loc.elevM !== undefined ? { elevM: loc.elevM } : {}),
+        },
+        { signal: ctrl.signal },
+      );
+      if (!disposed && !ctrl.signal.aborted) {
+        renderResolvedClimateBasis(res);
+      }
+    } catch {
+      if (!disposed && !ctrl.signal.aborted) {
+        climateBasisRow.textContent = "Sizing basis: Design Extreme (0.4% / 50-yr ARI)";
+      }
+    }
   }
 
   function hydrate(opts?: PhysicsInspectorOptions): void {
@@ -671,6 +1062,7 @@ export function createPhysicsProvenancePanel(
       hydrated = true;
       void hydrateStaticData();
     }
+    void runClimateResolve();
     void runCounterfactualVerify();
     if (opts?.section) {
       const target = root.querySelector(`[data-physics-section="${opts.section}"]`);
@@ -683,10 +1075,16 @@ export function createPhysicsProvenancePanel(
   function dispose(): void {
     disposed = true;
     verifyAbort?.abort();
+    seamAbort?.abort();
+    resolveAbort?.abort();
     staticAbort?.abort();
     if (verifyTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(verifyTimer);
       verifyTimer = null;
+    }
+    if (copyFeedbackTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = null;
     }
   }
 

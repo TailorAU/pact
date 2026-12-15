@@ -36,6 +36,7 @@ import {
   type PhysicsResolveRequest,
   type ResolvedEarthContext,
 } from "./resolver.js";
+import type { PhysicsProofReceipt } from "./proof-receipt.js";
 import { STATUTORY_SIGN_OFF_ROLE } from "./standards-overlay.js";
 
 export const VALID_ASSET_CLASSES = [
@@ -106,6 +107,7 @@ export interface CounterfactualVerifyResponse {
   readonly statutorySignOffRequired: true;
   readonly statutoryRole: typeof STATUTORY_SIGN_OFF_ROLE;
   readonly executionAuthorised: false;
+  readonly proofReceipt?: PhysicsProofReceipt;
 }
 
 export class CounterfactualValidationError extends Error {
@@ -308,7 +310,7 @@ export function evaluatePhysicsCounterfactual(
     p.ambientTempC !== undefined
       ? qiPoint(qFromNumber(p.ambientTempC))
       : resolved
-        ? resolved.rawIntervals.dryBulbC
+        ? resolved.rawIntervals.designExtremeDryBulbC
         : qiFromNumbers(30, 40);
 
   const windGustIv: QInterval =

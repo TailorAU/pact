@@ -8,6 +8,7 @@
  */
 
 import { sha256PhysicsJcsDigest } from "./jcs-digest.js";
+import type { PhysicsProofReceipt } from "./proof-receipt.js";
 import {
   CODATA_2022,
   Q_ZERO,
@@ -15,6 +16,7 @@ import {
   qGt,
   qLe,
   qSub,
+  qToNumber,
   qiAdd,
   qiDisjoint,
   qiDiv,
@@ -31,6 +33,15 @@ import {
   type QInterval,
   type SerializedQInterval,
 } from "./rational-interval.js";
+import {
+  parsePhysicsResolveBody,
+  resolveBoundaryConditionsInternal,
+  type Iso9223CorrosionClass,
+  type PhysicsOpenHoldPoint,
+  type PhysicsResolveDataSources,
+  type PhysicsResolveRequest,
+  type ResolvedEarthContext,
+} from "./resolver.js";
 
 export const SEAM_PROOF_CHECKS = [
   "sat_3d_clash",
@@ -93,11 +104,29 @@ export interface SeamProofRequest {
   readonly proposedRevisionDigest: string;
   readonly opaqueScopeRef: string;
   readonly seamId: string;
+  readonly location?: PhysicsResolveRequest;
   readonly fabricABoundary: FabricBoundaryEnvelope;
   readonly fabricBBoundary: FabricBoundaryEnvelope;
   readonly permittedQuantum: PermittedQuantum;
   readonly checks: readonly SeamProofCheckKind[];
   readonly verificationLevel: "cryptographic" | "structural";
+}
+
+export interface SeamResolvedBoundarySummary {
+  readonly location: {
+    readonly lat: number;
+    readonly lon: number;
+    readonly elevM: number;
+    readonly t: string;
+  };
+  readonly sizingBasis: "design-extreme-0.4pct-50yr-ari";
+  readonly windRegion: string;
+  readonly designExtremeDryBulbC: SerializedQInterval;
+  readonly windGustMs: SerializedQInterval;
+  readonly corrosionClass: Iso9223CorrosionClass;
+  readonly terrainSlopeDeg: SerializedQInterval;
+  readonly dataSources: PhysicsResolveDataSources;
+  readonly openHoldPoints: readonly PhysicsOpenHoldPoint[];
 }
 
 export interface SeamCheckResult {
@@ -127,8 +156,10 @@ export interface SeamProofReceipt {
   readonly evaluated_at: string;
   readonly expires_at: string;
   readonly quantum_applied: PermittedQuantum;
+  readonly resolved_boundary_context?: SeamResolvedBoundarySummary;
   readonly checks: readonly SeamCheckResult[];
   readonly canonical_digest: string;
+  readonly proofReceipt?: PhysicsProofReceipt;
 }
 
 export class SeamProofValidationError extends Error {
@@ -174,6 +205,7 @@ const ALLOWED_ROOT_KEYS: ReadonlySet<string> = new Set([
   "proposedRevisionDigest",
   "opaqueScopeRef",
   "seamId",
+  "location",
   "fabricABoundary",
   "fabricBBoundary",
   "permittedQuantum",
@@ -472,11 +504,22 @@ export function parseSeamProofRequest(body: unknown): SeamProofRequest {
     verificationLevel = rawLevel;
   }
 
+  let location: PhysicsResolveRequest | undefined;
+  if (obj["location"] !== undefined) {
+    try {
+      location = parsePhysicsResolveBody(obj["location"]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid location object";
+      throw new SeamProofValidationError("seam_proof.invalid_request", msg);
+    }
+  }
+
   return {
     requestId,
     proposedRevisionDigest,
     opaqueScopeRef,
     seamId,
+    ...(location !== undefined ? { location } : {}),
     fabricABoundary: parseBoundaryEnvelope(obj["fabricABoundary"], "fabricABoundary"),
     fabricBBoundary: parseBoundaryEnvelope(obj["fabricBBoundary"], "fabricBBoundary"),
     permittedQuantum: parsePermittedQuantum(obj["permittedQuantum"]),
@@ -610,9 +653,13 @@ function evalNoiseContour(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope):
   };
 }
 
-function evalThermalPlume(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope): SeamCheckResult {
+function evalThermalPlume(
+  a: FabricBoundaryEnvelope,
+  b: FabricBoundaryEnvelope,
+  defaultAmbientC: number = 35,
+): SeamCheckResult {
   const tExhaust = a.exhaustTempC ?? b.exhaustTempC ?? 60;
-  const tAmb = a.ambientTempC ?? b.ambientTempC ?? 35;
+  const tAmb = a.ambientTempC ?? b.ambientTempC ?? defaultAmbientC;
   const dilution = a.plumeDilutionRatio ?? b.plumeDilutionRatio ?? 10;
   const maxDeltaT = b.maxDeltaTC ?? a.maxDeltaTC ?? 3.0;
 
@@ -636,9 +683,13 @@ function evalThermalPlume(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope):
   };
 }
 
-function evalRadiantHeatFlux(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelope): SeamCheckResult {
+function evalRadiantHeatFlux(
+  a: FabricBoundaryEnvelope,
+  b: FabricBoundaryEnvelope,
+  defaultAmbientC: number = 35,
+): SeamCheckResult {
   const tSourceK = a.sourceTempK ?? b.sourceTempK ?? 900;
-  const tAmbK = (a.ambientTempC ?? b.ambientTempC ?? 35) + 273.15;
+  const tAmbK = (a.ambientTempC ?? b.ambientTempC ?? defaultAmbientC) + 273.15;
   const emissivity = a.emissivity ?? b.emissivity ?? 0.9;
   const viewFactor = a.viewFactor ?? b.viewFactor ?? 0.08;
   const limitKwM2 = b.radiantFluxLimitKwM2 ?? a.radiantFluxLimitKwM2 ?? 4.7;
@@ -674,10 +725,17 @@ function evalRadiantHeatFlux(a: FabricBoundaryEnvelope, b: FabricBoundaryEnvelop
   };
 }
 
-export function evaluateSeamBoundaryProof(req: SeamProofRequest): SeamProofReceipt {
+export function evaluateSeamBoundaryProof(
+  req: SeamProofRequest,
+  earthContext?: ResolvedEarthContext,
+): SeamProofReceipt {
   const evaluatedDate = new Date();
   const evaluatedAt = evaluatedDate.toISOString();
   const expiresAt = new Date(evaluatedDate.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+  const resolved = req.location ? resolveBoundaryConditionsInternal(req.location, earthContext) : null;
+  // Auto-resolution ALWAYS uses engineering design extreme (designExtremeDryBulbC.hi), never climatology.
+  const defaultAmbientC = resolved ? qToNumber(resolved.rawIntervals.designExtremeDryBulbC.hi) : 35;
 
   const allChecks: SeamCheckResult[] = req.checks.map((kind) => {
     switch (kind) {
@@ -690,9 +748,9 @@ export function evaluateSeamBoundaryProof(req: SeamProofRequest): SeamProofRecei
       case "noise_contour":
         return evalNoiseContour(req.fabricABoundary, req.fabricBBoundary);
       case "thermal_plume":
-        return evalThermalPlume(req.fabricABoundary, req.fabricBBoundary);
+        return evalThermalPlume(req.fabricABoundary, req.fabricBBoundary, defaultAmbientC);
       case "radiant_heat_flux":
-        return evalRadiantHeatFlux(req.fabricABoundary, req.fabricBBoundary);
+        return evalRadiantHeatFlux(req.fabricABoundary, req.fabricBBoundary, defaultAmbientC);
     }
   });
 
@@ -721,6 +779,20 @@ export function evaluateSeamBoundaryProof(req: SeamProofRequest): SeamProofRecei
 
   const exposedChecks = req.permittedQuantum.evidence === "withheld" ? [] : allChecks;
 
+  const resolvedBoundaryContext: SeamResolvedBoundarySummary | undefined = resolved
+    ? {
+        location: resolved.response.location,
+        sizingBasis: resolved.response.sizingBasis,
+        windRegion: resolved.response.windRegion,
+        designExtremeDryBulbC: resolved.response.intervals.designExtremeDryBulbC,
+        windGustMs: resolved.response.intervals.windGustMs,
+        corrosionClass: resolved.response.intervals.corrosionClass,
+        terrainSlopeDeg: resolved.response.intervals.terrainSlopeDeg,
+        dataSources: resolved.response.dataSources,
+        openHoldPoints: resolved.response.openHoldPoints,
+      }
+    : undefined;
+
   const unsignedBody = {
     profile: "pact.mediated.impact-assessment/v0.1" as const,
     request_id: req.requestId,
@@ -736,6 +808,7 @@ export function evaluateSeamBoundaryProof(req: SeamProofRequest): SeamProofRecei
     evaluated_at: evaluatedAt,
     expires_at: expiresAt,
     quantum_applied: req.permittedQuantum,
+    ...(resolvedBoundaryContext !== undefined ? { resolved_boundary_context: resolvedBoundaryContext } : {}),
     checks: exposedChecks,
   };
 

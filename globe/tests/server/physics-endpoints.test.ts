@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import test from "node:test";
 import { STAGE4_CSP_TEST_CONFIG } from "../../src/gates/csp-gate.js";
 import { createGlobeServer } from "../../src/server/app.js";
-import type {
-  ConservationLedgerResponse,
-  CounterfactualVerifyResponse,
-  PhysicsResolveResponse,
-  SeamProofReceipt,
-  StandardsPhysicsResponse,
+import {
+  PINNED_LEAN_MANIFEST_BINDING,
+  verifyPhysicsProofReceipt,
+  type ConservationLedgerResponse,
+  type CounterfactualVerifyResponse,
+  type PhysicsJwksDocument,
+  type PhysicsResolveResponse,
+  type SeamProofReceipt,
+  type StandardsPhysicsResponse,
 } from "../../src/slices/physics/index.js";
+import { GLOBE_PACKAGE_ROOT } from "../acceptance/gherkin-runner.js";
 
 async function withServer(
   run: (base: string) => Promise<void>,
@@ -66,6 +72,7 @@ test("GET /api/globe/catalog registers all 5 physics APIs and GET /api/globe/pro
       ["physicsStandards", "/api/globe/physics/standards"],
       ["physicsVerify", "/api/globe/physics/verify"],
       ["physicsLedger", "/api/globe/physics/ledger"],
+      ["physicsJwks", "/api/globe/physics/jwks"],
     ] as const;
     for (const [id, path] of expectedIds) {
       const entry = catalog.feeds.find((f) => f.id === id);
@@ -80,10 +87,14 @@ test("GET /api/globe/catalog registers all 5 physics APIs and GET /api/globe/pro
     const proofsJson = (await proofsRes.json()) as {
       suite: string;
       totalTheorems: number;
+      oleanManifestDigest: string;
+      sourceBundleDigest: string;
       pactPhysics: { suite: string; elementCount: number; conservationModules: readonly string[]; totalTheorems: number };
     };
     assert.equal(proofsJson.suite, "PactSolarPhysics");
     assert.equal(proofsJson.totalTheorems, 39);
+    assert.equal(proofsJson.oleanManifestDigest, PINNED_LEAN_MANIFEST_BINDING.oleanManifestDigest);
+    assert.equal(proofsJson.sourceBundleDigest, PINNED_LEAN_MANIFEST_BINDING.sourceBundleDigest);
     assert.equal(proofsJson.pactPhysics.suite, "PactPhysics");
     assert.equal(proofsJson.pactPhysics.elementCount, 118);
     assert.deepEqual(proofsJson.pactPhysics.conservationModules, [
@@ -94,11 +105,19 @@ test("GET /api/globe/catalog registers all 5 physics APIs and GET /api/globe/pro
       "Geometry4D",
     ]);
 
-    // Suite filter for PactPhysics + domain filter
+    // Suite filter for PactPhysics + domain filter also exposes Lean manifest digests
     const ppRes = await fetch(`${base}/api/globe/proofs?suite=PactPhysics&domain=electromag`);
     assert.equal(ppRes.status, 200);
-    const ppJson = (await ppRes.json()) as { suite: string; totalTheorems: number; domains: Record<string, number> };
+    const ppJson = (await ppRes.json()) as {
+      suite: string;
+      totalTheorems: number;
+      oleanManifestDigest: string;
+      sourceBundleDigest: string;
+      domains: Record<string, number>;
+    };
     assert.equal(ppJson.suite, "PactPhysics");
+    assert.equal(ppJson.oleanManifestDigest, PINNED_LEAN_MANIFEST_BINDING.oleanManifestDigest);
+    assert.equal(ppJson.sourceBundleDigest, PINNED_LEAN_MANIFEST_BINDING.sourceBundleDigest);
     assert.ok(ppJson.totalTheorems >= 3);
     assert.equal(ppJson.domains["electromag"], ppJson.totalTheorems);
 
@@ -573,5 +592,130 @@ test("Feature 6: GET & POST /api/globe/physics/ledger verifies conservation laws
       }),
     });
     assert.equal(badMatRes.status, 400);
+  });
+});
+
+test("Hardening: /api/globe/physics/jwks + signed ES256 proofReceipt on /verify & /seam-proof + seam-proof location auto-resolution", async () => {
+  const manifestPath = path.join(GLOBE_PACKAGE_ROOT, "proofs", "olean-manifest.json");
+  const manifestJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+
+  await withServer(async (base) => {
+    // 1. Fetch public ES256 JWKS
+    const jwksRes = await fetch(`${base}/api/globe/physics/jwks`);
+    assert.equal(jwksRes.status, 200);
+    assert.equal(jwksRes.headers.get("access-control-allow-origin"), "*");
+    const jwks = (await jwksRes.json()) as PhysicsJwksDocument;
+    assert.equal(jwks.keys.length, 1);
+    assert.equal(jwks.keys[0]?.kty, "EC");
+    assert.equal(jwks.keys[0]?.crv, "P-256");
+    assert.equal(jwks.keys[0]?.alg, "ES256");
+    assert.equal(jwks.keyTrustMode, "ephemeral-process-key");
+    assert.equal(jwks.oleanManifestDigest, PINNED_LEAN_MANIFEST_BINDING.oleanManifestDigest);
+
+    // 2. /api/globe/physics/resolve at (-23.8, 151.1) returns designExtremeDryBulbC >= 40 C + HP-CLIMATE-SITE-MET
+    const resResolve = await fetch(`${base}/api/globe/physics/resolve?lat=-23.8&lon=151.1&t=2026-12-15T02:00:00Z`);
+    assert.equal(resResolve.status, 200);
+    const resolved = (await resResolve.json()) as PhysicsResolveResponse;
+    assert.equal(resolved.sizingBasis, "design-extreme-0.4pct-50yr-ari");
+    assert.ok(resolved.intervals.designExtremeDryBulbC.loApprox >= 40.0);
+    assert.ok(resolved.intervals.climatologyDryBulbC.hiApprox < resolved.intervals.designExtremeDryBulbC.loApprox);
+    assert.deepEqual(resolved.intervals.dryBulbC, resolved.intervals.designExtremeDryBulbC);
+    assert.equal(resolved.openHoldPoints.some((hp) => hp.id === "HP-CLIMATE-SITE-MET"), true);
+    assert.equal(resolved.dataSources.climate.mode, "prior-fallback");
+
+    // 3. POST /api/globe/physics/verify attaches valid ES256 proofReceipt verified against /jwks + manifest
+    const verifyRes = await fetch(`${base}/api/globe/physics/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        assetClass: "data_center",
+        location: { lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" },
+        parameters: { fluidTempC: 42 },
+      }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyJson = (await verifyRes.json()) as CounterfactualVerifyResponse;
+    assert.equal(verifyJson.verdict, "REJECTED", "fluidTempC=42 must REJECT under designExtremeDryBulbC >= 40.3 C");
+    assert.ok(verifyJson.proofReceipt, "Expected signed proofReceipt on /verify response");
+    const verifyCheck = verifyPhysicsProofReceipt(verifyJson.proofReceipt, jwks, {
+      manifest: manifestJson,
+      fullResponse: verifyJson as unknown as Record<string, unknown>,
+    });
+    assert.equal(verifyCheck.valid, true, JSON.stringify(verifyCheck.errors));
+
+    // Tampered verify response fails outputDigest check
+    const tamperedVerify = verifyPhysicsProofReceipt(verifyJson.proofReceipt, jwks, {
+      manifest: manifestJson,
+      fullResponse: { ...(verifyJson as unknown as Record<string, unknown>), verdict: "PROVED" },
+    });
+    assert.equal(tamperedVerify.valid, false);
+
+    // 4. POST /api/globe/physics/seam-proof with optional location auto-resolves design-extreme ambient + attaches ES256 proofReceipt
+    const seamRes = await fetch(`${base}/api/globe/physics/seam-proof`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId: "req-seam-loc-001",
+        proposedRevisionDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        opaqueScopeRef: "scope-seam-loc-01",
+        seamId: "seam:fabric-a:fabric-b",
+        location: { lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" },
+        fabricABoundary: {
+          envelopeId: "env-fabric-a-loc",
+          aabb: { minX: 0, minY: 0, minZ: 0, maxX: 50, maxY: 40, maxZ: 12 },
+          exhaustTempC: 60,
+          plumeDilutionRatio: 10,
+          sourceTempK: 700,
+          emissivity: 0.85,
+          viewFactor: 0.04,
+        },
+        fabricBBoundary: {
+          envelopeId: "env-fabric-b-loc",
+          aabb: { minX: 60, minY: 0, minZ: 0, maxX: 110, maxY: 40, maxZ: 12 },
+          maxDeltaTC: 3.0,
+          radiantFluxLimitKwM2: 4.7,
+        },
+        checks: ["sat_3d_clash", "thermal_plume", "radiant_heat_flux"],
+      }),
+    });
+    assert.equal(seamRes.status, 200);
+    const seamJson = (await seamRes.json()) as SeamProofReceipt;
+    assert.equal(seamJson.verdict, "no_impact_confirmed");
+    assert.equal(seamJson.exposes_interior_design, false);
+    assert.equal(seamJson.authorises_execution, false);
+    assert.ok(seamJson.resolved_boundary_context);
+    assert.ok(seamJson.resolved_boundary_context.designExtremeDryBulbC.loApprox >= 40.0);
+    assert.ok(seamJson.resolved_boundary_context.openHoldPoints.some((hp) => hp.id === "HP-CLIMATE-SITE-MET"));
+    // Verify thermal_plume used designExtremeDryBulbC.hi (>=42.5 C -> deltaT = (60 - 42.5)/10 = 1.75 K, NOT (60 - 35)/10 = 2.5 K)
+    const plumeChk = seamJson.checks.find((c) => c.check === "thermal_plume");
+    assert.ok(plumeChk && plumeChk.lhsInterval.hiApprox <= 1.8, `Expected design-extreme deltaT <= 1.8 K, got ${plumeChk?.lhsInterval.hiApprox}`);
+
+    assert.ok(seamJson.proofReceipt, "Expected signed proofReceipt on /seam-proof response");
+    const seamCheck = verifyPhysicsProofReceipt(seamJson.proofReceipt, jwks, {
+      manifest: manifestJson,
+      fullResponse: seamJson as unknown as Record<string, unknown>,
+    });
+    assert.equal(seamCheck.valid, true, JSON.stringify(seamCheck.errors));
+
+    // 5. Proprietary interior smuggling inside location rejected fail-closed (400, 0 echo)
+    const leakMarker = "SECRET-INTERIOR-LOCATION-DATA-777";
+    const smuggleLocRes = await fetch(`${base}/api/globe/physics/seam-proof`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId: "req-seam-loc-002",
+        proposedRevisionDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        opaqueScopeRef: "scope-seam-loc-02",
+        seamId: "seam:fabric-a:fabric-b",
+        location: { lat: -23.8, lon: 151.1, interiorCad: leakMarker },
+        fabricABoundary: { envelopeId: "env-a", aabb: { minX: 0, minY: 0, minZ: 0, maxX: 10, maxY: 10, maxZ: 10 } },
+        fabricBBoundary: { envelopeId: "env-b", aabb: { minX: 20, minY: 0, minZ: 0, maxX: 30, maxY: 10, maxZ: 10 } },
+        checks: ["sat_3d_clash"],
+      }),
+    });
+    assert.equal(smuggleLocRes.status, 400);
+    const smuggleText = await smuggleLocRes.text();
+    assert.equal(smuggleText.includes("seam_proof.proprietary_interior_rejected"), true);
+    assert.equal(smuggleText.includes(leakMarker), false);
   });
 });

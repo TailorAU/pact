@@ -160,6 +160,7 @@ jobs:
           npm ci
           npm run build
           npm run typecheck
+          npm test
 
       - name: Build @pact-protocol/mcp
         working-directory: mcp
@@ -261,3 +262,27 @@ jobs:
           grep -q '"PACT Globe"' <<< "$graph"
           truth=$(curl -fsS http://127.0.0.1:18090/api/v1/pact/truth)
           grep -q '"items"' <<< "$truth"
+
+  verify-lean-proofs:
+    name: Verify Lean 4 PactPhysics Proofs & Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install elan and Lean 4.36.0 toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '\r\n' < globe/proofs/lean-toolchain)"
+
+      - name: Build Lean 4 proofs and verify .olean manifest & zero-sorry axiom audit
+        run: |
+          set -euo pipefail
+          (cd globe/proofs && lake build)
+          node globe/proofs/verify-olean-manifest.mjs --check --json

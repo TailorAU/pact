@@ -1,0 +1,320 @@
+{
+  "manifestVersion": "pact-lean-olean-manifest/v1",
+  "leanVersion": "4.36.0",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "buildPlatform": "win32-x64",
+  "sourceBundleDigest": "sha256:059b8e5de12270cda64e5dfa5a7dcd2d52f9b17911589202346aef8916e27ffa",
+  "sourceFiles": [
+    {
+      "relativePath": "PactPhysics.lean",
+      "sha256": "sha256:aed8a149c0b4e534c94103e044ea3c4fbcf468692a88d2c5e4910fba12a474dd",
+      "bytes": 541
+    },
+    {
+      "relativePath": "PactPhysics/Audit.lean",
+      "sha256": "sha256:13e904fdfa835248046100abd06d15f2fdf22302d737c41fa93100315e82788a",
+      "bytes": 5936
+    },
+    {
+      "relativePath": "PactPhysics/Foundation/CODATA.lean",
+      "sha256": "sha256:fde51ddd579126eacbb499c38d34a7060fa4988215303b1c8ad8821102992225",
+      "bytes": 22766
+    },
+    {
+      "relativePath": "PactPhysics/Laws/ElectroMag/Challenge.lean",
+      "sha256": "sha256:dcef53b949251b0a0f3983e9017ed9bc2f89d6c20d87a3b0b6e803ab8bb65c72",
+      "bytes": 7223
+    },
+    {
+      "relativePath": "PactPhysics/Laws/ElectroMag/Proof.lean",
+      "sha256": "sha256:24c8368d851fd2f2a2175605011b689b6f4f2cd269255c14a5d955230392a75e",
+      "bytes": 6794
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Geometry4D/Challenge.lean",
+      "sha256": "sha256:71eb05180d595644548b1fed8d3e2726ddbb6c99533f908852f36586c6e39f32",
+      "bytes": 6108
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Geometry4D/Proof.lean",
+      "sha256": "sha256:422244bd628bbea54ac3c0423fde60835bcddacf1450593810485ec09d702397",
+      "bytes": 5274
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Mass/Challenge.lean",
+      "sha256": "sha256:29bb9cace5c2b922769390db9049ee27369ef645028dff0c9604b7c21152adf5",
+      "bytes": 6229
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Mass/Proof.lean",
+      "sha256": "sha256:5d8e37bb0cb73deb886794b45e82da95019d4739913df844e17dc902f4a09930",
+      "bytes": 3693
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Mechanics/Challenge.lean",
+      "sha256": "sha256:acf8f37a6df8a5a865024138a60f8233dc1e0a970136a68263958d8c8f17bf03",
+      "bytes": 7163
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Mechanics/Proof.lean",
+      "sha256": "sha256:72102379e43b6739830ebb95bd0863e963cde349de9d23d2ba6b4649387e93af",
+      "bytes": 9023
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Thermo/Challenge.lean",
+      "sha256": "sha256:4e36c959078bb933b5abbdca156e34605c07a917e24c836726aeff77cbbc3c33",
+      "bytes": 6055
+    },
+    {
+      "relativePath": "PactPhysics/Laws/Thermo/Proof.lean",
+      "sha256": "sha256:7fa140075cb42429b6cba0984b5b5ffd1f9dc88e8d157125c3173b2d5972b380",
+      "bytes": 5890
+    },
+    {
+      "relativePath": "PactPhysics/Matter/Elements.lean",
+      "sha256": "sha256:f3736d8f6ecf47ec60fd4f5f9d08dd553ea15f993ec9f39ab5f59f0f0b88167f",
+      "bytes": 24765
+    },
+    {
+      "relativePath": "PactPhysics/Matter/Materials.lean",
+      "sha256": "sha256:02ed74795ee1fd128a98ae38360a30aac2220bbc75c64352c21102a85044c73e",
+      "bytes": 21692
+    },
+    {
+      "relativePath": "PactSolarPhysics.lean",
+      "sha256": "sha256:846937fb23a9b179d33ab440f528e0c0e0ae8c8ee62fcd1a14b886331e0eb17b",
+      "bytes": 402
+    },
+    {
+      "relativePath": "PactSolarPhysics/Audit.lean",
+      "sha256": "sha256:0d315cbaed4cdb81a363e43913cd1f9b7efd5aecd382810f12593fea9239394d",
+      "bytes": 3369
+    },
+    {
+      "relativePath": "PactSolarPhysics/Causality/Challenge.lean",
+      "sha256": "sha256:7c6253cd15cd77bcbac72f7c4697209eebd4e483e74fbd1ccd53cd321587a61c",
+      "bytes": 6678
+    },
+    {
+      "relativePath": "PactSolarPhysics/Causality/Proof.lean",
+      "sha256": "sha256:637ea744f20078d75a83cd841e316e8e2e56a1cf7749d31a4381fc77bb0240fe",
+      "bytes": 6600
+    },
+    {
+      "relativePath": "PactSolarPhysics/Foundation/Constants.lean",
+      "sha256": "sha256:a776b9155fcee00e2b7dfb1e471a518ac2b5ef0732f17a32cf0970c007970365",
+      "bytes": 3025
+    },
+    {
+      "relativePath": "PactSolarPhysics/Foundation/Interval.lean",
+      "sha256": "sha256:109ee455ef3d196fd265768c4eb4ba99f78fa3430ce2d0bcb304be01089d9024",
+      "bytes": 10733
+    },
+    {
+      "relativePath": "PactSolarPhysics/Foundation/Units.lean",
+      "sha256": "sha256:9686a657a0ee1d67aa7a9e90c72a489e0f6b047aa16688013ca462950149abb0",
+      "bytes": 5849
+    },
+    {
+      "relativePath": "PactSolarPhysics/Frames/Challenge.lean",
+      "sha256": "sha256:2f3f9be69e6b94426c14f1c3f8ff61944462d7084f9748fa9da4b84b0315a6a4",
+      "bytes": 8704
+    },
+    {
+      "relativePath": "PactSolarPhysics/Frames/Proof.lean",
+      "sha256": "sha256:4e9ed1f41719d00ad05f34016befafa297921146da0f87cd12fc422ad7f1d862",
+      "bytes": 10107
+    },
+    {
+      "relativePath": "PactSolarPhysics/Orbital/Challenge.lean",
+      "sha256": "sha256:06537c0fb35420d80e2f6605883058de90dc8d53cd8261c9a4c0ce930f8f07ad",
+      "bytes": 10334
+    },
+    {
+      "relativePath": "PactSolarPhysics/Orbital/Proof.lean",
+      "sha256": "sha256:5137535a3fc5a5207e0120f89e3ce2276bbab68b1ae21cc13eae66f8f8fdb441",
+      "bytes": 10490
+    },
+    {
+      "relativePath": "lakefile.toml",
+      "sha256": "sha256:8c428eb89946eb54b5117def95bd6723e5853ff4aec8a5e8a49757b8f774f2f7",
+      "bytes": 172
+    },
+    {
+      "relativePath": "lean-toolchain",
+      "sha256": "sha256:582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a",
+      "bytes": 25
+    }
+  ],
+  "oleanBundleDigest": "sha256:05ce52950de708802cc0f9c3ba437a9c0b9ddcf0af4bef08a3b073728960e18f",
+  "oleanDigests": [
+    {
+      "module": "PactPhysics",
+      "relativePath": "PactPhysics.olean",
+      "sha256": "sha256:ccc46a36d64c0014b05a4fc2f38f5b565af495d4d7f4a041a9966933e8dad07e",
+      "bytes": 2984
+    },
+    {
+      "module": "PactPhysics.Audit",
+      "relativePath": "PactPhysics/Audit.olean",
+      "sha256": "sha256:06918774e1ef3637d5ca9381f5093aa036ad83777c955ab8407665728d5f4ab3",
+      "bytes": 3528
+    },
+    {
+      "module": "PactPhysics.Foundation.CODATA",
+      "relativePath": "PactPhysics/Foundation/CODATA.olean",
+      "sha256": "sha256:0fd6fa6c3fd9dd9177e366b981138e58cbd42027c43a8db29a148df2d5cf27e5",
+      "bytes": 1130168
+    },
+    {
+      "module": "PactPhysics.Laws.ElectroMag.Challenge",
+      "relativePath": "PactPhysics/Laws/ElectroMag/Challenge.olean",
+      "sha256": "sha256:206515f424b80c347abeef3e4ef3c7cf8341f5a7747d0fa98dcc9b94647a0892",
+      "bytes": 73184
+    },
+    {
+      "module": "PactPhysics.Laws.ElectroMag.Proof",
+      "relativePath": "PactPhysics/Laws/ElectroMag/Proof.olean",
+      "sha256": "sha256:2542deb1c074b771d8cb45038df49bc67ee1cec46e47323c386247b8f9f586fc",
+      "bytes": 277408
+    },
+    {
+      "module": "PactPhysics.Laws.Geometry4D.Challenge",
+      "relativePath": "PactPhysics/Laws/Geometry4D/Challenge.olean",
+      "sha256": "sha256:f6eb76fa980818204dec7a3a8a107a0747d8eb7a653b5bedeceda4236acba2f1",
+      "bytes": 534264
+    },
+    {
+      "module": "PactPhysics.Laws.Geometry4D.Proof",
+      "relativePath": "PactPhysics/Laws/Geometry4D/Proof.olean",
+      "sha256": "sha256:a58ab0de5b68af91402c294c92b8459e5d10d14dcf3800bbdde4cc3a32e28be2",
+      "bytes": 288920
+    },
+    {
+      "module": "PactPhysics.Laws.Mass.Challenge",
+      "relativePath": "PactPhysics/Laws/Mass/Challenge.olean",
+      "sha256": "sha256:b37733aa0f2d87bcb5e5b03233fac6bf03f05fef82979ac2c8b6511c0e5858ec",
+      "bytes": 495440
+    },
+    {
+      "module": "PactPhysics.Laws.Mass.Proof",
+      "relativePath": "PactPhysics/Laws/Mass/Proof.olean",
+      "sha256": "sha256:a584859da1fa8d898e1ddef31b22f07f4a45f43548bb806ac0768c3ae2a596f4",
+      "bytes": 171136
+    },
+    {
+      "module": "PactPhysics.Laws.Mechanics.Challenge",
+      "relativePath": "PactPhysics/Laws/Mechanics/Challenge.olean",
+      "sha256": "sha256:333645f6913dd847d52f51d5e687d37195068c93764bde6e3585c1e5a452f8ca",
+      "bytes": 280224
+    },
+    {
+      "module": "PactPhysics.Laws.Mechanics.Proof",
+      "relativePath": "PactPhysics/Laws/Mechanics/Proof.olean",
+      "sha256": "sha256:fd4e33a4d2f077c0cfade8fd0d402ebadf3dca18e8f61285cc5d3c195f48f8fc",
+      "bytes": 409528
+    },
+    {
+      "module": "PactPhysics.Laws.Thermo.Challenge",
+      "relativePath": "PactPhysics/Laws/Thermo/Challenge.olean",
+      "sha256": "sha256:6b9ec6c4eab82ddcee4031475ea43990c97f3a87005c2033a3b6e930c3ac46a1",
+      "bytes": 50200
+    },
+    {
+      "module": "PactPhysics.Laws.Thermo.Proof",
+      "relativePath": "PactPhysics/Laws/Thermo/Proof.olean",
+      "sha256": "sha256:368110c2eb011879585de5ca9f85c1469e5b08cf3b06d383bcdd91392bac1f64",
+      "bytes": 190056
+    },
+    {
+      "module": "PactPhysics.Matter.Elements",
+      "relativePath": "PactPhysics/Matter/Elements.olean",
+      "sha256": "sha256:760ad032597e9ea3ea1cd640fd2ae2ce52c3b02dfad964af9d140bd0efd550f1",
+      "bytes": 2262088
+    },
+    {
+      "module": "PactPhysics.Matter.Materials",
+      "relativePath": "PactPhysics/Matter/Materials.olean",
+      "sha256": "sha256:bce67ca2f9f2342d4887f822305bc04d0a6648eb9bb008c0ea2b0d06d7e50ccd",
+      "bytes": 1319368
+    },
+    {
+      "module": "PactSolarPhysics",
+      "relativePath": "PactSolarPhysics.olean",
+      "sha256": "sha256:3d06dc3d4749798dc6bad6517e117ad608f1aca779500383cc0cb3813b6f55c2",
+      "bytes": 2376
+    },
+    {
+      "module": "PactSolarPhysics.Audit",
+      "relativePath": "PactSolarPhysics/Audit.olean",
+      "sha256": "sha256:245cebd24cec832852043340a7e4f61407461b26a29abf90652d9001fe1569cc",
+      "bytes": 2904
+    },
+    {
+      "module": "PactSolarPhysics.Causality.Challenge",
+      "relativePath": "PactSolarPhysics/Causality/Challenge.olean",
+      "sha256": "sha256:95e4abd5dd52d3b2e8e2a5be6cbb50765205c49f48fe66639f174cc161f1d55e",
+      "bytes": 160968
+    },
+    {
+      "module": "PactSolarPhysics.Causality.Proof",
+      "relativePath": "PactSolarPhysics/Causality/Proof.olean",
+      "sha256": "sha256:28e1404e79af469ced2a2fba0ecd0fe8348a75788b1554755bec9c2c1064c5a3",
+      "bytes": 349504
+    },
+    {
+      "module": "PactSolarPhysics.Foundation.Constants",
+      "relativePath": "PactSolarPhysics/Foundation/Constants.olean",
+      "sha256": "sha256:89865e30d3cea41ac26957cd03b564a2d4e4e81093f33305b2e0c062ea7c38b3",
+      "bytes": 93776
+    },
+    {
+      "module": "PactSolarPhysics.Foundation.Interval",
+      "relativePath": "PactSolarPhysics/Foundation/Interval.olean",
+      "sha256": "sha256:4c6fae0a8aa803eab282b8908ec40dc68349ef1267c30fb16096aa3595fd465f",
+      "bytes": 489584
+    },
+    {
+      "module": "PactSolarPhysics.Foundation.Units",
+      "relativePath": "PactSolarPhysics/Foundation/Units.olean",
+      "sha256": "sha256:4247e1adcb66617cd3470931d6bfb9d9dc22abc8cb3f32e23d14a9f761b8c7f7",
+      "bytes": 547824
+    },
+    {
+      "module": "PactSolarPhysics.Frames.Challenge",
+      "relativePath": "PactSolarPhysics/Frames/Challenge.olean",
+      "sha256": "sha256:16e5a1e157a9f4eaf451fa574a5e531c56bc93b5fb0974b70593407f593afe8c",
+      "bytes": 481904
+    },
+    {
+      "module": "PactSolarPhysics.Frames.Proof",
+      "relativePath": "PactSolarPhysics/Frames/Proof.olean",
+      "sha256": "sha256:5fd4058f09ce1714437393e7f76f99e9ced1a2d6a0dfd7efebe223472a36314c",
+      "bytes": 843760
+    },
+    {
+      "module": "PactSolarPhysics.Orbital.Challenge",
+      "relativePath": "PactSolarPhysics/Orbital/Challenge.olean",
+      "sha256": "sha256:279e0c76ab82fbf43890a675d83ec60fed33d21a1bcd9350f3533afc0cb48305",
+      "bytes": 459464
+    },
+    {
+      "module": "PactSolarPhysics.Orbital.Proof",
+      "relativePath": "PactSolarPhysics/Orbital/Proof.olean",
+      "sha256": "sha256:3bf1da6d9f685036964acddc869ade7c533677be8ee8a0afad6defe4a937d9a8",
+      "bytes": 543992
+    }
+  ],
+  "auditSummary": {
+    "pactPhysicsTheoremsAudited": 74,
+    "pactSolarPhysicsTheoremsAudited": 39,
+    "allowedAxioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "sorryCount": 0,
+    "nativeDecideCount": 0,
+    "customAxiomCount": 0
+  }
+}

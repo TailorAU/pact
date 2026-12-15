@@ -1,0 +1,40 @@
+{
+  "id": "07-multisegment-reassembly-valid",
+  "description": "Valid out-of-order multi-segment reassembly for both ASCII (P1F.*) and compact 10-byte binary frames, followed by full E2E decrypt + ES256 verify",
+  "expect": "accept",
+  "now": 1797292802,
+  "clock_skew_seconds": 300,
+  "rkid": "node-beta-enc-1",
+  "frame_id_hex": "6b844f0b",
+  "frame_id_b64url": "a4RPCw",
+  "expected_payload_cbor_hex": "a801010202036f454344482d45532b4132353647434d046f6e6f64652d626574612d656e632d3105582102936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6064c4f98e9aec37c84be90c18dff0758bbe004892d5e38b261702fc5aea1c5fe0eea298ba71679a3bea370fa56f0f41fae29812cb902d02ecdd3f012432d945b10475378437c2451ebdaa47f54ae45d84a6e17b24423ba7daa74ae861c1ef9b89a9bcdccbb270ec2a072aadf8f169a1d57249125fdf23acf6eca91e3f1b989287234868f383153bb06a61586bb76a64015ec02b346de90fb7516a3792a2c0ac931ec88b7643ed0f0ac71ede31654006029eadd65970cee40d2f27c9b079de9126107ca119d8ee3b265ffe4ed0850b5522c453d7035b9e0d5109112e7561a",
+  "expected_payload_bytes": 297,
+  "ascii_max_chunk_chars": 110,
+  "ascii_segment_count": 4,
+  "ascii_segments_canonical": [
+    "P1F.a4RPCw.1/4.0868.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+    "P1F.a4RPCw.2/4.dd1c.yEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0",
+    "P1F.a4RPCw.3/4.8a79.roYcHvm4mpvNzLsnDsKgcqrfjxaaHVckkSX98jrPbsqR4_G5iShyNIaPODFTuwamFYa7dqZAFewCs0bekPt1FqN5KiwKyTHsiLdkPtDwrHHt4x",
+    "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya"
+  ],
+  "ascii_segments_out_of_order": [
+    "P1F.a4RPCw.3/4.8a79.roYcHvm4mpvNzLsnDsKgcqrfjxaaHVckkSX98jrPbsqR4_G5iShyNIaPODFTuwamFYa7dqZAFewCs0bekPt1FqN5KiwKyTHsiLdkPtDwrHHt4x",
+    "P1F.a4RPCw.1/4.0868.qAEBAgIDb0VDREgtRVMrQTI1NkdDTQRvbm9kZS1iZXRhLWVuYy0xBVghApNlJbF93F_OjsHRibxujll_lr9-a-01i8aI6TeYl1umBkxPmOmuw3",
+    "P1F.a4RPCw.4/4.a364.ZUAGAp6t1llwzuQNLyfJsHnekSYQfKEZ2O47Jl_-TtCFC1UixFPXA1ueDVEJES51Ya",
+    "P1F.a4RPCw.2/4.dd1c.yEvpDBjf8HWLvgBIktXjiyYXAvxa6hxf4O6imLpxZ5o76jcPpW8PQfrimBLLkC0C7N0_ASQy2UWxBHU3hDfCRR69qkf1SuRdhKbheyRCO6fap0"
+  ],
+  "binary_max_chunk_bytes": 95,
+  "binary_segment_count": 4,
+  "binary_segments_canonical_hex": [
+    "50316b844f0b01048211a801010202036f454344482d45532b4132353647434d046f6e6f64652d626574612d656e632d3105582102936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6064c4f98e9aec37c84be90c18dff0758bbe00489",
+    "50316b844f0b0204535c2d5e38b261702fc5aea1c5fe0eea298ba71679a3bea370fa56f0f41fae29812cb902d02ecdd3f012432d945b10475378437c2451ebdaa47f54ae45d84a6e17b24423ba7daa74ae861c1ef9b89a9bcdccbb270ec2a072aadf8f169a1d572491",
+    "50316b844f0b0304d2b025fdf23acf6eca91e3f1b989287234868f383153bb06a61586bb76a64015ec02b346de90fb7516a3792a2c0ac931ec88b7643ed0f0ac71ede31654006029eadd65970cee40d2f27c9b079de9126107ca119d8ee3b265ffe4ed0850b5522c45",
+    "50316b844f0b040420b63d7035b9e0d5109112e7561a"
+  ],
+  "binary_segments_out_of_order_hex": [
+    "50316b844f0b0304d2b025fdf23acf6eca91e3f1b989287234868f383153bb06a61586bb76a64015ec02b346de90fb7516a3792a2c0ac931ec88b7643ed0f0ac71ede31654006029eadd65970cee40d2f27c9b079de9126107ca119d8ee3b265ffe4ed0850b5522c45",
+    "50316b844f0b01048211a801010202036f454344482d45532b4132353647434d046f6e6f64652d626574612d656e632d3105582102936525b17ddc5fce8ec1d189bc6e8e597f96bf7e6bed358bc688e93798975ba6064c4f98e9aec37c84be90c18dff0758bbe00489",
+    "50316b844f0b040420b63d7035b9e0d5109112e7561a",
+    "50316b844f0b0204535c2d5e38b261702fc5aea1c5fe0eea298ba71679a3bea370fa56f0f41fae29812cb902d02ecdd3f012432d945b10475378437c2451ebdaa47f54ae45d84a6e17b24423ba7daa74ae861c1ef9b89a9bcdccbb270ec2a072aadf8f169a1d572491"
+  ]
+}

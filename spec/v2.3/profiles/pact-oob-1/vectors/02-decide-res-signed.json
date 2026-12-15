@@ -1,0 +1,39 @@
+{
+  "id": "02-decide-res-signed",
+  "description": "Valid signed mode=1 decide.res (type 2) with execution_authorised=false + PACT §25 negative boundary check",
+  "expect": "accept",
+  "now": 1797292802,
+  "clock_skew_seconds": 300,
+  "envelope_fields": {
+    "v": 1,
+    "mode": 1,
+    "alg": "ES256",
+    "kid": "node-alpha-sig-1",
+    "type": 2,
+    "type_name": "decide.res",
+    "seq": 2,
+    "nonce_hex": "006967a2eeac72f6b19fa68a",
+    "iat": 1797292801,
+    "exp": 1797293161,
+    "body": {
+      "req_id": "req-10001",
+      "verdict": "allow",
+      "latency_ms": 37,
+      "receipt_hash_hex": "da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd66",
+      "execution_authorised": false
+    }
+  },
+  "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706e6f64652d616c7068612d7369672d3102024c006967a2eeac72f6b19fa68a1a6b2083011a6b208469a501697265712d31303030310265616c6c6f77031825045820da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd6605f4",
+  "sig_p1363_hex": "88522ed18b1a626b313ae42af43891eb3d32e0b9715c5c9f5c14e4219b3e999d5a89811292b27a59c1995ebf59743551034628357f403c3a75de84e5f4236443",
+  "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105020602074c006967a2eeac72f6b19fa68a081a6b208301091a6b2084690aa501697265712d31303030310265616c6c6f77031825045820da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd6605f40b584088522ed18b1a626b313ae42af43891eb3d32e0b9715c5c9f5c14e4219b3e999d5a89811292b27a59c1995ebf59743551034628357f403c3a75de84e5f4236443",
+  "cbor_bytes": 187,
+  "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBub2RlLWFscGhhLXNpZy0xBQIGAgdMAGlnou6scvaxn6aKCBprIIMBCRprIIRpCqUBaXJlcS0xMDAwMQJlYWxsb3cDGCUEWCDagbknOCwBJ4bQMffWkgjsc6FLwKb9SgNIhNGK1Mv9ZgX0C1hAiFIu0YsaYmsxOuQq9DiR6z0y4LlxXFyfXBTkIZs-mZ1aiYESkrJ6WcGZXr9ZdDVRA0YoNX9APDp13oTl9CNkQw",
+  "ascii_p1_chars": 253,
+  "negative_execution_boundary_subcase": {
+    "description": "Cryptographically valid decide.res with execution_authorised=true MUST fail closed (PACT §25)",
+    "expect": "reject",
+    "expected_error_code": "oob.execution_boundary_violation",
+    "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105020603074c009933d940dd0b47fa3ffc84081a6b208302091a6b20842e0aa501697265712d31303030310265616c6c6f77031825045820da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd6605f50b5840d025b2ddc31df760524c6be0a588df3ca75bc0badf1fd0a312bf895ac4208077b9a3d4ed25b226bde8c23f5c3f46d770f1d46585149416544f9ee680ae13ceac",
+    "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBub2RlLWFscGhhLXNpZy0xBQIGAwdMAJkz2UDdC0f6P_yECBprIIMCCRprIIQuCqUBaXJlcS0xMDAwMQJlYWxsb3cDGCUEWCDagbknOCwBJ4bQMffWkgjsc6FLwKb9SgNIhNGK1Mv9ZgX1C1hA0CWy3cMd92BSTGvgpYjfPKdbwLrfH9CjEr-JWsQggHe5o9TtJbImvejCP1w_Rtdw8dRlhRSUFlRPnuaArhPOrA"
+  }
+}

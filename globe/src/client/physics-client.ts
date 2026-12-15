@@ -9,6 +9,8 @@ import type {
   ConservationLedgerResponse,
   PhysicsCounterfactualRequest,
   PhysicsCounterfactualResponse,
+  PhysicsJwksResponse,
+  PhysicsProofReceipt,
   PhysicsResolveRequest,
   PhysicsResolveResponse,
   SeamProofReceipt,
@@ -204,4 +206,53 @@ export async function fetchOrEvaluateConservationLedger(
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
   return parseJsonResponse<ConservationLedgerResponse>(res, "/api/globe/physics/ledger");
+}
+
+export const PHYSICS_PROOF_EVALUATOR_ID = "deterministic-bigint-interval-mirror-of-lean4-theorem" as const;
+
+export function isPhysicsProofReceipt(value: unknown): value is PhysicsProofReceipt {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec["receiptVersion"] === "string" &&
+    rec["evaluator"] === PHYSICS_PROOF_EVALUATOR_ID &&
+    typeof rec["leanVersion"] === "string" &&
+    typeof rec["oleanManifestDigest"] === "string" &&
+    typeof rec["sourceBundleDigest"] === "string" &&
+    Array.isArray(rec["theoremIds"]) &&
+    typeof rec["inputDigest"] === "string" &&
+    typeof rec["outputDigest"] === "string" &&
+    typeof rec["verdict"] === "string" &&
+    rec["executionAuthorised"] === false &&
+    rec["statutorySignOffRequired"] === true &&
+    typeof rec["issuedAt"] === "string" &&
+    typeof rec["alg"] === "string" &&
+    typeof rec["signingKeyId"] === "string" &&
+    typeof rec["keyTrustMode"] === "string" &&
+    typeof rec["signature"] === "string"
+  );
+}
+
+export async function fetchPhysicsJwks(
+  baseUrl: string | undefined,
+  opts?: PhysicsClientCallOptions,
+): Promise<PhysicsJwksResponse> {
+  const url = buildApiUrl(baseUrl, "/api/globe/physics/jwks");
+  const fetcher = resolveFetch(opts);
+  const res = await fetcher(url, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const payload = await parseJsonResponse<PhysicsJwksResponse>(res, "/api/globe/physics/jwks");
+  if (!Array.isArray(payload.keys)) {
+    throw new PactPhysicsApiError(
+      res.status,
+      "physics_jwks.malformed_payload",
+      "Expected JWKS response with a 'keys' array from /api/globe/physics/jwks",
+    );
+  }
+  return payload;
 }

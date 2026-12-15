@@ -6,17 +6,30 @@ import test from "node:test";
 import type {
   FluxDomain,
   FluxOverlaySpec,
+  PhysicsBoundaryResolveResponse,
+  PhysicsProofReceipt,
   SatVolumeSpec,
   SeamProofRequest,
+  SeamProofResponse,
 } from "../../src/client/fabric-overlay-types.js";
 import {
   fetchOrEvaluateConservationLedger,
   fetchPhysicsBoundary,
+  fetchPhysicsJwks,
   fetchStandardsPhysics,
+  isPhysicsProofReceipt,
   PactPhysicsApiError,
+  PHYSICS_PROOF_EVALUATOR_ID,
   postPhysicsCounterfactual,
   postSeamProof,
 } from "../../src/client/physics-client.js";
+import {
+  buildConfidentialSeamDemoVisuals,
+  buildSyntheticTwoFabricSeamRequest,
+  CONFIDENTIAL_SEAM_ALL_CHECKS,
+  executeConfidentialSeamDemo,
+  SYNTHETIC_SEAM_DEMO_LOCATION,
+} from "../../src/client/physics-seam-demo.js";
 import {
   buildFluxOverlayBuffers,
   buildSatVolumeBuffers,
@@ -476,6 +489,198 @@ test("Physics SDK Live E2E: resolve, counterfactual PROVED -> REJECTED transitio
   });
 });
 
+test("Confidential Boundary Seam Proof (RFC #133): buildSyntheticTwoFabricSeamRequest, zero interior exposure, 6 checks, and live clear vs perturbed transition", async () => {
+  const clearReq = buildSyntheticTwoFabricSeamRequest("clear");
+  const perturbedReq = buildSyntheticTwoFabricSeamRequest("perturbed");
+  const locatedReq = buildSyntheticTwoFabricSeamRequest("clear", {
+    lat: -23.8,
+    lon: 151.1,
+    elevM: 18,
+    t: "2026-12-15T00:00:00Z",
+  });
+
+  // 1. All 6 fence-line physical checks must be requested in both scenarios
+  assert.deepEqual(clearReq.checks, [...CONFIDENTIAL_SEAM_ALL_CHECKS]);
+  assert.deepEqual(perturbedReq.checks, [...CONFIDENTIAL_SEAM_ALL_CHECKS]);
+  assert.equal(clearReq.checks.length, 6);
+  assert.equal(clearReq.location, undefined);
+  assert.deepEqual(locatedReq.location, {
+    lat: -23.8,
+    lon: 151.1,
+    elevM: 18,
+    t: "2026-12-15T00:00:00Z",
+  });
+
+  // 2. Recursive check confirming ZERO interior / proprietary keys exist anywhere in the payloads
+  const forbiddenRe = /(interior|proprietary|private|secret|cad|bim|rack|schematic|equipment|mesh|vertic)/i;
+  const walkKeys = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkKeys(item);
+      return;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      assert.equal(forbiddenRe.test(k), false, `Forbidden interior/proprietary key '${k}' found in Seam request`);
+      walkKeys(v);
+    }
+  };
+  walkKeys(clearReq);
+  walkKeys(perturbedReq);
+  walkKeys(locatedReq);
+
+  // 3. Live end-to-end execution through executeConfidentialSeamDemo (runConfidentialSeamDemo core)
+  await withServer(async (baseUrl) => {
+    const satCalls: (readonly SatVolumeSpec[])[] = [];
+    const fluxCalls: (readonly FluxOverlaySpec[])[] = [];
+    const flyCalls: { readonly lat: number; readonly lon: number }[] = [];
+
+    const host = {
+      postSeamProof: (req: SeamProofRequest): Promise<SeamProofResponse> => postSeamProof(baseUrl, req),
+      setSatVolumes: (vols: readonly SatVolumeSpec[]) => {
+        satCalls.push(vols);
+      },
+      setFluxOverlays: (ovs: readonly FluxOverlaySpec[]) => {
+        fluxCalls.push(ovs);
+      },
+      flyToSite: (loc: { readonly lat: number; readonly lon: number }) => {
+        flyCalls.push(loc);
+      },
+    };
+
+    const clearDemo = await executeConfidentialSeamDemo(host, { scenario: "clear" });
+    assert.equal(clearDemo.scenario, "clear");
+    assert.equal(clearDemo.receipt.verdict, "no_impact_confirmed");
+    assert.equal(clearDemo.receipt.exposes_interior_design, false);
+    assert.equal(clearDemo.receipt.authorises_execution, false);
+    assert.equal(clearDemo.receipt.checks.length, 6);
+    assert.equal(clearDemo.receipt.checks.every((c) => c.status === "PROVED"), true);
+    assert.equal(clearDemo.satVolumes.length, 3);
+    assert.equal(clearDemo.satVolumes[0]?.status, "proved");
+    assert.equal(clearDemo.satVolumes[1]?.status, "corridor");
+    assert.equal(clearDemo.fluxOverlays.length, 3);
+    assert.deepEqual(
+      clearDemo.fluxOverlays.map((f) => f.domain),
+      ["electrons", "heat", "fluid"],
+    );
+    assert.equal(flyCalls.length, 1);
+    assert.equal(flyCalls[0]?.lat, SYNTHETIC_SEAM_DEMO_LOCATION.lat);
+
+    // Every SAT volume & flux overlay must compile cleanly into WebGL2 buffers
+    for (const vol of clearDemo.satVolumes) {
+      const buf = buildSatVolumeBuffers(vol, DEFAULT_SUBSURFACE_MODE_STATE);
+      assert.ok(buf !== null, `Expected valid WebGL2 SAT buffers for ${vol.id}`);
+    }
+    for (const fl of clearDemo.fluxOverlays) {
+      const buf = buildFluxOverlayBuffers(fl, DEFAULT_SUBSURFACE_MODE_STATE);
+      assert.ok(buf !== null, `Expected valid WebGL2 flux buffers for ${fl.id}`);
+    }
+
+    // Perturbed scenario (-8 m / +12 kA) flips live to impact_identified + red clash SAT volumes
+    const perturbedDemo = await executeConfidentialSeamDemo(host, { scenario: "perturbed" });
+    assert.equal(perturbedDemo.scenario, "perturbed");
+    assert.equal(perturbedDemo.receipt.verdict, "impact_identified");
+    assert.equal(perturbedDemo.receipt.exposes_interior_design, false);
+    assert.equal(perturbedDemo.receipt.authorises_execution, false);
+    assert.equal(perturbedDemo.receipt.checks.length, 6);
+    assert.equal(perturbedDemo.receipt.checks.every((c) => c.status === "REJECTED"), true);
+    assert.equal(perturbedDemo.satVolumes.every((v) => v.status === "clash"), true);
+    assert.ok(satCalls.length >= 4);
+    assert.ok(fluxCalls.length >= 4);
+
+    // Visual builder responds cleanly to explicit impact_identified verdict override
+    const clashVisuals = buildConfidentialSeamDemoVisuals("clear", { lat: -23.8, lon: 151.1 }, "impact_identified");
+    assert.equal(clashVisuals.satVolumes.every((v) => v.status === "clash"), true);
+  });
+});
+
+test("PhysicsProofReceipt contract, Design Extreme vs Climatology type compatibility, and fetchPhysicsJwks client", async () => {
+  const validReceipt: PhysicsProofReceipt = {
+    receiptVersion: "pact-physics-receipt/v1",
+    evaluator: PHYSICS_PROOF_EVALUATOR_ID,
+    leanVersion: "4.36.0",
+    oleanManifestDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    sourceBundleDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    theoremIds: ["lean4:physics:geometry4d:cross_seam_confidential_boundary_clearance"],
+    inputDigest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    outputDigest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    verdict: "no_impact_confirmed",
+    executionAuthorised: false,
+    statutorySignOffRequired: true,
+    issuedAt: "2026-12-15T00:00:00.000Z",
+    alg: "ES256",
+    signingKeyId: "pact-physics-k1",
+    keyTrustMode: "ephemeral-process-key",
+    signature: "ZmFrZS1pZWVlLXAxMzYzLXNpZ25hdHVyZQ",
+  };
+  assert.equal(isPhysicsProofReceipt(validReceipt), true);
+
+  // Fail-closed rejection on wrong evaluator or executionAuthorised=true
+  assert.equal(isPhysicsProofReceipt({ ...validReceipt, evaluator: "live-lean4-subprocess" }), false);
+  assert.equal(isPhysicsProofReceipt({ ...validReceipt, executionAuthorised: true }), false);
+  assert.equal(isPhysicsProofReceipt(null), false);
+
+  // Backwards-compatible PhysicsBoundaryResolveResponse supports both Climatology + Design Extreme + dataSources
+  const mockResolve: PhysicsBoundaryResolveResponse = {
+    resolvedAt: "2026-12-15T00:00:00.000Z",
+    location: { lat: -23.8, lon: 151.1, elevM: 18, t: "2026-12-15T00:00:00.000Z" },
+    windRegion: "AS/NZS 1170.2 Region C (Cyclonic)",
+    lithologyPrior: "Regional Alluvial (Prior)",
+    sizingBasis: "design-extreme-0.4pct-50yr-ari",
+    intervals: {
+      windGustMs: { lo: ["59", "1"], hi: ["69", "1"], loApprox: 59, hiApprox: 69 },
+      dryBulbC: { lo: ["403", "10"], hi: ["425", "10"], loApprox: 40.3, hiApprox: 42.5 },
+      climatologyDryBulbC: { lo: ["271", "10"], hi: ["356", "10"], loApprox: 27.1, hiApprox: 35.6 },
+      designExtremeDryBulbC: { lo: ["403", "10"], hi: ["425", "10"], loApprox: 40.3, hiApprox: 42.5 },
+      designExtremeWetBulbC: { lo: ["265", "10"], hi: ["295", "10"], loApprox: 26.5, hiApprox: 29.5 },
+      wetBulbC: { lo: ["265", "10"], hi: ["295", "10"], loApprox: 26.5, hiApprox: 29.5 },
+      solarIrradianceWm2: { lo: ["800", "1"], hi: ["950", "1"], loApprox: 800, hiApprox: 950 },
+      distanceToCoastKm: { lo: ["12", "1"], hi: ["15", "1"], loApprox: 12, hiApprox: 15 },
+      corrosionClass: "C4",
+      seismicPgaG: { lo: ["6", "100"], hi: ["11", "100"], loApprox: 0.06, hiApprox: 0.11 },
+      soilResistivityOhmM: { lo: ["25", "1"], hi: ["250", "1"], loApprox: 25, hiApprox: 250 },
+      terrainSlopeDeg: { lo: ["0", "1"], hi: ["5", "1"], loApprox: 0, hiApprox: 5 },
+    },
+    dataSources: {
+      climate: { mode: "live", provider: "Open-Meteo ERA5 Archive", observationWindow: "2016-2025" },
+      terrain: { mode: "prior-fallback", provider: "Terrarium DEM Prior" },
+      corridors: { mode: "prior-fallback", provider: "Curated Public AU Corridors" },
+    },
+    openHoldPoints: [],
+    corridors: { electricity: [], gas: [], water: [], environmental: [] },
+    leanCompatible: true,
+    attribution: "Synthetic Test",
+  };
+  assert.ok((mockResolve.intervals.designExtremeDryBulbC?.loApprox ?? 0) >= 40.0);
+  assert.ok((mockResolve.intervals.climatologyDryBulbC?.hiApprox ?? 0) < (mockResolve.intervals.designExtremeDryBulbC?.loApprox ?? 0));
+
+  // fetchPhysicsJwks parses valid NIST P-256 JWK response
+  const jwks = await fetchPhysicsJwks("https://pact.example.test/", {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, "https://pact.example.test/api/globe/physics/jwks");
+      assert.equal(init?.method, "GET");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          keyTrustMode: "ephemeral-process-key",
+          keys: [{ kty: "EC", crv: "P-256", kid: "pact-physics-k1", alg: "ES256", use: "sig", x: "abc", y: "def" }],
+        }),
+      };
+    },
+  });
+  assert.equal(jwks.keys.length, 1);
+  assert.equal(jwks.keys[0]?.crv, "P-256");
+
+  // fetchPhysicsJwks rejects malformed non-JWKS payload cleanly
+  await assert.rejects(
+    () =>
+      fetchPhysicsJwks("https://pact.example.test", {
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ unexpected: true }) }),
+      }),
+    (err: unknown) => err instanceof PactPhysicsApiError && err.code === "physics_jwks.malformed_payload",
+  );
+});
+
 test("Built ESM SDK bundle exports physics SDK hooks, checkSat3dClash, and strict zero-innerHTML / zero periodic-table tab hygiene", async () => {
   const clientSdkPath = path.join(GLOBE_PACKAGE_ROOT, "dist", "client", "pact-globe-sdk.js");
   assert.equal(fs.existsSync(clientSdkPath), true, `Missing browser ESM SDK bundle: ${clientSdkPath}`);
@@ -487,18 +692,32 @@ test("Built ESM SDK bundle exports physics SDK hooks, checkSat3dClash, and stric
     "pickFluxOverlayRay",
     "pickSatVolumeRay",
     "fetchPhysicsBoundary",
+    "fetchPhysicsJwks",
+    "isPhysicsProofReceipt",
     "postPhysicsCounterfactual",
     "postSeamProof",
     "fetchStandardsPhysics",
     "fetchOrEvaluateConservationLedger",
+    "buildSyntheticTwoFabricSeamRequest",
+    "buildConfidentialSeamDemoVisuals",
+    "executeConfidentialSeamDemo",
     "PactPhysicsApiError",
   ]) {
     assert.equal(typeof mod[fnName], "function", `Expected SDK bundle export '${fnName}'`);
   }
+  assert.equal(mod["PHYSICS_PROOF_EVALUATOR_ID"], "deterministic-bigint-interval-mirror-of-lean4-theorem");
 
-  for (const rel of ["physics-visuals.ts", "physics-client.ts", "physics-drawer.ts", "sdk.ts", "globe-app.ts"]) {
+  for (const rel of [
+    "physics-visuals.ts",
+    "physics-seam-demo.ts",
+    "physics-client.ts",
+    "physics-drawer.ts",
+    "sdk.ts",
+    "globe-app.ts",
+  ]) {
     const src = fs.readFileSync(path.join(GLOBE_PACKAGE_ROOT, "src", "client", rel), "utf8");
     assert.equal(/\binnerHTML\b/.test(src), false, `Forbidden innerHTML in ${rel}`);
     assert.equal(/periodic[- ]table/i.test(src), false, `No gimmick periodic-table tab allowed in ${rel}`);
+    assert.equal(/sgr\s*a\*/i.test(src), false, `No parked Sgr A* UI allowed in ${rel}`);
   }
 });

@@ -80,8 +80,11 @@ export {
   resolveBoundaryConditions,
   resolveBoundaryConditionsInternal,
   type CorridorReference,
+  type DataSourceProvenance,
   type Iso9223CorrosionClass,
+  type LiveClimateSummary,
   type PhysicsOpenHoldPoint,
+  type PhysicsResolveDataSources,
   type PhysicsResolveRequest,
   type PhysicsResolveResponse,
   type ResolvedBoundaryIntervalsInternal,
@@ -100,8 +103,29 @@ export {
   type SeamProofCheckKind,
   type SeamProofReceipt,
   type SeamProofRequest,
+  type SeamResolvedBoundarySummary,
   type TimeWindow4D,
 } from "./seam-proof.js";
+
+export {
+  createPhysicsReceiptSigner,
+  isOnNistP256Curve,
+  loadLeanManifestBinding,
+  PHYSICS_RECEIPT_EVALUATOR,
+  PHYSICS_RECEIPT_VERSION,
+  PINNED_LEAN_MANIFEST_BINDING,
+  verifyPhysicsProofReceipt,
+  type LeanManifestBinding,
+  type PhysicsJwksDocument,
+  type PhysicsKeyTrustMode,
+  type PhysicsProofReceipt,
+  type PhysicsProofReceiptUnsigned,
+  type PhysicsPublicJwk,
+  type PhysicsReceiptSigner,
+  type PhysicsReceiptSignerOptions,
+  type PhysicsReceiptVerdict,
+  type ReceiptVerificationResult,
+} from "./proof-receipt.js";
 
 export {
   getStandardsPhysicsBindingsForGraphNode,

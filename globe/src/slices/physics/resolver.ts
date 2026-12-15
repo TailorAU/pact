@@ -35,12 +35,38 @@ export interface CorridorReference {
   readonly detail: string;
 }
 
+export interface LiveClimateSummary {
+  readonly summerP50C: number;
+  readonly summerP95C: number;
+  readonly p996C: number;
+  readonly max10YrC: number;
+  readonly maxGustMs?: number;
+  readonly observationWindow: string;
+  readonly provider: string;
+}
+
+export interface DataSourceProvenance {
+  readonly mode: "live" | "prior-fallback";
+  readonly provider: string;
+  readonly observationWindow?: string;
+}
+
+export interface PhysicsResolveDataSources {
+  readonly climate: DataSourceProvenance;
+  readonly terrain: DataSourceProvenance;
+  readonly corridors: DataSourceProvenance;
+}
+
 export interface ResolvedEarthContext {
   readonly demElevationM?: number;
   readonly demSlopeDeg?: number;
   readonly demMode?: "live" | "fallback";
+  readonly demProvider?: string;
   readonly geologyLithology?: string;
   readonly geologyBasinName?: string;
+  readonly climate?: LiveClimateSummary;
+  readonly corridorsMode?: "live" | "prior-fallback";
+  readonly corridorsProvider?: string;
   readonly corridors?: {
     readonly electricity: readonly CorridorReference[];
     readonly gas: readonly CorridorReference[];
@@ -59,6 +85,9 @@ export interface PhysicsOpenHoldPoint {
 
 export interface ResolvedBoundaryIntervalsInternal {
   readonly windGustMs: QInterval;
+  readonly climatologyDryBulbC: QInterval;
+  readonly designExtremeDryBulbC: QInterval;
+  readonly designExtremeWetBulbC: QInterval;
   readonly dryBulbC: QInterval;
   readonly wetBulbC: QInterval;
   readonly solarIrradianceWm2: QInterval;
@@ -77,10 +106,14 @@ export interface PhysicsResolveResponse {
     readonly elevM: number;
     readonly t: string;
   };
+  readonly sizingBasis: "design-extreme-0.4pct-50yr-ari";
   readonly windRegion: string;
   readonly lithologyPrior: string;
   readonly intervals: {
     readonly windGustMs: SerializedQInterval;
+    readonly climatologyDryBulbC: SerializedQInterval;
+    readonly designExtremeDryBulbC: SerializedQInterval;
+    readonly designExtremeWetBulbC: SerializedQInterval;
     readonly dryBulbC: SerializedQInterval;
     readonly wetBulbC: SerializedQInterval;
     readonly solarIrradianceWm2: SerializedQInterval;
@@ -90,6 +123,7 @@ export interface PhysicsResolveResponse {
     readonly soilResistivityOhmM: SerializedQInterval;
     readonly terrainSlopeDeg: SerializedQInterval;
   };
+  readonly dataSources: PhysicsResolveDataSources;
   readonly openHoldPoints: readonly PhysicsOpenHoldPoint[];
   readonly corridors: {
     readonly electricity: readonly CorridorReference[];
@@ -233,8 +267,8 @@ const AU_MAINLAND_COAST: readonly (readonly [number, number])[] = [
   [-16.92, 145.77], // Cairns
   [-19.26, 146.82], // Townsville
   [-21.14, 149.19], // Mackay
-  [-23.38, 150.80], // Yeppoon / Rockhampton coast
-  [-23.84, 151.26], // Gladstone
+  [-23.38, 150.80], // Central QLD North Coast
+  [-23.84, 151.26], // Central QLD Coast
   [-24.87, 152.35], // Bundaberg
   [-26.65, 153.10], // Sunshine Coast
   [-27.47, 153.17], // Brisbane / Moreton Bay
@@ -409,29 +443,145 @@ function computeSolarIrradianceInterval(lat: number, lon: number, isoTime: strin
   return qiOutwardBound(qiMul(qiMul(solarConst, transmittance), cosIv), 1000n);
 }
 
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
 function resolveTemperatureIntervals(
   lat: number,
+  lon: number,
   elevM: number,
   distCoastKm: number,
-): { readonly dryBulbC: QInterval; readonly wetBulbC: QInterval } {
+  liveClimate?: LiveClimateSummary,
+): {
+  readonly climatologyDryBulbC: QInterval;
+  readonly designExtremeDryBulbC: QInterval;
+  readonly designExtremeWetBulbC: QInterval;
+  readonly dryBulbC: QInterval;
+  readonly wetBulbC: QInterval;
+} {
   const absLat = Math.abs(lat);
-  // Environmental lapse rate -6.5 C per 1000 m
-  const lapseShift = -(Math.max(0, elevM) / 1000) * 6.5;
-  // Base design summer peak dry-bulb envelope vs latitude & continentality
+  // Environmental lapse rate -6.5 C per 1000 m for climatological prior
+  const climLapseShift = -(Math.max(0, elevM) / 1000) * 6.5;
   const continentality = Math.min(6, distCoastKm / 80);
-  const baseMid = 42 - absLat * 0.42 + continentality + lapseShift;
-  const dryLo = Math.round((baseMid - 4.0) * 10) / 10;
-  const dryHi = Math.round((baseMid + 4.5) * 10) / 10;
+  const climMid = 42 - absLat * 0.42 + continentality + climLapseShift;
+  const climLoPrior = round1(climMid - 4.0);
+  const climHiPrior = round1(climMid + 4.5);
 
-  // Wet-bulb depression increases inland; coastal tropics have high wet-bulb
-  const coastalHumidityBonus = distCoastKm <= 25 ? 4.5 : distCoastKm <= 100 ? 2.0 : 0;
-  const wbMid = Math.min(dryLo - 2.0, 27.5 - absLat * 0.25 + coastalHumidityBonus * 0.5 + lapseShift * 0.7);
-  const wetLo = Math.round((wbMid - 3.0) * 10) / 10;
-  const wetHi = Math.round(Math.min(dryHi - 1.5, wbMid + 3.0) * 10) / 10;
+  // Regional 0.4% ASHRAE / 50-year ARI + IPCC climate-uplift engineering design extremes.
+  // Never sized from summer mean/p90 climatology.
+  let designDryLoPrior: number;
+  let designDryHiPrior: number;
+  let designWetLo: number;
+  let designWetHi: number;
+
+  if (isInAustraliaRegion(lat, lon)) {
+    const isCoolAlpine = lat <= -40 || elevM >= 900;
+    const isAridOrNwWa =
+      !isCoolAlpine &&
+      (distCoastKm > 120 || (lat >= -26 && lat <= -17 && lon >= 113 && lon <= 130));
+    const isSubtropicalTropicalCoast = !isCoolAlpine && !isAridOrNwWa && lat >= -28.5 && distCoastKm <= 120;
+
+    if (isCoolAlpine) {
+      const alpineLapse = -(Math.max(0, elevM - 900) / 1000) * 6.5;
+      designDryLoPrior = round1(30.0 + alpineLapse);
+      designDryHiPrior = round1(35.0 + alpineLapse);
+      designWetLo = round1(19.0 + alpineLapse * 0.7);
+      designWetHi = round1(22.5 + alpineLapse * 0.7);
+    } else if (isAridOrNwWa) {
+      const inlandLapse = -(Math.max(0, elevM - 650) / 1000) * 6.5;
+      designDryLoPrior = round1(44.5 + inlandLapse);
+      designDryHiPrior = round1(48.0 + inlandLapse);
+      if (distCoastKm <= 50) {
+        designWetLo = round1(26.0 + inlandLapse * 0.7);
+        designWetHi = round1(29.0 + inlandLapse * 0.7);
+      } else {
+        designWetLo = round1(20.0 + inlandLapse * 0.7);
+        designWetHi = round1(24.0 + inlandLapse * 0.7);
+      }
+    } else if (isSubtropicalTropicalCoast) {
+      const coastalLapse = -(Math.max(0, elevM - 250) / 1000) * 6.5;
+      designDryLoPrior = round1(40.3 + coastalLapse);
+      designDryHiPrior = round1(42.5 + coastalLapse);
+      designWetLo = round1(26.5 + coastalLapse * 0.7);
+      designWetHi = round1(29.5 + coastalLapse * 0.7);
+    } else if (lon >= 140) {
+      // Temperate coastal SE Australia
+      const seLapse = -(Math.max(0, elevM - 250) / 1000) * 6.5;
+      designDryLoPrior = round1(37.5 + seLapse);
+      designDryHiPrior = round1(40.5 + seLapse);
+      designWetLo = round1(22.5 + seLapse * 0.7);
+      designWetHi = round1(25.5 + seLapse * 0.7);
+    } else {
+      // Warm temperate coastal SW / SA Australia
+      const swLapse = -(Math.max(0, elevM - 250) / 1000) * 6.5;
+      designDryLoPrior = round1(40.5 + swLapse);
+      designDryHiPrior = round1(43.5 + swLapse);
+      designWetLo = round1(21.5 + swLapse * 0.7);
+      designWetHi = round1(24.5 + swLapse * 0.7);
+    }
+  } else {
+    const globalLapse = -(Math.max(0, elevM - 250) / 1000) * 6.5;
+    if (absLat <= 30 && distCoastKm > 120) {
+      designDryLoPrior = round1(43.5 + globalLapse);
+      designDryHiPrior = round1(47.5 + globalLapse);
+      designWetLo = round1(21.0 + globalLapse * 0.7);
+      designWetHi = round1(25.0 + globalLapse * 0.7);
+    } else if (absLat <= 30) {
+      designDryLoPrior = round1(39.5 + globalLapse);
+      designDryHiPrior = round1(42.5 + globalLapse);
+      designWetLo = round1(26.5 + globalLapse * 0.7);
+      designWetHi = round1(29.5 + globalLapse * 0.7);
+    } else if (absLat <= 45 && elevM < 900) {
+      designDryLoPrior = round1(36.0 + globalLapse);
+      designDryHiPrior = round1(40.0 + globalLapse);
+      designWetLo = round1(22.0 + globalLapse * 0.7);
+      designWetHi = round1(25.5 + globalLapse * 0.7);
+    } else {
+      const coolLapse = -(Math.max(0, elevM - 900) / 1000) * 6.5;
+      designDryLoPrior = round1(30.0 + coolLapse);
+      designDryHiPrior = round1(35.0 + coolLapse);
+      designWetLo = round1(18.5 + coolLapse * 0.7);
+      designWetHi = round1(22.0 + coolLapse * 0.7);
+    }
+  }
+
+  let climLo = climLoPrior;
+  let climHi = climHiPrior;
+  let designLo = designDryLoPrior;
+  let designHi = designDryHiPrior;
+
+  if (
+    liveClimate &&
+    Number.isFinite(liveClimate.summerP50C) &&
+    Number.isFinite(liveClimate.summerP95C) &&
+    Number.isFinite(liveClimate.p996C) &&
+    Number.isFinite(liveClimate.max10YrC)
+  ) {
+    climLo = round1(liveClimate.summerP50C);
+    climHi = round1(Math.max(liveClimate.summerP50C + 1.0, liveClimate.summerP95C));
+    // Take max(observed 99.6% + 1.5C IPCC uplift, regional 0.4%/50-yr ARI design floor)
+    // so a mild 10-yr ERA5 gridcell window NEVER undersizes cooling/HV equipment.
+    const obsDesignLo = round1(liveClimate.p996C + 1.5);
+    const obsDesignHi = round1(Math.max(liveClimate.max10YrC, liveClimate.p996C + 1.5) + 2.0);
+    designLo = Math.max(designDryLoPrior, obsDesignLo);
+    designHi = Math.max(designDryHiPrior, obsDesignHi, round1(designLo + 1.5));
+  }
+
+  const clampedWetHi = round1(Math.min(designHi - 1.5, designWetHi));
+  const clampedWetLo = round1(Math.min(clampedWetHi, designWetLo));
+
+  const climatologyDryBulbC = qiFromNumbers(Math.min(climLo, climHi), Math.max(climLo, climHi));
+  const designExtremeDryBulbC = qiFromNumbers(Math.min(designLo, designHi), Math.max(designLo, designHi));
+  const designExtremeWetBulbC = qiFromNumbers(clampedWetLo, clampedWetHi);
 
   return {
-    dryBulbC: qiFromNumbers(dryLo, dryHi),
-    wetBulbC: qiFromNumbers(Math.min(wetLo, wetHi), wetHi),
+    climatologyDryBulbC,
+    designExtremeDryBulbC,
+    designExtremeWetBulbC,
+    // Legacy aliases point strictly to engineering design extremes (never climatology).
+    dryBulbC: designExtremeDryBulbC,
+    wetBulbC: designExtremeWetBulbC,
   };
 }
 
@@ -497,8 +647,25 @@ export function resolveBoundaryConditionsInternal(
   const distCoast = estimateDistanceToCoastKm(req.lat, req.lon);
   const distCoastIv = qiFromNumbers(Math.max(0, Math.round((distCoast - 1.5) * 10) / 10), Math.round((distCoast + 1.5) * 10) / 10);
   const corrosionClass = classifyIso9223Corrosion(distCoast, Math.abs(req.lat));
-  const { windRegion, gust: windGustMs } = resolveWindRegionAndGust(req.lat, req.lon, distCoast);
-  const { dryBulbC, wetBulbC } = resolveTemperatureIntervals(req.lat, elevM, distCoast);
+  const { windRegion, gust: priorWindGustMs } = resolveWindRegionAndGust(req.lat, req.lon, distCoast);
+  const observedGustMs =
+    context?.climate?.maxGustMs !== undefined && Number.isFinite(context.climate.maxGustMs)
+      ? Math.ceil(context.climate.maxGustMs * 10) / 10
+      : 0;
+  const priorGustLoNum = Number(priorWindGustMs.lo[0]) / Number(priorWindGustMs.lo[1]);
+  const priorGustHiNum = Number(priorWindGustMs.hi[0]) / Number(priorWindGustMs.hi[1]);
+  const windGustMs =
+    observedGustMs > priorGustHiNum
+      ? qiFromNumbers(priorGustLoNum, observedGustMs)
+      : priorWindGustMs;
+
+  const {
+    climatologyDryBulbC,
+    designExtremeDryBulbC,
+    designExtremeWetBulbC,
+    dryBulbC,
+    wetBulbC,
+  } = resolveTemperatureIntervals(req.lat, req.lon, elevM, distCoast, context?.climate);
   const solarIrradianceWm2 = computeSolarIrradianceInterval(req.lat, req.lon, req.t);
   const seismicPgaG = resolveSeismicPgaG(req.lat, req.lon);
   const { lithologyPrior, resistivity: soilResistivityOhmM } = resolveSoilResistivityPrior(
@@ -515,6 +682,15 @@ export function resolveBoundaryConditionsInternal(
       : qiFromNumbers(0, 5);
 
   const openHoldPoints: PhysicsOpenHoldPoint[] = [
+    {
+      id: "HP-CLIMATE-SITE-MET",
+      parameter: "designExtremeDryBulbC",
+      status: "OPEN",
+      reason:
+        "Regional 0.4% ASHRAE / 50-year ARI + IPCC climate-uplift design envelope requires site-specific meteorological confirmation before thermal/HV equipment sizing.",
+      requiredVerification:
+        "Confirm site-specific 0.4% / 50-yr ARI meteorology from BOM station / ASHRAE study.",
+    },
     {
       id: "HP-SOIL-RHO",
       parameter: "soilResistivityOhmM",
@@ -547,8 +723,44 @@ export function resolveBoundaryConditionsInternal(
     });
   }
 
+  const dataSources: PhysicsResolveDataSources = {
+    climate: context?.climate
+      ? {
+          mode: "live",
+          provider: context.climate.provider,
+          observationWindow: context.climate.observationWindow,
+        }
+      : {
+          mode: "prior-fallback",
+          provider: "AS/NZS 1170.2 & ASHRAE 0.4% / 50-yr ARI Regional Engineering Prior",
+        },
+    terrain:
+      context?.demMode === "live"
+        ? {
+            mode: "live",
+            provider: context.demProvider ?? "Mapzen / AWS Public Terrarium RGB DEM Tiles",
+          }
+        : {
+            mode: "prior-fallback",
+            provider: "Regional Elevation & Slope Prior",
+          },
+    corridors:
+      context?.corridorsMode === "live"
+        ? {
+            mode: "live",
+            provider: context.corridorsProvider ?? "Geoscience Australia Public ArcGIS REST Services",
+          }
+        : {
+            mode: "prior-fallback",
+            provider: "Curated Public Australian Energy & Geological Basin Priors",
+          },
+  };
+
   const rawIntervals: ResolvedBoundaryIntervalsInternal = {
     windGustMs,
+    climatologyDryBulbC,
+    designExtremeDryBulbC,
+    designExtremeWetBulbC,
     dryBulbC,
     wetBulbC,
     solarIrradianceWm2,
@@ -570,10 +782,14 @@ export function resolveBoundaryConditionsInternal(
       elevM: Math.round(elevM * 100) / 100,
       t: req.t,
     },
+    sizingBasis: "design-extreme-0.4pct-50yr-ari",
     windRegion,
     lithologyPrior,
     intervals: {
       windGustMs: serializeQInterval(windGustMs),
+      climatologyDryBulbC: serializeQInterval(climatologyDryBulbC),
+      designExtremeDryBulbC: serializeQInterval(designExtremeDryBulbC),
+      designExtremeWetBulbC: serializeQInterval(designExtremeWetBulbC),
       dryBulbC: serializeQInterval(dryBulbC),
       wetBulbC: serializeQInterval(wetBulbC),
       solarIrradianceWm2: serializeQInterval(solarIrradianceWm2),
@@ -583,6 +799,7 @@ export function resolveBoundaryConditionsInternal(
       soilResistivityOhmM: serializeQInterval(soilResistivityOhmM),
       terrainSlopeDeg: serializeQInterval(terrainSlopeDeg),
     },
+    dataSources,
     openHoldPoints,
     corridors: context?.corridors ?? {
       electricity: [],

@@ -81,6 +81,7 @@ import {
   CONSERVATION_LEDGER_ATTRIBUTION,
   ConservationLedgerValidationError,
   CounterfactualValidationError,
+  createPhysicsReceiptSigner,
   evaluateConservationLedger,
   evaluatePhysicsCounterfactual,
   evaluateSeamBoundaryProof,
@@ -97,6 +98,8 @@ import {
   SeamProofValidationError,
   STANDARDS_PHYSICS_ATTRIBUTION,
   type CorridorReference,
+  type LiveClimateSummary,
+  type PhysicsReceiptSigner,
   type ResolvedEarthContext,
 } from "../slices/physics/index.js";
 import { buildRouteSecurityHeaders, validateRadarHostUrl } from "../slices/security/index.js";
@@ -190,12 +193,27 @@ export type GlobeTelemetryHandlersMap = Partial<
         query: SolarImageryFrameQuery,
         signal?: AbortSignal,
       ) => Promise<SolarImageryFrameResult | null>;
+      readonly physicsClimate: (
+        lat: number,
+        lon: number,
+        signal?: AbortSignal,
+      ) => Promise<LiveClimateSummary | null>;
+      readonly physicsCorridors: (
+        lat: number,
+        lon: number,
+        signal?: AbortSignal,
+      ) => Promise<{
+        readonly electricity: readonly CorridorReference[];
+        readonly gas: readonly CorridorReference[];
+        readonly provider: string;
+      } | null>;
     }
 >;
 
 export interface GlobeServerOptions {
   readonly securityConfig: SecurityPolicyConfig;
   readonly telemetryHandlers?: GlobeTelemetryHandlersMap;
+  readonly physicsSigningKeyPem?: string;
 }
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
@@ -595,6 +613,19 @@ export function buildGlobeCatalog(generatedAt = new Date().toISOString()): Globe
         queryParams: [],
         ttlSeconds: 300,
         attribution: CONSERVATION_LEDGER_ATTRIBUTION,
+        license: "MIT",
+        cors: "*",
+      },
+      {
+        id: "physicsJwks",
+        path: "/api/globe/physics/jwks",
+        method: "GET",
+        group: "physics-truth",
+        description:
+          "Public NIST P-256 (ES256) JSON Web Key Set (JWKS) and Lean 4.36.0 .olean manifest digests for independent cryptographic verification of PACT Globe Physics ProofReceipts.",
+        queryParams: [],
+        ttlSeconds: 300,
+        attribution: "PACT Protocol Physics ProofReceipt Verification Keys (ES256 / Lean 4.36.0)",
         license: "MIT",
         cors: "*",
       },
@@ -1356,7 +1387,7 @@ async function buildEarthContextForLocation(
 ): Promise<ResolvedEarthContext> {
   const MAX_CORRIDOR_KM = 600;
 
-  const electricity: CorridorReference[] = CURATED_AU_TRANSMISSION_LINES.map((line) => ({
+  const curatedElectricity: CorridorReference[] = CURATED_AU_TRANSMISSION_LINES.map((line) => ({
     id: line.id,
     name: line.name,
     kind: "electricity" as const,
@@ -1367,7 +1398,7 @@ async function buildEarthContextForLocation(
     .sort((a, b) => a.distanceKm - b.distanceKm)
     .slice(0, 3);
 
-  const gas: CorridorReference[] = CURATED_AU_GAS_PIPELINES.map((pipe) => ({
+  const curatedGas: CorridorReference[] = CURATED_AU_GAS_PIPELINES.map((pipe) => ({
     id: pipe.id,
     name: pipe.name,
     kind: "gas" as const,
@@ -1410,41 +1441,61 @@ async function buildEarthContextForLocation(
 
   const primaryBasin = matchingBasins[0]?.basin;
 
+  const demProfileHandler = options.telemetryHandlers?.demProfile;
+  const physicsClimateHandler = options.telemetryHandlers?.physicsClimate;
+  const physicsCorridorsHandler = options.telemetryHandlers?.physicsCorridors;
+
+  const [demSettled, climateSettled, corridorsSettled] = await Promise.allSettled([
+    demProfileHandler && Math.abs(lat) <= MAX_DEM_MERCATOR_LAT - 0.01
+      ? demProfileHandler(
+          {
+            points: [
+              [lon, Math.max(-MAX_DEM_MERCATOR_LAT, lat - 0.0005)],
+              [lon, Math.min(MAX_DEM_MERCATOR_LAT, lat + 0.0005)],
+            ],
+            samples: 3,
+            zoom: 12,
+          },
+          signal,
+        )
+      : Promise.resolve(null),
+    physicsClimateHandler ? physicsClimateHandler(lat, lon, signal) : Promise.resolve(null),
+    physicsCorridorsHandler ? physicsCorridorsHandler(lat, lon, signal) : Promise.resolve(null),
+  ]);
+
   let demElevationM: number | undefined;
   let demSlopeDeg: number | undefined;
   let demMode: "live" | "fallback" = "fallback";
-  const demProfileHandler = options.telemetryHandlers?.demProfile;
-  if (demProfileHandler && Math.abs(lat) <= MAX_DEM_MERCATOR_LAT - 0.01) {
-    try {
-      const deltaDeg = 0.0005; // ~55 m north-south stencil
-      const prof = await demProfileHandler(
-        {
-          points: [
-            [lon, Math.max(-MAX_DEM_MERCATOR_LAT, lat - deltaDeg)],
-            [lon, Math.min(MAX_DEM_MERCATOR_LAT, lat + deltaDeg)],
-          ],
-          samples: 3,
-          zoom: 12,
-        },
-        signal,
-      );
-      if (prof && prof.samples.length >= 2) {
-        const mid = prof.samples[Math.floor(prof.samples.length / 2)]!;
-        demElevationM = mid.elevationM;
-        const distM = Math.max(1, prof.summary.totalDistanceM);
-        demSlopeDeg = (Math.atan(prof.summary.reliefM / distM) * 180) / Math.PI;
-        demMode = prof.mode;
-      }
-    } catch {
-      demMode = "fallback";
-    }
+  let demProvider: string | undefined;
+  if (demSettled.status === "fulfilled" && demSettled.value && demSettled.value.samples.length >= 2) {
+    const prof = demSettled.value;
+    const mid = prof.samples[Math.floor(prof.samples.length / 2)]!;
+    demElevationM = mid.elevationM;
+    const distM = Math.max(1, prof.summary.totalDistanceM);
+    demSlopeDeg = (Math.atan(prof.summary.reliefM / distM) * 180) / Math.PI;
+    demMode = prof.mode;
+    demProvider = prof.attribution;
   }
+
+  const climate = climateSettled.status === "fulfilled" && climateSettled.value ? climateSettled.value : undefined;
+
+  const liveCorridors =
+    corridorsSettled.status === "fulfilled" && corridorsSettled.value ? corridorsSettled.value : null;
+  const hasLiveCorridors =
+    liveCorridors !== null && (liveCorridors.electricity.length > 0 || liveCorridors.gas.length > 0);
+  const electricity =
+    liveCorridors && liveCorridors.electricity.length > 0 ? liveCorridors.electricity : curatedElectricity;
+  const gas = liveCorridors && liveCorridors.gas.length > 0 ? liveCorridors.gas : curatedGas;
 
   return {
     ...(demElevationM !== undefined ? { demElevationM } : {}),
     ...(demSlopeDeg !== undefined ? { demSlopeDeg } : {}),
     demMode,
+    ...(demProvider !== undefined ? { demProvider } : {}),
+    ...(climate !== undefined ? { climate } : {}),
     ...(primaryBasin ? { geologyLithology: primaryBasin.lithology, geologyBasinName: primaryBasin.name } : {}),
+    corridorsMode: hasLiveCorridors ? "live" : "prior-fallback",
+    ...(hasLiveCorridors && liveCorridors ? { corridorsProvider: liveCorridors.provider } : {}),
     corridors: {
       electricity,
       gas,
@@ -1459,6 +1510,7 @@ async function handleRequest(
   res: http.ServerResponse,
   options: GlobeServerOptions,
   assetCache: Map<string, Buffer>,
+  receiptSigner: PhysicsReceiptSigner,
 ): Promise<void> {
   const defaultHeaders = buildRouteSecurityHeaders("default", options.securityConfig);
   const rawTarget = req.url ?? "/";
@@ -1649,10 +1701,20 @@ async function handleRequest(
           }
           physicsDomain = domNorm as PactPhysicsDomain;
         }
-        sendJson(req, res, 200, buildPactPhysicsSuiteManifest(physicsDomain), {
-          ...proofHeaders,
-          "Cache-Control": "public, max-age=300",
-        });
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ...buildPactPhysicsSuiteManifest(physicsDomain),
+            oleanManifestDigest: receiptSigner.manifestBinding.oleanManifestDigest,
+            sourceBundleDigest: receiptSigner.manifestBinding.sourceBundleDigest,
+          },
+          {
+            ...proofHeaders,
+            "Cache-Control": "public, max-age=300",
+          },
+        );
         return;
       }
       if (suiteNorm !== "PactSolarPhysics") {
@@ -1684,8 +1746,37 @@ async function handleRequest(
       }
       domain = normalized as LeanProofDomain;
     }
-    sendJson(req, res, 200, buildLeanProofSuiteManifest(domain), {
-      ...proofHeaders,
+    sendJson(
+      req,
+      res,
+      200,
+      {
+        ...buildLeanProofSuiteManifest(domain),
+        oleanManifestDigest: receiptSigner.manifestBinding.oleanManifestDigest,
+        sourceBundleDigest: receiptSigner.manifestBinding.sourceBundleDigest,
+      },
+      {
+        ...proofHeaders,
+        "Cache-Control": "public, max-age=300",
+      },
+    );
+    return;
+  }
+
+  if (url.pathname === "/api/globe/physics/jwks") {
+    if (!requireGetOrHead(method, "/api/globe/physics/jwks", req, res, secHeaders)) {
+      return;
+    }
+    const jwksHeaders: ResponseHeaders = {
+      ...secHeaders,
+      ...PUBLIC_READONLY_CORS_HEADERS,
+    };
+    if (hasDuplicateSearchParams(url)) {
+      sendPactError(req, res, 400, "physics_jwks.invalid_query", "Duplicate query parameters are not permitted", jwksHeaders);
+      return;
+    }
+    sendJson(req, res, 200, receiptSigner.getJwks(), {
+      ...jwksHeaders,
       "Cache-Control": "public, max-age=300",
     });
     return;
@@ -1838,16 +1929,39 @@ async function handleRequest(
       sendPactError(req, res, 400, "request.invalid_json", "Request body must be valid JSON", secHeaders);
       return;
     }
+    let parsed;
     try {
-      const parsed = parseSeamProofRequest(body);
-      const receipt = evaluateSeamBoundaryProof(parsed);
-      sendJson(req, res, 200, receipt, { ...secHeaders, "Cache-Control": "no-store" });
+      parsed = parseSeamProofRequest(body);
     } catch (err) {
       if (err instanceof SeamProofValidationError) {
         sendPactError(req, res, 400, err.code, err.message, secHeaders);
         return;
       }
       sendPactError(req, res, 400, "seam_proof.invalid_request", "Invalid seam proof request", secHeaders);
+      return;
+    }
+    const reqAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableFinished) {
+        reqAbort.abort(new Error("client disconnected"));
+      }
+    };
+    res.once("close", onClose);
+    try {
+      const earthCtx = parsed.location
+        ? await buildEarthContextForLocation(parsed.location.lat, parsed.location.lon, options, reqAbort.signal)
+        : undefined;
+      const receipt = evaluateSeamBoundaryProof(parsed, earthCtx);
+      const proofReceipt = receiptSigner.signReceipt({
+        theoremIds: receipt.checks.map((c) => c.theoremId),
+        inputPayload: parsed,
+        outputPayload: receipt,
+        verdict: receipt.verdict,
+        issuedAt: receipt.evaluated_at,
+      });
+      sendJson(req, res, 200, { ...receipt, proofReceipt }, { ...secHeaders, "Cache-Control": "no-store" });
+    } finally {
+      res.off("close", onClose);
     }
     return;
   }
@@ -1962,7 +2076,14 @@ async function handleRequest(
         ? await buildEarthContextForLocation(parsed.location.lat, parsed.location.lon, options, reqAbort.signal)
         : undefined;
       const result = evaluatePhysicsCounterfactual(parsed, earthCtx);
-      sendJson(req, res, 200, result, { ...secHeaders, "Cache-Control": "no-store" });
+      const proofReceipt = receiptSigner.signReceipt({
+        theoremIds: result.checks.map((c) => c.theoremId),
+        inputPayload: parsed,
+        outputPayload: result,
+        verdict: result.verdict,
+        issuedAt: result.evaluatedAt,
+      });
+      sendJson(req, res, 200, { ...result, proofReceipt }, { ...secHeaders, "Cache-Control": "no-store" });
     } finally {
       res.off("close", onClose);
     }
@@ -3048,8 +3169,12 @@ async function handleRequest(
  */
 export function createGlobeServer(options: GlobeServerOptions): http.Server {
   const assetCache = new Map<string, Buffer>();
+  const signingKeyPem = options.physicsSigningKeyPem ?? process.env["PACT_PHYSICS_SIGNING_KEY_PEM"];
+  const receiptSigner = createPhysicsReceiptSigner(
+    signingKeyPem ? { privateKeyPem: signingKeyPem } : {},
+  );
   return http.createServer((req, res) => {
-    void handleRequest(req, res, options, assetCache).catch(() => {
+    void handleRequest(req, res, options, assetCache, receiptSigner).catch(() => {
       const defaultHeaders = buildRouteSecurityHeaders("default", options.securityConfig);
       sendPactError(req, res, 500, "server.internal_error", "Internal server error", defaultHeaders);
     });

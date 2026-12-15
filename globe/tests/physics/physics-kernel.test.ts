@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,13 +12,17 @@ import {
   CODATA_2022_CATALOG,
   computeGalvanicPotentialDeltaV,
   computeResistivityAtTempK,
+  createPhysicsReceiptSigner,
   evaluatePhysicsCounterfactual,
   evaluateSeamBoundaryProof,
   getCertifiedMaterial,
   getElementBySymbol,
   getElementByZ,
   IUPAC_ELEMENTS,
+  loadLeanManifestBinding,
   parseSeamProofRequest,
+  PHYSICS_RECEIPT_EVALUATOR,
+  PINNED_LEAN_MANIFEST_BINDING,
   Q_ONE,
   qDiv,
   qEq,
@@ -42,6 +48,7 @@ import {
   SEAM_PROOF_CHECKS,
   serializeQInterval,
   STANDARDS_PHYSICS_BINDINGS,
+  verifyPhysicsProofReceipt,
   verifyStoichiometricClosure,
 } from "../../src/slices/physics/index.js";
 import {
@@ -309,4 +316,167 @@ test("PactPhysics manifest has exact 1:1 parity with globe/proofs/PactPhysics/Au
     }
   }
   assert.ok(scannedLiterals >= 20, `Expected >= 20 scanned lean4:physics:* literals, found ${scannedLiterals}`);
+});
+
+test("Physics resolver separates climatology from engineering design extremes (>=40 C subtropical coast) and uses design extremes in counterfactual verification", () => {
+  // 1. Subtropical coastal Region C (-23.8, 151.1)
+  const coastalQld = resolveBoundaryConditions({ lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" });
+  assert.equal(coastalQld.sizingBasis, "design-extreme-0.4pct-50yr-ari");
+  assert.ok(
+    coastalQld.intervals.designExtremeDryBulbC.loApprox >= 40.0,
+    `Expected subtropical coastal designExtremeDryBulbC.lo >= 40.0 C, got ${coastalQld.intervals.designExtremeDryBulbC.loApprox}`,
+  );
+  assert.ok(
+    coastalQld.intervals.designExtremeDryBulbC.hiApprox >= 42.0,
+    `Expected subtropical coastal designExtremeDryBulbC.hi >= 42.0 C, got ${coastalQld.intervals.designExtremeDryBulbC.hiApprox}`,
+  );
+  assert.ok(
+    coastalQld.intervals.climatologyDryBulbC.hiApprox < coastalQld.intervals.designExtremeDryBulbC.loApprox,
+    "Climatology summer range must stay strictly separated from engineering design extremes",
+  );
+  // Legacy dryBulbC / wetBulbC aliases must point to design extremes (never climatology)
+  assert.deepEqual(coastalQld.intervals.dryBulbC, coastalQld.intervals.designExtremeDryBulbC);
+  assert.deepEqual(coastalQld.intervals.wetBulbC, coastalQld.intervals.designExtremeWetBulbC);
+  assert.ok(coastalQld.intervals.designExtremeWetBulbC.loApprox >= 26.0);
+  assert.ok(coastalQld.intervals.designExtremeWetBulbC.hiApprox <= 30.0);
+  assert.equal(coastalQld.openHoldPoints.some((hp) => hp.id === "HP-CLIMATE-SITE-MET"), true);
+  assert.equal(coastalQld.dataSources.climate.mode, "prior-fallback");
+  assert.equal(coastalQld.dataSources.terrain.mode, "prior-fallback");
+  assert.equal(coastalQld.dataSources.corridors.mode, "prior-fallback");
+
+  // 2. Arid inland / NW WA yields [44.5, 48.0] C design extreme dry-bulb and lower inland wet-bulb
+  const aridInland = resolveBoundaryConditions({ lat: -23.7, lon: 133.9, t: "2026-12-15T02:00:00Z" });
+  assert.ok(aridInland.intervals.designExtremeDryBulbC.loApprox >= 44.5);
+  assert.ok(aridInland.intervals.designExtremeDryBulbC.hiApprox >= 48.0);
+  assert.ok(aridInland.intervals.designExtremeWetBulbC.loApprox >= 20.0);
+  assert.ok(aridInland.intervals.designExtremeWetBulbC.hiApprox <= 24.5);
+
+  // 3. Temperate coastal SE Australia (-33.86, 151.21)
+  const seCoast = resolveBoundaryConditions({ lat: -33.86, lon: 151.21, t: "2026-12-15T02:00:00Z" });
+  assert.ok(seCoast.intervals.designExtremeDryBulbC.loApprox >= 37.5);
+  assert.ok(seCoast.intervals.designExtremeDryBulbC.hiApprox >= 40.5);
+
+  // 4. Cool temperate / alpine (-42.88, 147.33)
+  const coolTemp = resolveBoundaryConditions({ lat: -42.88, lon: 147.33, t: "2026-12-15T02:00:00Z" });
+  assert.ok(coolTemp.intervals.designExtremeDryBulbC.loApprox >= 30.0);
+  assert.ok(coolTemp.intervals.designExtremeDryBulbC.hiApprox <= 35.5);
+
+  // 5. Mild ERA5 live climate NEVER undersizes below regional design floor; extreme ERA5 lifts it upward
+  const mildLive = resolveBoundaryConditions(
+    { lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" },
+    {
+      climate: {
+        summerP50C: 27.1,
+        summerP95C: 32.8,
+        p996C: 36.0,
+        max10YrC: 38.4,
+        maxGustMs: 29.9,
+        observationWindow: "2016-01-01/2025-12-31",
+        provider: "Open-Meteo ERA5 Test",
+      },
+    },
+  );
+  assert.equal(mildLive.dataSources.climate.mode, "live");
+  assert.equal(mildLive.intervals.climatologyDryBulbC.loApprox, 27.1);
+  assert.equal(mildLive.intervals.climatologyDryBulbC.hiApprox, 32.8);
+  assert.ok(mildLive.intervals.designExtremeDryBulbC.loApprox >= 40.3);
+  assert.ok(mildLive.intervals.windGustMs.hiApprox >= 69);
+
+  const extremeLive = resolveBoundaryConditions(
+    { lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" },
+    {
+      climate: {
+        summerP50C: 30.0,
+        summerP95C: 37.5,
+        p996C: 42.0,
+        max10YrC: 44.2,
+        maxGustMs: 74.5,
+        observationWindow: "2016-01-01/2025-12-31",
+        provider: "Open-Meteo ERA5 Extreme Test",
+      },
+    },
+  );
+  assert.ok(extremeLive.intervals.designExtremeDryBulbC.loApprox >= 43.5);
+  assert.ok(extremeLive.intervals.designExtremeDryBulbC.hiApprox >= 46.2);
+  assert.ok(extremeLive.intervals.windGustMs.hiApprox >= 74.5);
+
+  // 6. Counterfactual dry cooling at (-23.8, 151.1) with fluidTempC=42 MUST REJECT under design extremes (>=42.5 + 3 > 42)
+  const undersizedCooling = evaluatePhysicsCounterfactual({
+    assetClass: "data_center",
+    location: { lat: -23.8, lon: 151.1, t: "2026-12-15T02:00:00Z" },
+    parameters: { fluidTempC: 42 },
+  });
+  const coolingCheck = undersizedCooling.checks.find((c) => c.id === "dry_cooling_second_law");
+  assert.equal(coolingCheck?.status, "REJECTED");
+  assert.equal(undersizedCooling.verdict, "REJECTED");
+});
+
+test("Lean 4.36 olean-manifest.json matches PINNED_LEAN_MANIFEST_BINDING, passes source verification, and binds ES256 ProofReceipts", () => {
+  const manifestPath = path.join(GLOBE_PACKAGE_ROOT, "proofs", "olean-manifest.json");
+  assert.equal(fs.existsSync(manifestPath), true, "Missing globe/proofs/olean-manifest.json");
+  const diskBinding = loadLeanManifestBinding(manifestPath);
+  assert.equal(diskBinding.manifestSource, "disk");
+  assert.equal(diskBinding.leanVersion, PINNED_LEAN_MANIFEST_BINDING.leanVersion);
+  assert.equal(diskBinding.sourceBundleDigest, PINNED_LEAN_MANIFEST_BINDING.sourceBundleDigest);
+  assert.equal(diskBinding.oleanBundleDigest, PINNED_LEAN_MANIFEST_BINDING.oleanBundleDigest);
+  assert.equal(diskBinding.oleanManifestDigest, PINNED_LEAN_MANIFEST_BINDING.oleanManifestDigest);
+
+  // Verify source bundle via verify-olean-manifest.mjs --check --check-sources-only
+  const verifierScript = path.join(GLOBE_PACKAGE_ROOT, "proofs", "verify-olean-manifest.mjs");
+  const checkRes = spawnSync(process.execPath, [verifierScript, "--check", "--check-sources-only", "--json"], {
+    encoding: "utf8",
+  });
+  assert.equal(checkRes.status, 0, checkRes.stderr || checkRes.stdout);
+  const checkJson = JSON.parse(checkRes.stdout) as {
+    status: string;
+    sourceBundleDigest: string;
+    oleanManifestDigest: string;
+  };
+  assert.equal(checkJson.status, "verified");
+  assert.equal(checkJson.sourceBundleDigest, diskBinding.sourceBundleDigest);
+  assert.equal(checkJson.oleanManifestDigest, diskBinding.oleanManifestDigest);
+
+  // Sign & verify ES256 ProofReceipt (ephemeral & configured PEM modes) + tamper rejection
+  const manifestJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  const ephemeralSigner = createPhysicsReceiptSigner({ manifestPath });
+  assert.equal(ephemeralSigner.keyTrustMode, "ephemeral-process-key");
+  const outputBody = { verdict: "PROVED", checks: [] };
+  const receipt = ephemeralSigner.signReceipt({
+    theoremIds: ["lean4:physics:thermo:second_law_clausius_dry_cooling"],
+    inputPayload: { assetClass: "data_center" },
+    outputPayload: outputBody,
+    verdict: "PROVED",
+  });
+  assert.equal(receipt.evaluator, PHYSICS_RECEIPT_EVALUATOR);
+  assert.equal(receipt.executionAuthorised, false);
+  assert.equal(receipt.statutorySignOffRequired, true);
+  assert.equal(receipt.oleanManifestDigest, diskBinding.oleanManifestDigest);
+
+  const ok = verifyPhysicsProofReceipt(receipt, ephemeralSigner.getJwks(), {
+    manifest: manifestJson,
+    fullResponse: { ...outputBody, proofReceipt: receipt },
+  });
+  assert.equal(ok.valid, true, JSON.stringify(ok.errors));
+
+  // Tamper signature -> fails closed
+  const badSig = verifyPhysicsProofReceipt(
+    { ...receipt, verdict: "REJECTED" },
+    ephemeralSigner.getJwks(),
+    { manifest: manifestJson },
+  );
+  assert.equal(badSig.valid, false);
+
+  // Configured PEM key mode
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const configuredSigner = createPhysicsReceiptSigner({ privateKeyPem: pem, manifestPath });
+  assert.equal(configuredSigner.keyTrustMode, "configured-key");
+  const cfgReceipt = configuredSigner.signReceipt({
+    theoremIds: ["lean4:physics:thermo:second_law_clausius_dry_cooling"],
+    inputPayload: { assetClass: "generic" },
+    outputPayload: outputBody,
+    verdict: "PROVED",
+  });
+  assert.equal(cfgReceipt.keyTrustMode, "configured-key");
+  assert.equal(verifyPhysicsProofReceipt(cfgReceipt, configuredSigner.getJwks(), { manifest: manifestJson }).valid, true);
 });

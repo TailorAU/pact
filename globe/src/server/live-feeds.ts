@@ -18,6 +18,7 @@ import {
   decodeMaritimeFramesSynchronously,
   extractBoundedPkzipCsv,
   getSolarImageryChannelMeta,
+  haversineDistanceM,
   invokeTelemetryAdapter,
   isPngSignature,
   MAX_LIVE_SATELLITES,
@@ -79,6 +80,7 @@ import {
   type QldPlanningZone,
   type QldSummaryItem,
 } from "../slices/feeds/qld-live.js";
+import type { CorridorReference, LiveClimateSummary } from "../slices/physics/index.js";
 import { validateExternalEntityUrl } from "../slices/security/index.js";
 import {
   computeSolarSystemSnapshot,
@@ -119,11 +121,22 @@ const QLD_FEED_TIMEOUT_MS = 6_000;
 const DEM_TILE_TIMEOUT_MS = 4_000;
 const IMAGERY_METADATA_TIMEOUT_MS = 4_000;
 const GA_SUBSURFACE_TIMEOUT_MS = 5_000;
+const PHYSICS_CLIMATE_TIMEOUT_MS = 8_000;
+const PHYSICS_CORRIDORS_TIMEOUT_MS = 6_000;
 const MAX_JSON_STREAM_BYTES = 2 * 1024 * 1024;
 const MAX_ZIP_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_RADAR_TILE_BYTES = 256 * 1024;
 const MAX_DEM_TILE_BYTES = 1024 * 1024;
 const TERRARIUM_TILE_BASE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+export const OPEN_METEO_ERA5_BASE_URL = "https://archive-api.open-meteo.com/v1/archive";
+export const OPEN_METEO_ERA5_START_DATE = "2016-01-01";
+export const OPEN_METEO_ERA5_END_DATE = "2025-12-31";
+export const GA_OIL_PIPELINES_QUERY_URL =
+  "https://services.ga.gov.au/gis/rest/services/Oil_Gas_Pipelines/MapServer/0/query";
+export const GA_GAS_PIPELINES_QUERY_URL =
+  "https://services.ga.gov.au/gis/rest/services/Oil_Gas_Pipelines/MapServer/1/query";
+export const GA_ELECTRICITY_LINES_QUERY_URL =
+  "https://services.ga.gov.au/gis/rest/services/Electricity_Infrastructure/MapServer/2/query";
 const GA_GEOLOGY_PROVINCES_URL =
   "https://services.ga.gov.au/gis/rest/services/GA_Geological_Provinces/MapServer/0/query?where=PROVINCE_TYPE%20LIKE%20%27%25Basin%25%27&outFields=PROVINCE_NAME,PROVINCE_TYPE,AGE,STATE&outSR=4326&maxAllowableOffset=0.05&resultRecordCount=60&f=geojson";
 const GA_GAB_AQUIFERS_URL =
@@ -236,6 +249,205 @@ function quantizeDistBucket(rawDist: number): number {
  * Selects the newest AEMO DispatchIS ZIP filename chronologically by 12-digit timestamp,
  * breaking ties numerically by BigInt sequence ID so variable sequence widths sort accurately.
  */
+function sortedPercentile(sortedAsc: readonly number[], p: number): number {
+  if (sortedAsc.length === 0) return Number.NaN;
+  const clamped = Math.max(0, Math.min(1, p));
+  const idx = Math.min(sortedAsc.length - 1, Math.floor(clamped * (sortedAsc.length - 1)));
+  return sortedAsc[idx]!;
+}
+
+/**
+ * Parses an Open-Meteo ERA5 Historical Archive daily response into empirical summer
+ * climatology (p50-p95), 99.6th-percentile (0.4% ASHRAE equivalent) + 10-yr peak dry-bulb,
+ * and observed peak 10m wind gust (m/s).
+ */
+export function parseOpenMeteoEra5Climate(payload: unknown, lat: number): LiveClimateSummary | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const root = payload as Record<string, unknown>;
+  const daily = root["daily"];
+  if (!daily || typeof daily !== "object" || Array.isArray(daily)) {
+    return null;
+  }
+  const dailyObj = daily as Record<string, unknown>;
+  const rawTimes = Array.isArray(dailyObj["time"]) ? dailyObj["time"] : [];
+  const rawTemps = Array.isArray(dailyObj["temperature_2m_max"]) ? dailyObj["temperature_2m_max"] : [];
+  const rawGusts = Array.isArray(dailyObj["wind_gusts_10m_max"]) ? dailyObj["wind_gusts_10m_max"] : [];
+  const rawUnits = root["daily_units"];
+  const gustUnit =
+    rawUnits && typeof rawUnits === "object" && !Array.isArray(rawUnits)
+      ? String((rawUnits as Record<string, unknown>)["wind_gusts_10m_max"] ?? "").toLowerCase()
+      : "km/h";
+  const gustToMsFactor = gustUnit.includes("m/s") || gustUnit === "ms" ? 1 : 1 / 3.6;
+
+  const isSouthernHemisphere = lat < 0;
+  const allTemps: number[] = [];
+  const summerTemps: number[] = [];
+
+  for (let i = 0; i < rawTemps.length; i += 1) {
+    const temp = rawTemps[i];
+    if (typeof temp !== "number" || !Number.isFinite(temp) || temp < -90 || temp > 65) {
+      continue;
+    }
+    allTemps.push(temp);
+    const dateStr = typeof rawTimes[i] === "string" ? (rawTimes[i] as string) : "";
+    const month = dateStr.length >= 7 ? Number.parseInt(dateStr.slice(5, 7), 10) : Number.NaN;
+    const isSummer = isSouthernHemisphere
+      ? month === 12 || month === 1 || month === 2
+      : month === 6 || month === 7 || month === 8;
+    if (isSummer) {
+      summerTemps.push(temp);
+    }
+  }
+
+  if (allTemps.length < 30) {
+    return null;
+  }
+  allTemps.sort((a, b) => a - b);
+  const climPool = summerTemps.length >= 15 ? summerTemps.sort((a, b) => a - b) : allTemps;
+
+  let maxGustMs: number | undefined;
+  for (const rawGust of rawGusts) {
+    if (typeof rawGust === "number" && Number.isFinite(rawGust) && rawGust >= 0 && rawGust <= 500) {
+      const gustMs = rawGust * gustToMsFactor;
+      if (maxGustMs === undefined || gustMs > maxGustMs) {
+        maxGustMs = gustMs;
+      }
+    }
+  }
+
+  const round1 = (v: number): number => Math.round(v * 10) / 10;
+  return {
+    summerP50C: round1(sortedPercentile(climPool, 0.5)),
+    summerP95C: round1(sortedPercentile(climPool, 0.95)),
+    p996C: round1(sortedPercentile(allTemps, 0.996)),
+    max10YrC: round1(allTemps[allTemps.length - 1]!),
+    ...(maxGustMs !== undefined ? { maxGustMs: round1(maxGustMs) } : {}),
+    observationWindow: `${OPEN_METEO_ERA5_START_DATE}/${OPEN_METEO_ERA5_END_DATE}`,
+    provider: "Open-Meteo ERA5 Historical Archive (10-yr daily max + regional 0.4%/50-yr ARI design floor & IPCC uplift)",
+  };
+}
+
+function minDistanceToGeoJsonGeometryKm(lat: number, lon: number, geometry: unknown): number {
+  if (!geometry || typeof geometry !== "object" || Array.isArray(geometry)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const geom = geometry as Record<string, unknown>;
+  const geomType = geom["type"];
+  const coords = geom["coordinates"];
+  let bestM = Number.POSITIVE_INFINITY;
+
+  const visitLine = (line: unknown): void => {
+    if (!Array.isArray(line)) return;
+    for (const pt of line) {
+      if (
+        Array.isArray(pt) &&
+        typeof pt[0] === "number" &&
+        typeof pt[1] === "number" &&
+        Number.isFinite(pt[0]) &&
+        Number.isFinite(pt[1])
+      ) {
+        const dM = haversineDistanceM(lat, lon, pt[1], pt[0]);
+        if (dM < bestM) bestM = dM;
+      }
+    }
+  };
+
+  if (geomType === "Point" && Array.isArray(coords) && typeof coords[0] === "number" && typeof coords[1] === "number") {
+    bestM = haversineDistanceM(lat, lon, coords[1], coords[0]);
+  } else if (geomType === "LineString") {
+    visitLine(coords);
+  } else if (geomType === "MultiLineString" && Array.isArray(coords)) {
+    for (const part of coords) {
+      visitLine(part);
+    }
+  }
+  return Number.isFinite(bestM) ? Math.round((bestM / 1000) * 10) / 10 : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Parses Geoscience Australia public ArcGIS REST GeoJSON corridor features
+ * (`Electricity_Infrastructure/MapServer/2` and `Oil_Gas_Pipelines/MapServer/{0,1}`)
+ * into nearest bounded `CorridorReference` records.
+ */
+export function parseGaCorridorsGeoJson(
+  payload: unknown,
+  kind: "electricity" | "gas",
+  lat: number,
+  lon: number,
+  maxCorridorKm = 600,
+): readonly CorridorReference[] {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return [];
+  }
+  const features = (payload as Record<string, unknown>)["features"];
+  if (!Array.isArray(features)) {
+    return [];
+  }
+
+  const parsed: CorridorReference[] = [];
+  for (const feat of features) {
+    if (!feat || typeof feat !== "object" || Array.isArray(feat)) continue;
+    const rec = feat as Record<string, unknown>;
+    const rawProps = rec["properties"];
+    const props =
+      rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)
+        ? (rawProps as Record<string, unknown>)
+        : {};
+    const distanceKm = minDistanceToGeoJsonGeometryKm(lat, lon, rec["geometry"]);
+    if (!Number.isFinite(distanceKm) || distanceKm > maxCorridorKm) continue;
+
+    const rawName = props["feature_name"] ?? props["name"] ?? props["pipeline_name"] ?? props["description"];
+    const cleanedName =
+      typeof rawName === "string" ? rawName.replace(CONTROL_CHARS_RE, " ").trim().slice(0, 120) : "";
+    const oid = props["objectid"] ?? rec["id"] ?? parsed.length + 1;
+    const name =
+      cleanedName.length > 0
+        ? cleanedName
+        : kind === "electricity"
+          ? `GA Transmission Corridor #${String(oid)}`
+          : `GA Pipeline Corridor #${String(oid)}`;
+
+    const detailParts: string[] = [];
+    if (typeof props["capacity_kv"] === "number" && Number.isFinite(props["capacity_kv"])) {
+      detailParts.push(`${props["capacity_kv"]} kV`);
+    }
+    if (typeof props["feature_type"] === "string" && props["feature_type"].trim().length > 0) {
+      detailParts.push(props["feature_type"].replace(CONTROL_CHARS_RE, " ").trim().slice(0, 48));
+    }
+    if (typeof props["status"] === "string" && props["status"].trim().length > 0) {
+      detailParts.push(props["status"].replace(CONTROL_CHARS_RE, " ").trim().slice(0, 48));
+    }
+    if (typeof props["state"] === "string" && props["state"].trim().length > 0) {
+      detailParts.push(props["state"].replace(CONTROL_CHARS_RE, " ").trim().slice(0, 16));
+    }
+    if (typeof props["length_km"] === "number" && Number.isFinite(props["length_km"])) {
+      detailParts.push(`${Math.round(props["length_km"] * 10) / 10} km`);
+    }
+
+    parsed.push({
+      id: `ga:${kind}:${String(oid).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32)}`,
+      name,
+      kind,
+      distanceKm,
+      detail: detailParts.length > 0 ? detailParts.join(" · ") : "Geoscience Australia Public CC BY 4.0",
+    });
+  }
+
+  parsed.sort((a, b) => a.distanceKm - b.distanceKm);
+  const seenNames = new Set<string>();
+  const deduped: CorridorReference[] = [];
+  for (const item of parsed) {
+    const key = item.name.toLowerCase();
+    if (seenNames.has(key)) continue;
+    seenNames.add(key);
+    deduped.push(item);
+    if (deduped.length >= 3) break;
+  }
+  return deduped;
+}
+
 export function selectLatestNemwebDispatchZip(listingHtml: string): string | null {
   let bestFilename: string | null = null;
   let bestTs = "";
@@ -905,6 +1117,20 @@ export type LiveTelemetryHandlers = Record<
       query: SolarImageryFrameQuery,
       signal?: AbortSignal,
     ) => Promise<SolarImageryFrameResult | null>;
+    readonly physicsClimate: (
+      lat: number,
+      lon: number,
+      signal?: AbortSignal,
+    ) => Promise<LiveClimateSummary | null>;
+    readonly physicsCorridors: (
+      lat: number,
+      lon: number,
+      signal?: AbortSignal,
+    ) => Promise<{
+      readonly electricity: readonly CorridorReference[];
+      readonly gas: readonly CorridorReference[];
+      readonly provider: string;
+    } | null>;
   };
 
 async function runQldWithClientAbort<T>(
@@ -1029,6 +1255,14 @@ export function createLiveTelemetryHandlers(
   );
   const auAquifersCache = createStaleGraceCache(
     { namespace: "au-aquifers", maxEntries: 2, maxBytes: 4 * 1024 * 1024, ttlMs: 24 * 3_600_000, staleGraceMs: 7 * 24 * 3_600_000 },
+    safeNowMs,
+  );
+  const physicsClimateCache = createStaleGraceCache(
+    { namespace: "physics-climate", maxEntries: 256, maxBytes: 2 * 1024 * 1024, ttlMs: 6 * 3_600_000, staleGraceMs: 24 * 3_600_000 },
+    safeNowMs,
+  );
+  const physicsCorridorsCache = createStaleGraceCache(
+    { namespace: "physics-corridors", maxEntries: 256, maxBytes: 4 * 1024 * 1024, ttlMs: 6 * 3_600_000, staleGraceMs: 24 * 3_600_000 },
     safeNowMs,
   );
 
@@ -1920,6 +2154,129 @@ export function createLiveTelemetryHandlers(
       () => null,
     );
 
+  const physicsClimateTimeoutMs = Math.min(timeoutMs, PHYSICS_CLIMATE_TIMEOUT_MS);
+  const physicsCorridorsTimeoutMs = Math.min(timeoutMs, PHYSICS_CORRIDORS_TIMEOUT_MS);
+
+  const handlePhysicsClimate = async (
+    lat: number,
+    lon: number,
+    reqSignal?: AbortSignal,
+  ): Promise<LiveClimateSummary | null> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        const qLat = quantizeCoord(lat, 0.25, -90, 90);
+        const qLon = quantizeCoord(lon, 0.25, -180, 180);
+        const cacheKey = `era5:${qLat.toFixed(2)},${qLon.toFixed(2)}`;
+        try {
+          const cached = await physicsClimateCache.getOrLoad<LiveClimateSummary>(cacheKey, async () => {
+            const sharedController = new AbortController();
+            const queryUrl =
+              `${OPEN_METEO_ERA5_BASE_URL}?latitude=${qLat.toFixed(2)}&longitude=${qLon.toFixed(2)}` +
+              `&start_date=${OPEN_METEO_ERA5_START_DATE}&end_date=${OPEN_METEO_ERA5_END_DATE}` +
+              "&daily=temperature_2m_max,wind_gusts_10m_max&wind_speed_unit=ms&timezone=UTC";
+            const bytes = await fetchBoundedBuffer(
+              fetchImpl,
+              queryUrl,
+              MAX_JSON_STREAM_BYTES,
+              physicsClimateTimeoutMs,
+              sharedController.signal,
+              { Accept: "application/json", "User-Agent": QLD_HTTP_USER_AGENT },
+            );
+            const parsedJson = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+            const summary = parseOpenMeteoEra5Climate(parsedJson, qLat);
+            if (!summary) {
+              throw new Error("Open-Meteo ERA5 payload lacked sufficient daily records");
+            }
+            return summary;
+          });
+          return cached.value;
+        } catch {
+          return null;
+        }
+      },
+      () => null,
+    );
+
+  const handlePhysicsCorridors = async (
+    lat: number,
+    lon: number,
+    reqSignal?: AbortSignal,
+  ): Promise<{
+    readonly electricity: readonly CorridorReference[];
+    readonly gas: readonly CorridorReference[];
+    readonly provider: string;
+  } | null> =>
+    runWithClientAbort(
+      reqSignal,
+      async () => {
+        // Geoscience Australia corridors cover Australian region only
+        if (lat < -45 || lat > -9 || lon < 111 || lon > 156) {
+          return null;
+        }
+        const qLat = quantizeCoord(lat, 0.5, -45, -9);
+        const qLon = quantizeCoord(lon, 0.5, 111, 156);
+        const cacheKey = `ga-corridors:${qLat.toFixed(2)},${qLon.toFixed(2)}`;
+        try {
+          const cached = await physicsCorridorsCache.getOrLoad<{
+            readonly electricity: readonly CorridorReference[];
+            readonly gas: readonly CorridorReference[];
+            readonly provider: string;
+          }>(cacheKey, async () => {
+            const sharedController = new AbortController();
+            const minLon = Math.max(110, qLon - 1.75).toFixed(3);
+            const maxLon = Math.min(157, qLon + 1.75).toFixed(3);
+            const minLat = Math.max(-46, qLat - 1.75).toFixed(3);
+            const maxLat = Math.min(-8, qLat + 1.75).toFixed(3);
+            const envelope = encodeURIComponent(`${minLon},${minLat},${maxLon},${maxLat}`);
+            const commonParams =
+              `where=1%3D1&geometry=${envelope}&geometryType=esriGeometryEnvelope&inSR=4326` +
+              "&spatialRel=esriSpatialRelIntersects&outFields=*&outSR=4326&maxAllowableOffset=0.02&resultRecordCount=40&f=geojson";
+
+            const gaHeaders = { Accept: "application/geo+json, application/json", "User-Agent": QLD_HTTP_USER_AGENT };
+            const [gasRes, elecRes] = await Promise.allSettled([
+              fetchBoundedBuffer(
+                fetchImpl,
+                `${GA_GAS_PIPELINES_QUERY_URL}?${commonParams}`,
+                MAX_JSON_STREAM_BYTES,
+                physicsCorridorsTimeoutMs,
+                sharedController.signal,
+                gaHeaders,
+              ).then((b) => parseGaCorridorsGeoJson(JSON.parse(Buffer.from(b).toString("utf8")), "gas", qLat, qLon)),
+              fetchBoundedBuffer(
+                fetchImpl,
+                `${GA_ELECTRICITY_LINES_QUERY_URL}?${commonParams}`,
+                MAX_JSON_STREAM_BYTES,
+                physicsCorridorsTimeoutMs,
+                sharedController.signal,
+                gaHeaders,
+              ).then((b) =>
+                parseGaCorridorsGeoJson(JSON.parse(Buffer.from(b).toString("utf8")), "electricity", qLat, qLon),
+              ),
+            ]);
+
+            const gas = gasRes.status === "fulfilled" ? gasRes.value : [];
+            const electricity = elecRes.status === "fulfilled" ? elecRes.value : [];
+            if (gas.length === 0 && electricity.length === 0) {
+              throw new Error("GA corridor query returned zero live features");
+            }
+            const activeProviders: string[] = [];
+            if (electricity.length > 0) activeProviders.push("GA Electricity_Infrastructure/MapServer/2");
+            if (gas.length > 0) activeProviders.push("GA Oil_Gas_Pipelines/MapServer/1");
+            return {
+              electricity,
+              gas,
+              provider: `Geoscience Australia Public ArcGIS REST (${activeProviders.join(" + ")})`,
+            };
+          });
+          return cached.value;
+        } catch {
+          return null;
+        }
+      },
+      () => null,
+    );
+
   return {
     flights: async (url, reqSignal) => {
       const rawLat = parseBoundedNumberParam(url.searchParams.get("lat"), -27.5, -90, 90);
@@ -2498,5 +2855,7 @@ export function createLiveTelemetryHandlers(
     auEnergy: handleAuEnergy,
     solarImagery: handleSolarImagery,
     solarImageryFrame: handleSolarImageryFrame,
+    physicsClimate: handlePhysicsClimate,
+    physicsCorridors: handlePhysicsCorridors,
   };
 }

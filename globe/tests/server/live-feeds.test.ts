@@ -9,11 +9,14 @@ import {
   classifyXrayFlare,
   createLiveTelemetryHandlers,
   type FetchLike,
+  parseGaCorridorsGeoJson,
   parseNoaaGoesXrays,
   parseNoaaPlanetaryKp,
   parseNoaaSolarWindPlasma,
+  parseOpenMeteoEra5Climate,
   selectLatestNemwebDispatchZip,
 } from "../../src/server/live-feeds.js";
+import type { PhysicsResolveResponse } from "../../src/slices/physics/index.js";
 import {
   PROJECTED_REFERENCE_GRAPH,
   REFERENCE_EPISTEMIC_METADATA,
@@ -1602,6 +1605,166 @@ test("Same-origin NOAA GOES-19 SUVI solar imagery proxy: manifest single-flight 
     const corruptRes = await fetch(`${base}${firstUrl}`);
     assert.equal(corruptRes.status, 503);
     assert.equal(frameFetchCount, 2);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("Physics live feeds: Open-Meteo ERA5 climate archive + Geoscience Australia public corridors with honest prior fallback", async () => {
+  // 1. Unit-test Open-Meteo ERA5 parser with km/h -> m/s conversion and Southern Hemisphere summer window
+  const times: string[] = [];
+  const temps: number[] = [];
+  const gustsKmh: number[] = [];
+  for (let i = 0; i < 400; i += 1) {
+    const dt = new Date(Date.UTC(2024, 0, 1 + i));
+    const iso = dt.toISOString().slice(0, 10);
+    const m = dt.getUTCMonth() + 1;
+    times.push(iso);
+    const isSummer = m === 12 || m === 1 || m === 2;
+    temps.push(isSummer ? 28 + (i % 9) : 20 + (i % 6));
+    gustsKmh.push(i === 100 ? 108.0 : 45.0); // 108 km/h === 30.0 m/s
+  }
+  const era5Parsed = parseOpenMeteoEra5Climate(
+    {
+      daily_units: { time: "iso8601", temperature_2m_max: "°C", wind_gusts_10m_max: "km/h" },
+      daily: { time: times, temperature_2m_max: temps, wind_gusts_10m_max: gustsKmh },
+    },
+    -23.8,
+  );
+  assert.ok(era5Parsed);
+  assert.ok(era5Parsed.summerP50C >= 30 && era5Parsed.summerP50C <= 34);
+  assert.ok(era5Parsed.summerP95C >= 35);
+  assert.equal(era5Parsed.max10YrC, 36);
+  assert.equal(era5Parsed.maxGustMs, 30);
+
+  // 2. Unit-test GA ArcGIS GeoJSON corridor parser
+  const gaGasSample = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        id: 101,
+        properties: {
+          objectid: 101,
+          feature_name: "Central Coastal Gas Transmission Main",
+          feature_type: "Gas Pipeline",
+          status: "Operational",
+          length_km: 115.4,
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [151.05, -23.82],
+            [151.15, -23.78],
+          ],
+        },
+      },
+    ],
+  };
+  const gaElecSample = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        id: 202,
+        properties: {
+          objectid: 202,
+          feature_name: "Central Coastal 275kV Backbone",
+          feature_type: "Power Line",
+          capacity_kv: 275,
+          status: "Operational",
+          state: "QLD",
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [151.08, -23.81],
+            [151.14, -23.79],
+          ],
+        },
+      },
+    ],
+  };
+  const parsedGas = parseGaCorridorsGeoJson(gaGasSample, "gas", -23.8, 151.1);
+  assert.equal(parsedGas.length, 1);
+  assert.equal(parsedGas[0]?.name, "Central Coastal Gas Transmission Main");
+  assert.ok(parsedGas[0]!.distanceKm < 10);
+
+  // 3. End-to-end HTTP /api/globe/physics/resolve with mocked Open-Meteo ERA5 + GA ArcGIS + cache hit
+  let era5Fetches = 0;
+  let gaGasFetches = 0;
+  let gaElecFetches = 0;
+  let failGa = false;
+  const nowMs = Date.UTC(2026, 11, 15, 2, 0, 0);
+
+  const handlers = createLiveTelemetryHandlers({
+    now: () => nowMs,
+    timeoutMs: 2_000,
+    fetchImpl: async (input) => {
+      const u = new URL(input);
+      if (u.hostname === "archive-api.open-meteo.com") {
+        era5Fetches += 1;
+        return makeStreamingMockResponse(
+          200,
+          JSON.stringify({
+            daily_units: { time: "iso8601", temperature_2m_max: "°C", wind_gusts_10m_max: "m/s" },
+            daily: {
+              time: times,
+              temperature_2m_max: temps,
+              wind_gusts_10m_max: gustsKmh.map((v) => v / 3.6),
+            },
+          }),
+        );
+      }
+      if (u.hostname === "services.ga.gov.au" && u.pathname.includes("Oil_Gas_Pipelines/MapServer/1")) {
+        gaGasFetches += 1;
+        if (failGa) return makeStreamingMockResponse(403, "Forbidden");
+        return makeStreamingMockResponse(200, JSON.stringify(gaGasSample));
+      }
+      if (u.hostname === "services.ga.gov.au" && u.pathname.includes("Electricity_Infrastructure/MapServer/2")) {
+        gaElecFetches += 1;
+        if (failGa) return makeStreamingMockResponse(403, "Forbidden");
+        return makeStreamingMockResponse(200, JSON.stringify(gaElecSample));
+      }
+      return makeStreamingMockResponse(404, "not found");
+    },
+  });
+
+  const server = createGlobeServer({ securityConfig: STAGE4_CSP_TEST_CONFIG, telemetryHandlers: handlers });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    const r1 = await fetch(`${base}/api/globe/physics/resolve?lat=-23.8&lon=151.1&t=2026-12-15T02:00:00Z`);
+    assert.equal(r1.status, 200);
+    const d1 = (await r1.json()) as PhysicsResolveResponse;
+    assert.equal(d1.dataSources.climate.mode, "live");
+    assert.equal(d1.dataSources.climate.observationWindow, "2016-01-01/2025-12-31");
+    assert.equal(d1.dataSources.corridors.mode, "live");
+    // Regional design floor (>=40.3 C) still holds even when mild ERA5 max is 36 C!
+    assert.ok(d1.intervals.designExtremeDryBulbC.loApprox >= 40.3);
+    assert.equal(d1.corridors.electricity[0]?.name, "Central Coastal 275kV Backbone");
+    assert.equal(d1.corridors.gas[0]?.name, "Central Coastal Gas Transmission Main");
+    assert.equal(era5Fetches, 1);
+    assert.equal(gaGasFetches, 1);
+    assert.equal(gaElecFetches, 1);
+
+    // Second request in same quantized cell hits single-flight cache (0 new upstream fetches)
+    const r2 = await fetch(`${base}/api/globe/physics/resolve?lat=-23.81&lon=151.11&t=2026-12-15T02:00:00Z`);
+    assert.equal(r2.status, 200);
+    assert.equal(era5Fetches, 1);
+    assert.equal(gaGasFetches, 1);
+    assert.equal(gaElecFetches, 1);
+
+    // GA 403 at a fresh cell falls back honestly to curated AU corridors with mode: "prior-fallback"
+    failGa = true;
+    const r3 = await fetch(`${base}/api/globe/physics/resolve?lat=-27.5&lon=153.0&t=2026-12-15T02:00:00Z`);
+    assert.equal(r3.status, 200);
+    const d3 = (await r3.json()) as PhysicsResolveResponse;
+    assert.equal(d3.dataSources.climate.mode, "live");
+    assert.equal(d3.dataSources.corridors.mode, "prior-fallback");
+    assert.ok(d3.corridors.electricity.length > 0);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

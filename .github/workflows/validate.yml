@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  delegated-impact-assessment:
+    name: v2.3 delegated impact assessment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # The profile runner can use Globe's locked AJV and ajv-formats.
+      - name: Install schema dependencies
+        run: npm ci --prefix globe --ignore-scripts --no-audit --no-fund
+
+      - name: Verify impact schemas, cases A–H and fixture drift
+        run: node spec/v2.3/profiles/delegated-impact-assessment/test-impact-profile.mjs
+
   validate-schemas:
     name: Validate JSON Schemas
     runs-on: ubuntu-latest

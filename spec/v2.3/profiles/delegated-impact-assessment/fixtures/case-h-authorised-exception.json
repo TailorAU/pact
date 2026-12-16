@@ -1,0 +1,195 @@
+{
+  "case_id": "Case H",
+  "title": "Authorised Exception / Retained Revision (Rev 3 assessed, Rev 2 retained)",
+  "subcases": {
+    "H1_exception_disclosed": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_h1_01JEX7H00017",
+        "root_request_id": "req_case_h1_01JEX7H00017",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h1_55cc66dd",
+        "required_coverage_ref": "cov_case_h1_77ee88ff",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "revision_and_review_date"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_h1_01JEX7H01",
+        "request_id": "req_case_h1_01JEX7H00017",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h1_55cc66dd",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-gamma.example",
+          "mandate_digest": "sha256:1dd7754c67a137343e42d8384003666aa8bad9c1a7d6a5cb56983434299b6521"
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "revision_and_review_date"
+        },
+        "findings": {
+          "exception": {
+            "applicable_revision": "rev-2",
+            "exception_ref": "exc_auth_2026_0042",
+            "review_date": "2027-06-30",
+            "changes_applicable_revision": false
+          }
+        },
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-gamma.example#test-key-2026-01",
+        "signature": "wLVgJk6J8_-mvm1G99CfOczWXnIVYEIql4_l6_7j_B8mr9U9uFCbr4SObA9kExZmBJi7q-ucJW4-o-ZJKrsiBQ"
+      },
+      "initial_applicable_revision": "rev-2",
+      "expected_post_review_applicable_revision": "rev-2",
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_h1_01JEX7H00017",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h1_55cc66dd",
+        "impact_status": "no_impact_confirmed",
+        "coverage_status": "complete",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [
+          {
+            "finding_ref": "fnd_case_h1_01",
+            "verdict": "no_impact_confirmed",
+            "exception": {
+              "applicable_revision": "rev-2",
+              "changes_applicable_revision": false,
+              "exception_ref": "exc_auth_2026_0042",
+              "review_date": "2027-06-30"
+            }
+          }
+        ],
+        "escalation_required": false,
+        "escalation_ref": null
+      }
+    },
+    "H2_exception_withheld": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_h2_01JEX7H00018",
+        "root_request_id": "req_case_h2_01JEX7H00018",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h2_66dd77ee",
+        "required_coverage_ref": "cov_case_h2_88ff99aa",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_h2_01JEX7H02",
+        "request_id": "req_case_h2_01JEX7H00018",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h2_66dd77ee",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-gamma.example",
+          "mandate_digest": "sha256:1dd7754c67a137343e42d8384003666aa8bad9c1a7d6a5cb56983434299b6521"
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "revision_and_review_date"
+        },
+        "findings": {
+          "exception": {
+            "applicable_revision": "rev-2",
+            "exception_ref": "exc_auth_2026_0042",
+            "review_date": "2027-06-30",
+            "changes_applicable_revision": false
+          }
+        },
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-gamma.example#test-key-2026-01",
+        "signature": "2ohzSJrbguj8uCkkUCrsU_vHV1rwnSt9cjMDZcJf77aqOdlxiEPG0ZEEbZwKH7rtpMddy6sh3h5Een7RG8L4BQ"
+      },
+      "initial_applicable_revision": "rev-2",
+      "expected_post_review_applicable_revision": "rev-2",
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_h2_01JEX7H00018",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_h2_66dd77ee",
+        "impact_status": "no_impact_confirmed",
+        "coverage_status": "complete",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": false,
+        "escalation_ref": null
+      },
+      "forbidden_leak_tokens": [
+        "exc_auth_2026_0042",
+        "2027-06-30",
+        "applicable_revision",
+        "rev-2"
+      ]
+    }
+  }
+}

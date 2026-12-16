@@ -1,0 +1,319 @@
+{
+  "case_id": "Case F",
+  "title": "Structural-only ban, post-signature payload tampering, and unenrolled/revoked signing keys",
+  "subcases": {
+    "F1_structural_only": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f1_01JEX7F00011",
+        "root_request_id": "req_case_f1_01JEX7F00011",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f1_99cc00dd",
+        "required_coverage_ref": "cov_case_f1_11ee22ff",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_f1_01JEX7F01",
+        "request_id": "req_case_f1_01JEX7F00011",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f1_99cc00dd",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-alpha.example",
+          "mandate_digest": "sha256:1b87d92f25eac6c6d8271d6e14f2f47a7d5f6e804a6d4969c73cf962f31ed04e"
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "findings": {},
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-alpha.example#test-key-2026-01",
+        "signature": "oxq7TUxNGiF6F8WDMrToS9n1aAIETjdDK0G5t8646qDJv64dQNt4ewO0SwEe5uDr6cdGy8HcG6fdbo5Z5dPtBQ"
+      },
+      "verification_mode": "structural",
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f1_01JEX7F00011",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f1_99cc00dd",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "structural",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": false,
+        "escalation_ref": null
+      },
+      "expected_error_codes": [
+        "impact.signature_unverified"
+      ],
+      "forbidden_aggregate_example": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f1_01JEX7F00011",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f1_99cc00dd",
+        "impact_status": "no_impact_confirmed",
+        "coverage_status": "complete",
+        "verification_level": "structural",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": false,
+        "escalation_ref": null
+      }
+    },
+    "F2_tampered_after_signing": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f2_01JEX7F00012",
+        "root_request_id": "req_case_f2_01JEX7F00012",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f2_00dd11ee",
+        "required_coverage_ref": "cov_case_f2_22ff33aa",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "valid_original_receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_f2_01JEX7F02",
+        "request_id": "req_case_f2_01JEX7F00012",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f2_00dd11ee",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-alpha.example",
+          "mandate_digest": "sha256:1b87d92f25eac6c6d8271d6e14f2f47a7d5f6e804a6d4969c73cf962f31ed04e"
+        },
+        "verdict": "impact_identified",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "findings": {},
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-alpha.example#test-key-2026-01",
+        "signature": "39PA5xra5GbozZ0GKTDwe3aYjUmH1uCUPBmv89PufvvGtpRfsqo7iRCIdRERsrrfeLqlv51RuiNmOTUN0gt0Ag"
+      },
+      "tampered_receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_f2_01JEX7F02",
+        "request_id": "req_case_f2_01JEX7F00012",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f2_00dd11ee",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-alpha.example",
+          "mandate_digest": "sha256:1b87d92f25eac6c6d8271d6e14f2f47a7d5f6e804a6d4969c73cf962f31ed04e"
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "findings": {},
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-alpha.example#test-key-2026-01",
+        "signature": "39PA5xra5GbozZ0GKTDwe3aYjUmH1uCUPBmv89PufvvGtpRfsqo7iRCIdRERsrrfeLqlv51RuiNmOTUN0gt0Ag"
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f2_01JEX7F00012",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f2_00dd11ee",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": false,
+        "escalation_ref": null
+      },
+      "expected_error_codes": [
+        "impact.signature_unverified"
+      ]
+    },
+    "F3_unenrolled_and_revoked": {
+      "request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f3_01JEX7F00013",
+        "root_request_id": "req_case_f3_01JEX7F00013",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f3_11ee22ff",
+        "required_coverage_ref": "cov_case_f3_33aa44bb",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": false,
+          "remaining_hops": 0,
+          "cycle_trail": []
+        }
+      },
+      "unenrolled_receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_f3u_01JEX7F03",
+        "request_id": "req_case_f3_01JEX7F00013",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f3_11ee22ff",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-unenrolled.example",
+          "mandate_digest": null
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "findings": {},
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-unenrolled.example#test-key-unenrolled",
+        "signature": "rYoPerbKXmnqDIV_fC9HLKfwgUCJz-WsbtsAuUWVl_hWbHnm65mugRpj1m5idy1Own6-YYfAaKAdKcryGtWRAA"
+      },
+      "revoked_receipt": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "receipt_id": "rcpt_case_f3r_01JEX7F04",
+        "request_id": "req_case_f3_01JEX7F00013",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f3_11ee22ff",
+        "assessed_at": "2026-12-14T02:14:22Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "reviewer_authority": {
+          "principal_did": "did:web:reviewer-revoked.example",
+          "mandate_digest": "sha256:1dd7754c67a137343e42d8384003666aa8bad9c1a7d6a5cb56983434299b6521"
+        },
+        "verdict": "no_impact_confirmed",
+        "quantum_applied": {
+          "verdict": "verdict_only",
+          "likelihood": "withheld",
+          "severity": "withheld",
+          "cost": "withheld",
+          "schedule": "withheld",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "findings": {},
+        "alg": "EdDSA",
+        "alg_version": "ed25519-jcs-v1",
+        "signing_key_id": "did:web:reviewer-revoked.example#test-key-revoked",
+        "signature": "ONh_Q26mJ9p7WdJHo_MqfaKQbzwvoeDGhvbYAva2-2xm5QGXfknjNEw-9na8IV4QMtF_E8je1yHScIgB36C1AQ"
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_f3_01JEX7F00013",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_f3_11ee22ff",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": false,
+        "escalation_ref": null
+      },
+      "expected_error_codes": [
+        "impact.key_unenrolled",
+        "impact.key_revoked"
+      ]
+    }
+  }
+}

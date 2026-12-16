@@ -12,7 +12,7 @@
 | [`../delegated-impact-assessment.md`](../delegated-impact-assessment.md) | Draft normative profile specification (1A, 2A, 3A, 4A, Inference & Privacy Table, Authorised Exception). |
 | [`test-keys.json`](./test-keys.json) | Deterministic **TEST-ONLY** Ed25519 keypairs (`reviewer-alpha`, `reviewer-beta`, `reviewer-gamma`, `reviewer-unenrolled`, `reviewer-revoked`). |
 | [`canonical-jcs.mjs`](./canonical-jcs.mjs) | Zero-dependency Node ESM RFC 8785 (JCS) serializer and canonical lowercase-hex digest helper. |
-| [`reference-mediator.mjs`](./reference-mediator.mjs) | Zero-dependency Node ESM Ed25519 receipt verifier, separate dispatch/return checks, multi-surface Impact Quantum redactor, cross-Mediator HMAC `cycle_trail` guard, and Case F / Case H enforcement. |
+| [`reference-mediator.mjs`](./reference-mediator.mjs) | Zero-dependency Node ESM Ed25519 receipt verifier, separate dispatch/return checks, multi-surface Impact Quantum redactor, fail-closed `366`-day validity horizon guard, cross-Mediator HMAC `cycle_trail` guard, and Case F / Case H enforcement. |
 | [`generate-fixtures.mjs`](./generate-fixtures.mjs) | Reproducible fixture generator with `--check` zero-drift verification. |
 | [`test-impact-profile.mjs`](./test-impact-profile.mjs) | Automated JSON Schema 2020-12 (AJV) + real Ed25519 + Cases A–H runtime test runner. |
 | `fixtures/case-*.json` | Committed synthetic fixtures covering Cases A–H with unique `request_id` per case/sub-case and real Ed25519 JCS signatures. |
@@ -57,7 +57,7 @@ Prerequisites: Node.js 20+ and AJV draft-2020 (`ajv` + `ajv-formats`, available 
 | --- | --- |
 | [`fixtures/case-a-private-clearance.json`](./fixtures/case-a-private-clearance.json) | Case A — Positive private clearance (`no_impact_confirmed` + `complete` + `cryptographic`) + 5-surface anti-leak check. |
 | [`fixtures/case-b-mixed-findings.json`](./fixtures/case-b-mixed-findings.json) | Case B — Mixed findings (`impact_identified` + `incomplete`), independent per-dimension ceilings (`cost` band allowed; `schedule`/`evidence` withheld). |
-| [`fixtures/case-c-stale-and-replay.json`](./fixtures/case-c-stale-and-replay.json) | Case C1–C4 — Mutated revision digest, expired/revoked authority, changed coverage set, and replayed receipt across branches. |
+| [`fixtures/case-c-stale-and-replay.json`](./fixtures/case-c-stale-and-replay.json) | Case C1–C6 — Mutated revision digest, expired/revoked authority, changed coverage set, replayed receipt across branches, and `>366`-day request/receipt expiry horizon violations. |
 | [`fixtures/case-d-escalation-and-execution-guard.json`](./fixtures/case-d-escalation-and-execution-guard.json) | Case D — `§20.6` commitment-authority escalation (`challenge_nonce`), `§25.6` `AwaitingAttestation` execution guard, and post-decision term-edit invalidation. |
 | [`fixtures/case-e-unsupported-peer-and-timeout.json`](./fixtures/case-e-unsupported-peer-and-timeout.json) | Case E1–E3 — Missing `delegatedImpactAssessment` capability, ordinary `proposal.review-noted` response, and timeout / `§10.7` demotion prohibition. |
 | [`fixtures/case-f-signature-verification.json`](./fixtures/case-f-signature-verification.json) | Case F1–F3 — Structural-only ban (schema + runtime), post-signature payload tampering, and unenrolled/revoked signing keys. |

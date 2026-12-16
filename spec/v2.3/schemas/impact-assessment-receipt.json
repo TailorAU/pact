@@ -40,11 +40,13 @@
     },
     "assessed_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the reviewer produced this assessment receipt. Anchors the mandatory maximum 366-day (31,622,400 s) fail-closed validity horizon."
     },
     "expires_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC expiry timestamp for this assessment receipt. MUST be strictly greater than `assessed_at`, MUST NOT exceed a maximum 366-day (31,622,400 s, leap-year inclusive) fail-closed validity horizon, and MUST NOT outlive the governing request's `expires_at`; perpetual or multi-year expiry is forbidden."
     },
     "reviewer_authority": {
       "type": "object",

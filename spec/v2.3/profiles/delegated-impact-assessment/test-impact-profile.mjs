@@ -21,11 +21,15 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   FederatedMediator,
+  MAX_EXPIRY_HORIZON_DAYS,
+  MAX_EXPIRY_HORIZON_MS,
   attemptGuardedApply,
   checkInboundReturn,
   checkOutboundDispatch,
   evaluateAssessment,
   evaluateCommitmentAuthority,
+  signReceiptEd25519,
+  validateExpiryHorizon,
   verifyReceiptSignature,
 } from './reference-mediator.mjs';
 
@@ -161,6 +165,8 @@ async function main() {
       caseC.subcases.C2_expired_or_revoked.request,
       caseC.subcases.C3_changed_coverage.request,
       caseC.subcases.C4_replayed_receipt.request,
+      caseC.subcases.C5_request_expiry_exceeds_366d.request,
+      caseC.subcases.C6_receipt_expiry_exceeds_366d_or_request.request,
       caseD.request,
       caseE.subcases.E1_missing_capability.request,
       caseE.subcases.E2_ordinary_response.request,
@@ -190,6 +196,9 @@ async function main() {
       caseC.subcases.C2_expired_or_revoked.receipt,
       caseC.subcases.C3_changed_coverage.receipt,
       caseC.subcases.C4_replayed_receipt.receipt,
+      caseC.subcases.C5_request_expiry_exceeds_366d.receipt,
+      caseC.subcases.C6_receipt_expiry_exceeds_366d_or_request.receipt_exceeds_366d,
+      caseC.subcases.C6_receipt_expiry_exceeds_366d_or_request.receipt_exceeds_request,
       ...caseD.receipts,
       caseF.subcases.F1_structural_only.receipt,
       caseF.subcases.F2_tampered_after_signing.valid_original_receipt,
@@ -210,6 +219,8 @@ async function main() {
       caseC.subcases.C2_expired_or_revoked.expected_aggregate,
       caseC.subcases.C3_changed_coverage.expected_aggregate,
       caseC.subcases.C4_replayed_receipt.expected_aggregate,
+      caseC.subcases.C5_request_expiry_exceeds_366d.expected_aggregate,
+      caseC.subcases.C6_receipt_expiry_exceeds_366d_or_request.expected_aggregate,
       caseD.expected_clear_aggregate,
       caseD.expected_post_modification_aggregate,
       caseE.subcases.E1_missing_capability.expected_aggregate,
@@ -280,6 +291,10 @@ async function main() {
     );
     // 1m. authorises_execution: true rejected by schema
     assert.equal(validateAggregate({ ...caseA.expected_aggregate, authorises_execution: true }), false);
+    // 1n. Request missing required issued_at rejected by schema
+    const reqMissingIssuedAt = structuredClone(caseA.request);
+    delete reqMissingIssuedAt.issued_at;
+    assert.equal(validateRequest(reqMissingIssuedAt), false);
   });
 
   // 2. Separate outbound dispatch vs inbound return checks
@@ -357,9 +372,16 @@ async function main() {
     assertZeroLeakAcrossAllFiveSurfaces(out, caseB.forbidden_leak_tokens, 'Case B');
   });
 
-  // 5. Case C (C1–C4)
-  await runCheck('CASE-C', 'Stale digest (C1), expired/revoked (C2), coverage drift (C3), replay (C4)', () => {
-    const { C1_mutated_digest: c1, C2_expired_or_revoked: c2, C3_changed_coverage: c3, C4_replayed_receipt: c4 } = caseC.subcases;
+  // 5. Case C (C1–C6)
+  await runCheck('CASE-C', 'Stale digest (C1), expired/revoked (C2), coverage drift (C3), replay (C4), >366d horizons (C5–C6)', () => {
+    const {
+      C1_mutated_digest: c1,
+      C2_expired_or_revoked: c2,
+      C3_changed_coverage: c3,
+      C4_replayed_receipt: c4,
+      C5_request_expiry_exceeds_366d: c5,
+      C6_receipt_expiry_exceeds_366d_or_request: c6,
+    } = caseC.subcases;
 
     const outC1 = evaluateAssessment({
       request: c1.request,
@@ -404,6 +426,222 @@ async function main() {
     assert.equal(outC4.aggregate.coverage_status, 'stale');
     assert.equal(outC4.aggregate.impact_status, 'unconfirmed');
     assert.deepEqual(outC4.errors.errors.map((e) => e.code), ['impact.receipt_replayed']);
+
+    // C5: Request validity horizon > 366 days fails closed (never complete / no_impact_confirmed)
+    const outC5 = evaluateAssessment({
+      request: c5.request,
+      branches: [{ branch_id: 'branch-alpha', receipt: c5.receipt }],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.deepEqual(outC5.aggregate, c5.expected_aggregate);
+    assert.equal(outC5.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outC5.aggregate.impact_status, 'unconfirmed');
+    assert.notEqual(outC5.aggregate.expires_at, c5.request.expires_at);
+    assert.deepEqual(outC5.errors.errors.map((e) => e.code), c5.expected_error_codes);
+
+    // C6: Receipt > 366 days from assessed_at OR outliving request.expires_at fails closed
+    const outC6 = evaluateAssessment({
+      request: c6.request,
+      branches: [
+        { branch_id: 'branch-alpha', receipt: c6.receipt_exceeds_366d },
+        { branch_id: 'branch-beta', receipt: c6.receipt_exceeds_request },
+      ],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.deepEqual(outC6.aggregate, c6.expected_aggregate);
+    assert.equal(outC6.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outC6.aggregate.impact_status, 'unconfirmed');
+    assert.deepEqual(outC6.errors.errors.map((e) => e.code), c6.expected_error_codes);
+  });
+
+  // 5b. Dedicated 366-day validity horizon boundary, inversion, unparseable, and clamping assertions
+  await runCheck('EXPIRY-01', '366-day exact boundary accepted; 366d+1s, perpetual, inverted, unparseable rejected; aggregate clamped', () => {
+    assert.equal(MAX_EXPIRY_HORIZON_DAYS, 366);
+    assert.equal(MAX_EXPIRY_HORIZON_MS, 31_622_400_000);
+
+    const anchorIso = '2026-12-14T02:00:00Z';
+    const exact366Iso = new Date(Date.parse(anchorIso) + MAX_EXPIRY_HORIZON_MS).toISOString().replace('.000Z', 'Z');
+    const over366By1sIso = new Date(Date.parse(anchorIso) + MAX_EXPIRY_HORIZON_MS + 1000).toISOString().replace('.000Z', 'Z');
+
+    // Pure helper boundary checks
+    assert.equal(validateExpiryHorizon(anchorIso, exact366Iso).ok, true);
+    const overCheck = validateExpiryHorizon(anchorIso, over366By1sIso);
+    assert.equal(overCheck.ok, false);
+    assert.equal(overCheck.error_code, 'impact.expiry_horizon_exceeded');
+
+    // Inverted and equal timestamps fail closed
+    assert.equal(validateExpiryHorizon(anchorIso, anchorIso).error_code, 'impact.invalid_expiry');
+    assert.equal(validateExpiryHorizon(anchorIso, '2026-12-14T01:59:59Z').error_code, 'impact.invalid_expiry');
+
+    // Missing, unparseable, timezone-less, and impossible calendar dates fail closed
+    for (const badTs of [undefined, null, '', 'not-a-timestamp', '2026-12-15T02:00:00', '2026-02-30T02:00:00Z']) {
+      assert.equal(validateExpiryHorizon(anchorIso, badTs).error_code, 'impact.invalid_expiry');
+      assert.equal(validateExpiryHorizon(badTs, exact366Iso).error_code, 'impact.invalid_expiry');
+    }
+
+    const alphaKey = testKeys.keys['reviewer-alpha'];
+    const betaKey = testKeys.keys['reviewer-beta'];
+    const signHelper = (keyEntry, baseRcpt, overrides) => {
+      const unsigned = structuredClone(baseRcpt);
+      delete unsigned.signature;
+      return signReceiptEd25519(
+        {
+          ...unsigned,
+          signing_key_id: keyEntry.signing_key_id,
+          reviewer_authority: {
+            ...unsigned.reviewer_authority,
+            principal_did: keyEntry.principal_did,
+          },
+          ...overrides,
+        },
+        keyEntry.private_jwk,
+      );
+    };
+
+    // 1. Exact 366 days (31,622,400 s) ACCEPTED -> complete / no_impact_confirmed
+    const reqExact366 = {
+      ...structuredClone(caseA.request),
+      request_id: 'req_boundary_366d_exact_01',
+      issued_at: anchorIso,
+      expires_at: exact366Iso,
+    };
+    assert.equal(validateRequest(reqExact366), true);
+    const rcptExact366 = signHelper(alphaKey, caseA.receipts[0], {
+      receipt_id: 'rcpt_boundary_366d_01',
+      request_id: reqExact366.request_id,
+      assessed_at: anchorIso,
+      expires_at: exact366Iso,
+    });
+    const outExact366 = evaluateAssessment({
+      request: reqExact366,
+      branches: [{ branch_id: 'branch-alpha', receipt: rcptExact366 }],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.equal(outExact366.aggregate.coverage_status, 'complete');
+    assert.equal(outExact366.aggregate.impact_status, 'no_impact_confirmed');
+    assert.equal(outExact366.aggregate.expires_at, exact366Iso);
+    assert.equal(validateAggregate(outExact366.aggregate), true);
+
+    // 2. 366 days + 1 second (31,622,401 s) REJECTED fail-closed
+    const reqOver366 = {
+      ...reqExact366,
+      request_id: 'req_boundary_366d_plus1s_02',
+      expires_at: over366By1sIso,
+    };
+    const rcptForOver366 = signHelper(alphaKey, caseA.receipts[0], {
+      receipt_id: 'rcpt_boundary_366d_02',
+      request_id: reqOver366.request_id,
+      assessed_at: '2026-12-14T02:10:00Z',
+      expires_at: '2026-12-20T02:00:00Z',
+    });
+    const outOver366 = evaluateAssessment({
+      request: reqOver366,
+      branches: [{ branch_id: 'branch-alpha', receipt: rcptForOver366 }],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.equal(outOver366.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outOver366.aggregate.impact_status, 'unconfirmed');
+    assert.deepEqual(outOver366.errors.errors.map((e) => e.code), ['impact.expiry_horizon_exceeded']);
+
+    // 3. Perpetual request expiry (2099) REJECTED fail-closed and aggregate expires_at NOT 2099
+    const reqPerpetual = {
+      ...reqExact366,
+      request_id: 'req_boundary_perpetual_03',
+      expires_at: '2099-12-31T23:59:59Z',
+    };
+    const outPerpetual = evaluateAssessment({
+      request: reqPerpetual,
+      branches: [{ branch_id: 'branch-alpha', receipt: rcptForOver366 }],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.equal(outPerpetual.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outPerpetual.aggregate.impact_status, 'unconfirmed');
+    assert.equal(outPerpetual.aggregate.expires_at, '2026-12-14T02:20:00Z');
+    assert.deepEqual(outPerpetual.errors.errors.map((e) => e.code), ['impact.expiry_horizon_exceeded']);
+
+    // 4. Inverted (expires_at <= issued_at) and missing/unparseable expires_at REJECTED fail-closed
+    for (const badExpires of [anchorIso, '2026-12-14T01:59:59Z', undefined, 'not-a-date']) {
+      const reqBad = {
+        ...reqExact366,
+        request_id: 'req_boundary_invalid_04',
+        expires_at: badExpires,
+      };
+      const outBad = evaluateAssessment({
+        request: reqBad,
+        branches: [{ branch_id: 'branch-alpha', receipt: rcptExact366 }],
+        keyRegistry,
+        evaluatedAt: '2026-12-14T02:20:00Z',
+      });
+      assert.equal(outBad.aggregate.coverage_status, 'unconfirmed');
+      assert.equal(outBad.aggregate.impact_status, 'unconfirmed');
+      assert.deepEqual(outBad.errors.errors.map((e) => e.code), ['impact.invalid_expiry']);
+    }
+
+    // 5. Missing/unparseable evaluatedAt REJECTED fail-closed
+    const outBadEval = evaluateAssessment({
+      request: reqExact366,
+      branches: [{ branch_id: 'branch-alpha', receipt: rcptExact366 }],
+      keyRegistry,
+      evaluatedAt: 'not-a-date',
+    });
+    assert.equal(outBadEval.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outBadEval.aggregate.impact_status, 'unconfirmed');
+    assert.deepEqual(outBadEval.errors.errors.map((e) => e.code), ['impact.invalid_expiry']);
+
+    // 6. Receipt expires_at > request.expires_at by 1 second REJECTED fail-closed
+    const reqShort = {
+      ...reqExact366,
+      request_id: 'req_boundary_clamp_05',
+      issued_at: '2026-12-14T02:00:00Z',
+      expires_at: '2027-01-13T02:00:00Z', // 30 days
+    };
+    const rcptOutlivesReq = signHelper(alphaKey, caseA.receipts[0], {
+      receipt_id: 'rcpt_boundary_outlives_05',
+      request_id: reqShort.request_id,
+      assessed_at: '2026-12-14T02:10:00Z',
+      expires_at: '2027-01-13T02:00:01Z', // 1 second past request.expires_at
+    });
+    const outOutlives = evaluateAssessment({
+      request: reqShort,
+      branches: [{ branch_id: 'branch-alpha', receipt: rcptOutlivesReq }],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.equal(outOutlives.aggregate.coverage_status, 'unconfirmed');
+    assert.equal(outOutlives.aggregate.impact_status, 'unconfirmed');
+    assert.deepEqual(outOutlives.errors.errors.map((e) => e.code), ['impact.expiry_horizon_exceeded']);
+
+    // 7. Clamping check: aggregate.expires_at == min(request.expires_at, ...acceptedReceipts.expires_at)
+    const rcpt10d = signHelper(alphaKey, caseA.receipts[0], {
+      receipt_id: 'rcpt_boundary_clamp_10d',
+      request_id: reqShort.request_id,
+      assessed_at: '2026-12-14T02:10:00Z',
+      expires_at: '2026-12-24T02:00:00Z', // 10 days (earliest)
+    });
+    const rcpt20d = signHelper(betaKey, caseA.receipts[1], {
+      receipt_id: 'rcpt_boundary_clamp_20d',
+      request_id: reqShort.request_id,
+      assessed_at: '2026-12-14T02:12:00Z',
+      expires_at: '2027-01-03T02:00:00Z', // 20 days
+    });
+    const outClamped = evaluateAssessment({
+      request: reqShort,
+      branches: [
+        { branch_id: 'branch-alpha', receipt: rcpt10d },
+        { branch_id: 'branch-beta', receipt: rcpt20d },
+      ],
+      keyRegistry,
+      evaluatedAt: '2026-12-14T02:20:00Z',
+    });
+    assert.equal(outClamped.aggregate.coverage_status, 'complete');
+    assert.equal(outClamped.aggregate.impact_status, 'no_impact_confirmed');
+    assert.equal(outClamped.aggregate.expires_at, '2026-12-24T02:00:00Z');
+    assert.equal(validateAggregate(outClamped.aggregate), true);
   });
 
   // 6. Case D

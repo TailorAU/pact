@@ -46,11 +46,13 @@
     },
     "evaluated_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the Mediator evaluated and produced this aggregate answer."
     },
     "expires_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC expiry timestamp for this aggregate answer. MUST be clamped to `min(request.expires_at, valid_receipt.expires_at)` and MUST NOT exceed a maximum 366-day (31,622,400 s, leap-year inclusive) fail-closed validity horizon from `evaluated_at`; perpetual or multi-year expiry is forbidden."
     },
     "permitted_findings": {
       "type": "array",

@@ -426,9 +426,75 @@ function buildAllFixtures(testKeysDoc) {
     evaluatedAt: evalAt,
   });
 
+  // C5: Request expiry exceeds 366-day fail-closed validity horizon (367 days after issued_at)
+  const reqC5 = baseRequest({
+    requestId: 'req_case_c5_01JEX7C00019',
+    scopeRef: 'scope_case_c5_77aa88bb',
+    coverageRef: 'cov_case_c5_88bb99cc',
+    issuedAt: '2026-12-14T02:00:00Z',
+    expiresAt: '2027-12-16T02:00:00Z', // 367 days (> 366-day maximum)
+  });
+  const rcptC5 = makeSignedReceipt({
+    keyEntry: keys['reviewer-alpha'],
+    receiptId: 'rcpt_case_c5_01JEX7C05',
+    requestId: reqC5.request_id,
+    scopeRef: reqC5.opaque_scope_ref,
+    mandateDigest: MANDATE_ALPHA_DIGEST,
+    verdict: 'no_impact_confirmed',
+    quantumApplied: withheldAllButVerdict,
+    assessedAt: '2026-12-14T02:14:22Z',
+    expiresAt: '2026-12-16T02:00:00Z',
+  });
+  const outC5 = evaluateAssessment({
+    request: reqC5,
+    branches: [{ branch_id: 'branch-alpha', receipt: rcptC5 }],
+    keyRegistry,
+    evaluatedAt: evalAt,
+  });
+
+  // C6: Request within 366 days, but receipts exceed 366 days from assessed_at OR outlive request.expires_at
+  const reqC6 = baseRequest({
+    requestId: 'req_case_c6_01JEX7C00020',
+    scopeRef: 'scope_case_c6_88bb99cc',
+    coverageRef: 'cov_case_c6_99cc00dd',
+    issuedAt: '2026-12-14T02:00:00Z',
+    expiresAt: '2026-12-21T02:00:00Z', // 7 days (valid)
+  });
+  const rcptC6Exceeds366d = makeSignedReceipt({
+    keyEntry: keys['reviewer-alpha'],
+    receiptId: 'rcpt_case_c6a_01JEX7C06',
+    requestId: reqC6.request_id,
+    scopeRef: reqC6.opaque_scope_ref,
+    mandateDigest: MANDATE_ALPHA_DIGEST,
+    verdict: 'no_impact_confirmed',
+    quantumApplied: withheldAllButVerdict,
+    assessedAt: '2026-12-14T02:14:22Z',
+    expiresAt: '2027-12-16T02:14:22Z', // 367 days after assessed_at (> 366-day maximum)
+  });
+  const rcptC6ExceedsRequest = makeSignedReceipt({
+    keyEntry: keys['reviewer-beta'],
+    receiptId: 'rcpt_case_c6b_01JEX7C07',
+    requestId: reqC6.request_id,
+    scopeRef: reqC6.opaque_scope_ref,
+    mandateDigest: MANDATE_BETA_DIGEST,
+    verdict: 'no_impact_confirmed',
+    quantumApplied: withheldAllButVerdict,
+    assessedAt: '2026-12-14T02:15:00Z',
+    expiresAt: '2027-01-15T02:00:00Z', // 32 days after assessed_at, but outlives 7-day request.expires_at
+  });
+  const outC6 = evaluateAssessment({
+    request: reqC6,
+    branches: [
+      { branch_id: 'branch-alpha', receipt: rcptC6Exceeds366d },
+      { branch_id: 'branch-beta', receipt: rcptC6ExceedsRequest },
+    ],
+    keyRegistry,
+    evaluatedAt: evalAt,
+  });
+
   const caseC = {
     case_id: 'Case C',
-    title: 'Stale digest, expired/revoked authority, changed coverage set, and replayed receipt',
+    title: 'Stale digest, expired/revoked authority, changed coverage set, replayed receipt, and >366-day expiry horizon violations',
     subcases: {
       C1_mutated_digest: {
         request: reqC1,
@@ -456,6 +522,19 @@ function buildAllFixtures(testKeysDoc) {
         receipt: rcptC4,
         expected_aggregate: outC4.aggregate,
         expected_error_codes: ['impact.receipt_replayed'],
+      },
+      C5_request_expiry_exceeds_366d: {
+        request: reqC5,
+        receipt: rcptC5,
+        expected_aggregate: outC5.aggregate,
+        expected_error_codes: ['impact.expiry_horizon_exceeded'],
+      },
+      C6_receipt_expiry_exceeds_366d_or_request: {
+        request: reqC6,
+        receipt_exceeds_366d: rcptC6Exceeds366d,
+        receipt_exceeds_request: rcptC6ExceedsRequest,
+        expected_aggregate: outC6.aggregate,
+        expected_error_codes: ['impact.expiry_horizon_exceeded', 'impact.expiry_horizon_exceeded'],
       },
     },
   };

@@ -14,6 +14,7 @@
     "proposed_revision_digest",
     "opaque_scope_ref",
     "required_coverage_ref",
+    "issued_at",
     "expires_at",
     "requested_quantum",
     "sub_delegation"
@@ -86,11 +87,13 @@
     },
     "issued_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when this assessment request was issued. Anchors the mandatory maximum 366-day (31,622,400 s) fail-closed validity horizon."
     },
     "expires_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC expiry timestamp for this assessment request. MUST be strictly greater than `issued_at` and MUST NOT exceed a maximum 366-day (31,622,400 s, leap-year inclusive) fail-closed validity horizon; perpetual or multi-year expiry is forbidden."
     },
     "requested_quantum": {
       "$ref": "#/$defs/impactQuantum",

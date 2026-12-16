@@ -52,7 +52,7 @@ Three JSON Schema 2020-12 definitions live in [`spec/v2.3/schemas/`](../schemas/
 
 | Schema | Carrier | Purpose |
 | --- | --- | --- |
-| [`impact-assessment-request.json`](../schemas/impact-assessment-request.json) | `query.submit` / `query.route` (`§13.5.2`) | Binds `(request_id, root_request_id, subject, base_revision, proposed_revision_digest, opaque_scope_ref, required_coverage_ref, expires_at, requested_quantum, sub_delegation)`. |
+| [`impact-assessment-request.json`](../schemas/impact-assessment-request.json) | `query.submit` / `query.route` (`§13.5.2`) | Binds `(request_id, root_request_id, subject, base_revision, proposed_revision_digest, opaque_scope_ref, required_coverage_ref, issued_at, expires_at, requested_quantum, sub_delegation)`. |
 | [`impact-assessment-receipt.json`](../schemas/impact-assessment-receipt.json) | `query.respond` (`§13.5.2`) | Reviewer's JCS-signed finding binding `(receipt_id, request_id, proposed_revision_digest, opaque_scope_ref, assessed_at, expires_at, reviewer_authority, verdict, quantum_applied, findings, alg, alg_version, signing_key_id)` under `signature`. |
 | [`impact-assessment-aggregate.json`](../schemas/impact-assessment-aggregate.json) | `query.answer` (`§13.5.2`) | Mediated two-axis aggregate (`impact_status × coverage_status`), explicit `verification_level`, `authorises_execution: false`, and redacted `permitted_findings[]`. |
 
@@ -154,12 +154,35 @@ Consistent with `§20.5`, verification depth is reported explicitly via `verific
 
 ### 6.3 Freshness, Invalidation, and Replay Protection (Case C)
 
-A Mediator MUST reject or invalidate a receipt and transition affected coverage to `stale` or `incomplete` whenever:
+A Mediator MUST reject or invalidate a receipt and transition affected coverage to `stale`, `unconfirmed`, or `incomplete` whenever:
 
 - **C1 (Revision drift):** `receipt.proposed_revision_digest !== request.proposed_revision_digest`,
-- **C2 (Expiry or revocation):** `evaluated_at > receipt.expires_at`, `evaluated_at > request.expires_at`, or the reviewer's Mandate / `signing_key_id` is expired or revoked,
-- **C3 (Coverage set change):** `required_coverage_ref` changes (a new required branch is added or scope narrows/widens), or
-- **C4 (Replay across branches):** The same `receipt_id` (or identical signed receipt bound to one branch) is replayed to satisfy a second required branch or different `request_id`.
+- **C2 (Expiry or revocation):** `evaluated_at >= receipt.expires_at`, `evaluated_at >= request.expires_at`, or the reviewer's Mandate / `signing_key_id` is expired or revoked,
+- **C3 (Coverage set change):** `required_coverage_ref` changes (a new required branch is added or scope narrows/widens),
+- **C4 (Replay across branches):** The same `receipt_id` (or identical signed receipt bound to one branch) is replayed to satisfy a second required branch or different `request_id`,
+- **C5 (Request expiry horizon violation):** `request.expires_at` is missing, unparseable, not strictly after `request.issued_at`, or exceeds `366 days` (`31,622,400 s`) from `request.issued_at`, or
+- **C6 (Receipt expiry horizon violation):** `receipt.expires_at` is missing, unparseable, not strictly after `receipt.assessed_at`, exceeds `366 days` (`31,622,400 s`) from `receipt.assessed_at`, or exceeds `request.expires_at`.
+
+### 6.4 Maximum Validity Horizon (`366 days`, Fail-Closed)
+
+To prohibit perpetual, unbounded, or multi-year impact clearances across confidential boundaries, this profile defines a hard fail-closed maximum validity horizon:
+
+- `MAX_EXPIRY_HORIZON_DAYS = 366` (`31,622,400 seconds` / `31,622,400,000 ms`, leap-year inclusive).
+
+**Normative rules:**
+
+1. `issued_at` (request), `assessed_at` (receipt), `evaluated_at` (aggregate), and `expires_at` **MUST** be present and parseable RFC 3339 UTC timestamps (`Z` or explicit numeric offset). Any missing or unparseable timestamp **MUST** fail closed with `impact.invalid_expiry`.
+2. `expires_at` **MUST** be strictly greater than its anchor timestamp:
+   - `request.expires_at > request.issued_at`
+   - `receipt.expires_at > receipt.assessed_at`
+   - `aggregate.expires_at > aggregate.evaluated_at` when active
+   Any inverted or zero-length window (`expires_at <= anchor`) **MUST** fail closed with `impact.invalid_expiry`.
+3. The validity horizon **MUST NOT** exceed `366 days` (`31,622,400,000 ms`):
+   - `request.expires_at - request.issued_at <= 366 days`
+   - `receipt.expires_at - receipt.assessed_at <= 366 days`
+   - `receipt.expires_at <= request.expires_at` (a receipt **MUST NOT** outlive its governing request)
+   - `aggregate.expires_at <= min(request.expires_at, valid_receipt.expires_at)` **AND** `aggregate.expires_at - aggregate.evaluated_at <= 366 days` (Mediators **MUST NEVER** emit an unbounded or perpetual aggregate clearance).
+4. Any violation **MUST** fail closed with typed `Appendix A.1` error (`impact.expiry_horizon_exceeded` or `impact.invalid_expiry`) and **MUST NEVER** emit `coverage_status: "complete"` or `impact_status: "no_impact_confirmed"`.
 
 ---
 
@@ -216,6 +239,8 @@ Errors returned under this profile follow `Appendix A.1` (`errors[]` with `code`
 | `impact.key_revoked` | 422 | `signing_key_id` or governing Mandate is revoked or expired (Case C2 / F3). |
 | `impact.digest_mismatch` | 409 | Receipt `proposed_revision_digest` does not match active request revision (Case C1). |
 | `impact.receipt_replayed` | 409 | Receipt replayed across branches or requests (Case C4). |
+| `impact.invalid_expiry` | 422 | Missing, unparseable, or non-forward (`expires_at <= anchor`) RFC 3339 timestamp; fails closed. |
+| `impact.expiry_horizon_exceeded` | 422 | Validity horizon exceeds the `366`-day (`31,622,400 s`) fail-closed maximum, or receipt `expires_at` outlives governing request `expires_at` (Case C5 / C6). |
 | `impact.cycle_detected` | 409 | Single- or cross-Mediator referral cycle detected fail-closed (Case G1 / G2). |
 | `impact.hop_limit_exceeded` | 422 | `sub_delegation.remaining_hops` exhausted before coverage resolved. |
 | `impact.execution_guard_blocked` | 403 | Caller attempted `§25.6` execution/apply using only an impact aggregate without `authorization_proof` (Case D). |
@@ -230,7 +255,7 @@ A zero-dependency Node ESM reference verifier, deterministic **TEST-ONLY** Ed255
 | --- | --- | --- |
 | **Case A** | Private clearance (2 required reviewers return verified `no_impact_confirmed`) | `no_impact_confirmed` + `complete` + `cryptographic` + `authorises_execution: false`; zero leak across answers, `§13.7` events, errors, logs, and exports. |
 | **Case B** | Mixed findings + independent dimension ceilings | `impact_identified` + `incomplete`; permitted cost band returned; withheld schedule/evidence/branch count/pending reviewer stripped across all 5 surfaces. |
-| **Case C** | Stale, expired, changed coverage, and replayed receipts (C1–C4) | Digest drift, expired/revoked authority, coverage set change, and receipt replay all fail closed (`stale` / `incomplete`), never `no_impact_confirmed`. |
+| **Case C** | Stale, expired, changed coverage, replayed, and >366-day horizon violations (C1–C6) | Digest drift, expired/revoked authority, coverage set change, receipt replay, and >366-day request/receipt expiry horizons all fail closed (`stale` / `unconfirmed`), never `no_impact_confirmed`. |
 | **Case D** | Escalation & `§25.6` execution guard | Exceeding `commitment_authority` suspends via `§20.6` (`challenge_nonce`); clear aggregate fails closed at `§25.6`; term edits invalidate prior receipts. |
 | **Case E** | Unsupported peer, ordinary response, timeout / `§10.7` (E1–E3) | Missing capability, ordinary `query.respond`/`proposal.review-noted`, and timeout past `abstention_ttl` stay `unconfirmed` / `incomplete` with manual escalation. |
 | **Case F** | Structurally valid / unverified / tampered / unenrolled / revoked (F1–F3) | Schema rejects `structural` + (`complete` or `no_impact_confirmed`); tampered payload fails Ed25519 JCS check; unenrolled/revoked key fails closed. |

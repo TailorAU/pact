@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/v2.3/seam-query.json",
+  "title": "PACT v2.3 Seam Exchange Query Message",
+  "description": "Closed JSON Schema 2020-12 for pact.seam-exchange/v0.1 seam.query envelopes submitted across an open Seam. Canonical signing input is the RFC 8785 (JCS) canonical JSON of the entire message with signature.sig removed.",
+  "type": "object",
+  "required": [
+    "message_type",
+    "seam_id",
+    "query_id",
+    "query_body",
+    "signature"
+  ],
+  "properties": {
+    "message_type": {
+      "type": "string",
+      "const": "seam.query",
+      "description": "Message discriminator for a bounded cross-Fabric Seam query."
+    },
+    "seam_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Identifier of the open Seam authorizing this query."
+    },
+    "query_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque query identifier unique within the Seam."
+    },
+    "query_body": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Bounded natural-language or structured query payload sent to the counterparty Fabric."
+    },
+    "signature": {
+      "$ref": "#/$defs/signature"
+    }
+  },
+  "minProperties": 5,
+  "maxProperties": 5,
+  "additionalProperties": false,
+  "$defs": {
+    "signature": {
+      "type": "object",
+      "description": "Uniform signed replay-protected envelope over RFC 8785 (JCS) canonical JSON of the entire message with signature.sig removed.",
+      "required": [
+        "alg",
+        "key_id",
+        "hash_alg",
+        "sig",
+        "correlation_id",
+        "nonce",
+        "issued_at",
+        "expires_at"
+      ],
+      "properties": {
+        "alg": {
+          "type": "string",
+          "enum": ["ML-DSA-87", "ES256"],
+          "description": "Allowed signature algorithm: ML-DSA-87 (NIST FIPS 204 target, 4,627-byte raw signature) or ES256 (transitional, 64-byte IEEE P1363)."
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Pinned verification key identifier resolved via /.well-known/pact-seam-jwks.json."
+        },
+        "hash_alg": {
+          "type": "string",
+          "enum": ["sha256", "sha384", "sha512"],
+          "description": "Explicit digest algorithm identifier committed inside the canonical signed payload."
+        },
+        "sig": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Unpadded base64url signature over the RFC 8785 (JCS) canonical JSON with signature.sig removed. Stores full 4,627-byte ML-DSA-87 signatures (6,170 chars) without truncation."
+        },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Cross-Fabric audit correlation identifier linking paired sent and received events."
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Single-use random replay nonce with at least 128 bits of entropy (>= 22 base64url chars)."
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp when the message envelope was signed."
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC per-message replay expiry timestamp (<= issued_at + 300 seconds)."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

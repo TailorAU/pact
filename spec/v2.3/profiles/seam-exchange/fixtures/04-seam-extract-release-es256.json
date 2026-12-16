@@ -1,0 +1,36 @@
+{
+  "profile": "pact.seam-exchange/v0.1",
+  "suite": "04-seam-extract-release-es256",
+  "description": "Strictly closed 8-field HELD extract release signed with transitional ES256 (64-byte IEEE P1363).",
+  "eval_now": "2026-12-16T00:00:00Z",
+  "cases": [
+    {
+      "id": "extract_release_es256_held",
+      "endpoint": "/api/pact/v2.3/seams/seam-001/queries/query-002/extract-release",
+      "schema": "seam-extract-release.json",
+      "expected_http_status": 200,
+      "expected_sig_bytes": 64,
+      "expected_sig_b64u_len": 86,
+      "sig_mode": "valid",
+      "payload": {
+        "seam_id": "seam-001",
+        "query_id": "query-002",
+        "extract_text": "Environmental clearance conditions 4.1 through 4.4 verified satisfied as of 2026-12-12.",
+        "digest": "02d22869f01b5c51517f120fb2e23fc7215b5ba8cdeac51140a0e8181e9aa5a42d955ad5c54044bd8a9a143f36691493",
+        "hash_alg": "sha384",
+        "released_at": "2026-12-16T00:00:06Z",
+        "verdict": "HELD",
+        "signature": {
+          "alg": "ES256",
+          "key_id": "fabric-beta#es256-1",
+          "hash_alg": "sha384",
+          "correlation_id": "corr-extract-002",
+          "nonce": "UU1mJUSWSLyzqStyWV0LsQ",
+          "issued_at": "2026-12-16T00:00:00Z",
+          "expires_at": "2026-12-16T00:05:00Z",
+          "sig": "6wysjJwHQXLQ_c7Da4rmoerlOqFVDEbFuqT2SwzV6NX_Te-8PswC0KDzFXuWW2errL4zwyk_z4cvRqeDbKqfng"
+        }
+      }
+    }
+  ]
+}

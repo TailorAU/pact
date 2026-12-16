@@ -286,3 +286,24 @@ jobs:
           set -euo pipefail
           (cd globe/proofs && lake build)
           node globe/proofs/verify-olean-manifest.mjs --check --json
+
+  validate-v23-seam-exchange:
+    name: v2.3 Seam Exchange conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install AJV draft-2020 validator (ephemeral, zero repo deps)
+        run: npm install --prefix /tmp/pact-seam-ajv ajv ajv-formats
+
+      - name: Run v2.3 Seam Exchange conformance suite and fixture drift check
+        env:
+          NODE_PATH: /tmp/pact-seam-ajv/node_modules
+        run: |
+          set -euo pipefail
+          node spec/v2.3/profiles/seam-exchange/test-seam-exchange.mjs
+          node spec/v2.3/profiles/seam-exchange/generate-fixtures.mjs --check

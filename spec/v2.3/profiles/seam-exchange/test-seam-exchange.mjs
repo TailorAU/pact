@@ -28,7 +28,7 @@ import {
   verifyEnvelopeSignature,
   verifyP256PointOnCurve,
 } from './seam-crypto.mjs';
-import { PactRefusalError, validateResidency } from './seam-verifier.mjs';
+import { ACCEPTED_AU_REGIONS, PactRefusalError, validateResidency } from './seam-verifier.mjs';
 import { createSeamStandInServer } from './seam-standin-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -226,9 +226,14 @@ async function main() {
       },
     );
     // Also reject non-AU countryCode even with an AU region name
+    const wrongCcEndpoint = 'https://loom-wrong-cc.example.test';
+    const expectedMsg = `Startup residency check failed for endpoint ${wrongCcEndpoint}: region "australiaeast" (country "NZ") is outside accepted Australian regions [${ACCEPTED_AU_REGIONS.join(', ')}].`;
     assert.throws(
-      () => validateResidency({ endpoint: 'https://loom-wrong-cc.example.test', countryCode: 'NZ', region: 'australiaeast' }),
-      (err) => err instanceof PactRefusalError && err.code === 'pact_residency_invalid' && err.message.includes('https://loom-wrong-cc.example.test'),
+      () => validateResidency({ endpoint: wrongCcEndpoint, countryCode: 'NZ', region: 'australiaeast' }),
+      (err) => err instanceof PactRefusalError
+        && err.code === 'pact_residency_invalid'
+        && err.metadata?.endpoint === wrongCcEndpoint
+        && err.message === expectedMsg,
     );
   });
 

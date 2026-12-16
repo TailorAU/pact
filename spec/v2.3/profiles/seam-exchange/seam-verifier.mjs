@@ -288,10 +288,11 @@ export class SeamExchangeEngine {
   }
 
   /**
-   * Verify key pinning, cryptographic signature, per-message replay expiry, and single-use nonce.
+   * Verify key pinning, Fabric authorization, cryptographic signature, per-message replay expiry, and single-use nonce.
    * @param {Record<string, any>} body
+   * @param {(pinnedKey: Record<string, any>) => void} [authorizeKeyFn]
    */
-  _verifyCryptoAndReplay(body) {
+  _verifyCryptoAndReplay(body, authorizeKeyFn = null) {
     const { expiresMs } = validateSignatureEnvelopeShape(body.signature);
 
     const pinnedKey = this.keysById.get(body.signature.key_id);
@@ -310,6 +311,17 @@ export class SeamExchangeEngine {
         `Pinned key "${body.signature.key_id}" requires alg "${pinnedKey.alg}", got "${body.signature.alg}".`,
         { key_id: body.signature.key_id, expected_alg: pinnedKey.alg, actual_alg: body.signature.alg },
       );
+    }
+    if (typeof pinnedKey.fabric_id !== 'string' || pinnedKey.fabric_id.length === 0) {
+      throw new PactRefusalError(
+        'envelope_key_mismatch',
+        403,
+        `Pinned key "${body.signature.key_id}" is missing a fabric_id binding.`,
+        { key_id: body.signature.key_id },
+      );
+    }
+    if (typeof authorizeKeyFn === 'function') {
+      authorizeKeyFn(pinnedKey);
     }
 
     const sigCheck = verifyEnvelopeSignature(body, pinnedKey);
@@ -347,6 +359,41 @@ export class SeamExchangeEngine {
     return { pinnedKey, nowMs, sigBytes: sigCheck.sigBytes };
   }
 
+  _authorizeSeamProposer(localFabricId, pinnedKey) {
+    if (pinnedKey.fabric_id !== localFabricId) {
+      throw new PactRefusalError(
+        'envelope_key_mismatch',
+        403,
+        `Signing key "${pinnedKey.kid}" (fabric "${pinnedKey.fabric_id}") is not authorized to propose for local_fabric_id "${localFabricId}".`,
+        { key_id: pinnedKey.kid, key_fabric_id: pinnedKey.fabric_id, local_fabric_id: localFabricId },
+      );
+    }
+  }
+
+  _authorizeSeamApprover(seamId, pinnedKey) {
+    const seam = this.seams.get(seamId);
+    if (seam && pinnedKey.fabric_id !== seam.remote_fabric_ref) {
+      throw new PactRefusalError(
+        'envelope_key_mismatch',
+        403,
+        `Signing key "${pinnedKey.kid}" (fabric "${pinnedKey.fabric_id}") is not authorized to approve Seam "${seamId}"; counterparty "${seam.remote_fabric_ref}" must approve.`,
+        { key_id: pinnedKey.kid, key_fabric_id: pinnedKey.fabric_id, seam_id: seamId },
+      );
+    }
+  }
+
+  _authorizeSeamParticipant(seamId, pinnedKey) {
+    const seam = this.seams.get(seamId);
+    if (seam && pinnedKey.fabric_id !== seam.local_fabric_id && pinnedKey.fabric_id !== seam.remote_fabric_ref) {
+      throw new PactRefusalError(
+        'envelope_key_mismatch',
+        403,
+        `Signing key "${pinnedKey.kid}" (fabric "${pinnedKey.fabric_id}") is not a participant of Seam "${seamId}".`,
+        { key_id: pinnedKey.kid, key_fabric_id: pinnedKey.fabric_id, seam_id: seamId },
+      );
+    }
+  }
+
   _requireOpenSeam(seamId, nowMs) {
     const seam = this.seams.get(seamId);
     if (!seam) {
@@ -360,12 +407,12 @@ export class SeamExchangeEngine {
         { seam_id: seamId, status: seam.status },
       );
     }
-    if (nowMs >= seam.seam_expires_at_ms) {
+    if (!Number.isFinite(seam.seam_expires_at_ms) || nowMs >= seam.seam_expires_at_ms) {
       throw new PactRefusalError(
         'seam_not_open',
         409,
-        `Seam "${seamId}" mandate expired at ${seam.seam_expires_at}.`,
-        { seam_id: seamId, seam_expires_at: seam.seam_expires_at },
+        `Seam "${seamId}" mandate expired at ${seam.seam_expires_at ?? '<missing>'}.`,
+        { seam_id: seamId, seam_expires_at: seam.seam_expires_at ?? null },
       );
     }
     return seam;
@@ -459,7 +506,19 @@ export class SeamExchangeEngine {
       throw new PactRefusalError('envelope_malformed', 400, 'seam.propose envelope failed closed schema validation.');
     }
 
-    const { pinnedKey, nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { pinnedKey, nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamProposer(body.local_fabric_id, key),
+    );
+
+    if (this.seams.has(body.seam_id)) {
+      throw new PactRefusalError(
+        'seam_not_open',
+        409,
+        `Seam "${body.seam_id}" already exists and cannot be overwritten.`,
+        { seam_id: body.seam_id, status: this.seams.get(body.seam_id).status },
+      );
+    }
 
     const record = {
       seam_id: body.seam_id,
@@ -512,10 +571,13 @@ export class SeamExchangeEngine {
       throw new PactRefusalError('envelope_malformed', 400, 'seam.approve envelope failed closed schema validation.');
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamApprover(pathSeamId, key),
+    );
 
     const seam = this.seams.get(pathSeamId);
-    if (!seam || seam.status !== 'proposed' || nowMs >= seam.seam_expires_at_ms) {
+    if (!seam || seam.status !== 'proposed' || !Number.isFinite(seam.seam_expires_at_ms) || nowMs >= seam.seam_expires_at_ms) {
       throw new PactRefusalError(
         'seam_not_open',
         409,
@@ -563,7 +625,10 @@ export class SeamExchangeEngine {
       throw new PactRefusalError('envelope_malformed', 400, 'seam.revoke envelope failed closed schema validation.');
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamParticipant(pathSeamId, key),
+    );
 
     const seam = this.seams.get(pathSeamId);
     if (!seam || seam.status === 'revoked') {
@@ -614,7 +679,10 @@ export class SeamExchangeEngine {
       throw new PactRefusalError('envelope_malformed', 400, 'seam.query envelope failed closed schema validation.');
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamParticipant(pathSeamId, key),
+    );
     this._requireOpenSeam(pathSeamId, nowMs);
 
     const qKey = `${body.seam_id}:${body.query_id}`;
@@ -704,7 +772,10 @@ export class SeamExchangeEngine {
       );
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamParticipant(pathSeamId, key),
+    );
     this._requireOpenSeam(pathSeamId, nowMs);
 
     this._recordAudit({
@@ -752,7 +823,10 @@ export class SeamExchangeEngine {
       throw new PactRefusalError('envelope_malformed', 400, 'seam.gap_receipt envelope failed closed schema validation.');
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamParticipant(pathSeamId, key),
+    );
     this._requireOpenSeam(pathSeamId, nowMs);
 
     this._recordAudit({
@@ -798,7 +872,10 @@ export class SeamExchangeEngine {
       );
     }
 
-    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(body);
+    const { nowMs, sigBytes } = this._verifyCryptoAndReplay(
+      body,
+      (key) => this._authorizeSeamParticipant(pathSeamId, key),
+    );
     this._requireOpenSeam(pathSeamId, nowMs);
 
     this._recordAudit({

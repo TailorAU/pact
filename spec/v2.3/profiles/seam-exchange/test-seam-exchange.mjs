@@ -15,6 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -24,7 +25,10 @@ import {
   ES256_SIG_BYTES,
   ML_DSA_87_SIG_B64U_LEN,
   ML_DSA_87_SIG_BYTES,
+  computeExtractDigest,
   decodeStrictBase64Url,
+  generateKeyPairEntry,
+  signEnvelope,
   verifyEnvelopeSignature,
   verifyP256PointOnCurve,
 } from './seam-crypto.mjs';
@@ -36,6 +40,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..', '..');
 const SCHEMAS_DIR = path.join(REPO_ROOT, 'spec', 'v2.3', 'schemas');
 const FIXTURES_DIR = path.join(__dirname, 'fixtures');
 const TEST_KEYS_PATH = path.join(__dirname, 'test-keys.json');
+const TEST_PRIVATE_KEYS_PATH = path.join(__dirname, 'test-private-keys.json');
 
 const SEAM_SCHEMA_FILES = [
   'seam-lifecycle.json',
@@ -347,6 +352,259 @@ async function main() {
         assert.equal(json.errors[0].code, 'pact_not_configured');
       } finally {
         await unconfServer.stop();
+      }
+    });
+
+    await checkAsync('Security regressions: bilateral self-approval, 3rd-party pinned Fabric, proposer spoofing, duplicate seam_id overwrite, and non-finite mandate expiry fail closed', async () => {
+      const privDoc = JSON.parse(fs.readFileSync(TEST_PRIVATE_KEYS_PATH, 'utf8'));
+      const alphaPq = privDoc.private_keys['fabric-alpha#mldsa87-1'];
+      const betaPq = privDoc.private_keys['fabric-beta#mldsa87-1'];
+      const gammaKey = generateKeyPairEntry({
+        kid: 'fabric-gamma#mldsa87-1',
+        fabric_id: 'fabric-gamma',
+        alg: 'ML-DSA-87',
+      });
+
+      const baseNowMs = Date.parse('2026-12-16T00:00:00Z');
+      const secServer = createSeamStandInServer({
+        endpoint: 'https://loom-alpha.example.test',
+        countryCode: 'AU',
+        region: 'australiaeast',
+        keys: [...pubDoc.keys, gammaKey.publicEntry],
+        nowFn: () => baseNowMs,
+      });
+      const secUrl = await secServer.start('127.0.0.1', 0);
+
+      const makeSig = (keyEntry, corrId) => ({
+        alg: keyEntry.alg,
+        key_id: keyEntry.kid,
+        hash_alg: 'sha256',
+        correlation_id: corrId,
+        nonce: crypto.randomBytes(16).toString('base64url'),
+        issued_at: new Date(baseNowMs).toISOString(),
+        expires_at: new Date(baseNowMs + 300_000).toISOString(),
+      });
+
+      try {
+        // 1. Proposer key spoofing: fabric-beta tries to propose claiming local_fabric_id: fabric-alpha -> 403 envelope_key_mismatch
+        const spoofedPropose = signEnvelope(
+          {
+            message_type: 'seam.propose',
+            seam_id: 'seam-sec-spoof',
+            local_fabric_id: 'fabric-alpha',
+            remote_loom_ref: 'https://loom-beta.example.test',
+            remote_fabric_ref: 'fabric-beta',
+            scope: { topics: ['spoof'] },
+            term_days: 90,
+            seam_expires_at: new Date(baseNowMs + 90 * 86_400_000).toISOString(),
+            signature: makeSig(betaPq, 'corr-sec-spoof'),
+          },
+          betaPq,
+        );
+        const spoofRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/propose', spoofedPropose);
+        assert.equal(spoofRes.status, 403);
+        assert.equal(validateErrorResponse(spoofRes.json), true);
+        assert.equal(spoofRes.json.errors[0].code, 'envelope_key_mismatch');
+        assert.equal(secServer.engine.replayCache.size, 0, 'Rejected spoofed proposal must not pollute replay cache');
+
+        // Legitimate proposal by fabric-alpha to fabric-beta
+        const validPropose = signEnvelope(
+          {
+            message_type: 'seam.propose',
+            seam_id: 'seam-sec-001',
+            local_fabric_id: 'fabric-alpha',
+            remote_loom_ref: 'https://loom-beta.example.test',
+            remote_fabric_ref: 'fabric-beta',
+            scope: { topics: ['security-regression'] },
+            term_days: 90,
+            seam_expires_at: new Date(baseNowMs + 90 * 86_400_000).toISOString(),
+            signature: makeSig(alphaPq, 'corr-sec-prop'),
+          },
+          alphaPq,
+        );
+        const propRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/propose', validPropose);
+        assert.equal(propRes.status, 201);
+        const replayCountAfterPropose = secServer.engine.replayCache.size;
+
+        // 2. Bilateral self-approval bypass: fabric-alpha attempts to approve its own proposal -> 403 envelope_key_mismatch
+        const selfApprove = signEnvelope(
+          {
+            message_type: 'seam.approve',
+            seam_id: 'seam-sec-001',
+            approved_at: new Date(baseNowMs + 1000).toISOString(),
+            signature: makeSig(alphaPq, 'corr-sec-self-approve'),
+          },
+          alphaPq,
+        );
+        const selfApprRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/seam-sec-001/approve', selfApprove);
+        assert.equal(selfApprRes.status, 403);
+        assert.equal(validateErrorResponse(selfApprRes.json), true);
+        assert.equal(selfApprRes.json.errors[0].code, 'envelope_key_mismatch');
+        assert.equal(secServer.engine.seams.get('seam-sec-001').status, 'proposed');
+        assert.equal(secServer.engine.replayCache.size, replayCountAfterPropose, 'Self-approval refusal must precede replay insert');
+
+        // 3rd-party pinned Fabric (fabric-gamma) tries to approve -> 403 envelope_key_mismatch
+        const gammaApprove = signEnvelope(
+          {
+            message_type: 'seam.approve',
+            seam_id: 'seam-sec-001',
+            approved_at: new Date(baseNowMs + 1000).toISOString(),
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-approve'),
+          },
+          gammaKey.privateEntry,
+        );
+        const gammaApprRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/seam-sec-001/approve', gammaApprove);
+        assert.equal(gammaApprRes.status, 403);
+        assert.equal(gammaApprRes.json.errors[0].code, 'envelope_key_mismatch');
+        assert.equal(secServer.engine.replayCache.size, replayCountAfterPropose, '3rd-party approval refusal must precede replay insert');
+
+        // Legitimate counterparty (fabric-beta) approves seam-sec-001
+        const betaApprove = signEnvelope(
+          {
+            message_type: 'seam.approve',
+            seam_id: 'seam-sec-001',
+            approved_at: new Date(baseNowMs + 1000).toISOString(),
+            signature: makeSig(betaPq, 'corr-sec-beta-approve'),
+          },
+          betaPq,
+        );
+        const betaApprRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/seam-sec-001/approve', betaApprove);
+        assert.equal(betaApprRes.status, 200);
+        assert.equal(secServer.engine.seams.get('seam-sec-001').status, 'open');
+
+        // 3. Unauthorized 3rd-party pinned Fabric (fabric-gamma) refused on query, extract-release, gap-receipt, variation-opened, and revoke
+        const replayBeforeGammaOps = secServer.engine.replayCache.size;
+        const gammaQuery = signEnvelope(
+          {
+            message_type: 'seam.query',
+            seam_id: 'seam-sec-001',
+            query_id: 'q-gamma-1',
+            query_body: 'Unauthorized 3rd-party query.',
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-q'),
+          },
+          gammaKey.privateEntry,
+        );
+        const gammaExtText = 'Unauthorized 3rd-party extract.';
+        const gammaExtract = signEnvelope(
+          {
+            seam_id: 'seam-sec-001',
+            query_id: 'q-gamma-1',
+            extract_text: gammaExtText,
+            digest: computeExtractDigest(gammaExtText, 'sha256'),
+            hash_alg: 'sha256',
+            released_at: new Date(baseNowMs + 2000).toISOString(),
+            verdict: 'HELD',
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-ext'),
+          },
+          gammaKey.privateEntry,
+        );
+        const gammaGap = signEnvelope(
+          {
+            seam_id: 'seam-sec-001',
+            query_id: 'q-gamma-1',
+            reason: 'Unauthorized 3rd-party gap.',
+            recorded_at: new Date(baseNowMs + 2000).toISOString(),
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-gap'),
+          },
+          gammaKey.privateEntry,
+        );
+        const gammaVar = signEnvelope(
+          {
+            seam_id: 'seam-sec-001',
+            query_id: 'q-gamma-1',
+            status: 'variation_opened',
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-var'),
+          },
+          gammaKey.privateEntry,
+        );
+        const gammaRevoke = signEnvelope(
+          {
+            message_type: 'seam.revoke',
+            seam_id: 'seam-sec-001',
+            revoked_at: new Date(baseNowMs + 2000).toISOString(),
+            signature: makeSig(gammaKey.privateEntry, 'corr-sec-gamma-rev'),
+          },
+          gammaKey.privateEntry,
+        );
+
+        for (const [route, body] of [
+          ['/api/pact/v2.3/seams/seam-sec-001/queries', gammaQuery],
+          ['/api/pact/v2.3/seams/seam-sec-001/queries/q-gamma-1/extract-release', gammaExtract],
+          ['/api/pact/v2.3/seams/seam-sec-001/queries/q-gamma-1/gap-receipt', gammaGap],
+          ['/api/pact/v2.3/seams/seam-sec-001/queries/q-gamma-1/variation-opened', gammaVar],
+          ['/api/pact/v2.3/seams/seam-sec-001/revoke', gammaRevoke],
+        ]) {
+          const r = await httpJson(secUrl, 'POST', route, body);
+          assert.equal(r.status, 403, `Expected 403 for 3rd-party ${route}, got ${r.status}`);
+          assert.equal(validateErrorResponse(r.json), true);
+          assert.equal(r.json.errors[0].code, 'envelope_key_mismatch');
+        }
+        assert.equal(secServer.engine.replayCache.size, replayBeforeGammaOps, '3rd-party refusals must not pollute replay cache');
+        assert.equal(secServer.engine.seams.get('seam-sec-001').status, 'open');
+
+        // 4. Duplicate seam_id overwrite refused fail-closed (409 seam_not_open)
+        const origExpiry = secServer.engine.seams.get('seam-sec-001').seam_expires_at;
+        const dupPropose = signEnvelope(
+          {
+            message_type: 'seam.propose',
+            seam_id: 'seam-sec-001',
+            local_fabric_id: 'fabric-alpha',
+            remote_loom_ref: 'https://loom-beta.example.test',
+            remote_fabric_ref: 'fabric-beta',
+            scope: { topics: ['overwrite-attempt'] },
+            term_days: 366,
+            seam_expires_at: new Date(baseNowMs + 366 * 86_400_000).toISOString(),
+            signature: makeSig(alphaPq, 'corr-sec-dup-prop'),
+          },
+          alphaPq,
+        );
+        const dupRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/propose', dupPropose);
+        assert.equal(dupRes.status, 409);
+        assert.equal(validateErrorResponse(dupRes.json), true);
+        assert.equal(dupRes.json.errors[0].code, 'seam_not_open');
+        assert.equal(secServer.engine.seams.get('seam-sec-001').status, 'open');
+        assert.equal(secServer.engine.seams.get('seam-sec-001').seam_expires_at, origExpiry);
+
+        // 5. Defense-in-depth: missing/non-finite seam_expires_at_ms fails closed with 409 seam_not_open on both query and approve
+        secServer.engine.seams.get('seam-sec-001').seam_expires_at_ms = Number.NaN;
+        const queryOnCorruptExpiry = signEnvelope(
+          {
+            message_type: 'seam.query',
+            seam_id: 'seam-sec-001',
+            query_id: 'q-nan-exp',
+            query_body: 'Query against seam with non-finite expiry.',
+            signature: makeSig(alphaPq, 'corr-sec-nan-exp'),
+          },
+          alphaPq,
+        );
+        const nanQueryRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/seam-sec-001/queries', queryOnCorruptExpiry);
+        assert.equal(nanQueryRes.status, 409);
+        assert.equal(validateErrorResponse(nanQueryRes.json), true);
+        assert.equal(nanQueryRes.json.errors[0].code, 'seam_not_open');
+
+        secServer.engine.seams.set('seam-sec-nan-approve', {
+          seam_id: 'seam-sec-nan-approve',
+          status: 'proposed',
+          local_fabric_id: 'fabric-alpha',
+          remote_loom_ref: 'https://loom-beta.example.test',
+          remote_fabric_ref: 'fabric-beta',
+          seam_expires_at_ms: undefined,
+        });
+        const approveOnCorruptExpiry = signEnvelope(
+          {
+            message_type: 'seam.approve',
+            seam_id: 'seam-sec-nan-approve',
+            approved_at: new Date(baseNowMs + 1000).toISOString(),
+            signature: makeSig(betaPq, 'corr-sec-nan-appr'),
+          },
+          betaPq,
+        );
+        const nanApprRes = await httpJson(secUrl, 'POST', '/api/pact/v2.3/seams/seam-sec-nan-approve/approve', approveOnCorruptExpiry);
+        assert.equal(nanApprRes.status, 409);
+        assert.equal(validateErrorResponse(nanApprRes.json), true);
+        assert.equal(nanApprRes.json.errors[0].code, 'seam_not_open');
+      } finally {
+        await secServer.stop();
       }
     });
   } finally {

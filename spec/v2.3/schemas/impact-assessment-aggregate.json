@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pact-spec.dev/schemas/v2.3/impact-assessment-aggregate.json",
+  "title": "PACT Delegated Impact Assessment Aggregate Answer (Draft)",
+  "description": "Mediated aggregate returned to the requester on query.answer under the optional v2.3 Delegated Impact Assessment profile (RFC #133, working direction 1A/2A/3A/4A). Enforces orthogonal impact_status vs coverage_status, Case F fail-closed prohibition against structural verification producing complete coverage or no_impact_confirmed clearance, closed nested finding schemas, and unconditional execution separation (authorises_execution: false).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "request_id",
+    "proposed_revision_digest",
+    "opaque_scope_ref",
+    "impact_status",
+    "coverage_status",
+    "verification_level",
+    "authorises_execution",
+    "evaluated_at",
+    "expires_at",
+    "permitted_findings"
+  ],
+  "properties": {
+    "profile": {
+      "const": "pact.mediated.impact-assessment/v0.1"
+    },
+    "request_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "proposed_revision_digest": {
+      "$ref": "#/$defs/canonicalDigest"
+    },
+    "opaque_scope_ref": {
+      "$ref": "#/$defs/identifier"
+    },
+    "impact_status": {
+      "enum": ["no_impact_confirmed", "impact_identified", "unconfirmed"]
+    },
+    "coverage_status": {
+      "enum": ["complete", "incomplete", "stale", "unconfirmed"]
+    },
+    "verification_level": {
+      "enum": ["cryptographic", "structural"]
+    },
+    "authorises_execution": {
+      "const": false,
+      "description": "Hardcoded false: an impact assessment aggregate never satisfies §25.6 apply attestation and never authorises execution or commitment."
+    },
+    "evaluated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the Mediator evaluated and produced this aggregate answer."
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC expiry timestamp for this aggregate answer. MUST be clamped to `min(request.expires_at, valid_receipt.expires_at)` and MUST NOT exceed a maximum 366-day (31,622,400 s, leap-year inclusive) fail-closed validity horizon from `evaluated_at`; perpetual or multi-year expiry is forbidden."
+    },
+    "permitted_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_ref", "verdict"],
+        "properties": {
+          "finding_ref": { "$ref": "#/$defs/identifier" },
+          "verdict": {
+            "enum": ["no_impact_confirmed", "impact_identified", "unconfirmed"]
+          },
+          "likelihood": { "$ref": "#/$defs/likelihoodFinding" },
+          "severity": { "$ref": "#/$defs/severityFinding" },
+          "cost": { "$ref": "#/$defs/costFinding" },
+          "schedule": { "$ref": "#/$defs/scheduleFinding" },
+          "evidence": { "$ref": "#/$defs/evidenceFinding" },
+          "exception": { "$ref": "#/$defs/exceptionFinding" }
+        }
+      }
+    },
+    "escalation_required": {
+      "type": "boolean"
+    },
+    "escalation_ref": {
+      "oneOf": [
+        { "$ref": "#/$defs/identifier" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "verification_level": { "const": "structural" }
+        },
+        "required": ["verification_level"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "coverage_status": { "not": { "const": "complete" } },
+          "impact_status": { "not": { "const": "no_impact_confirmed" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": { "coverage_status": { "const": "complete" } },
+            "required": ["coverage_status"]
+          },
+          {
+            "type": "object",
+            "properties": { "impact_status": { "const": "no_impact_confirmed" } },
+            "required": ["impact_status"]
+          }
+        ]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "verification_level": { "const": "cryptographic" }
+        },
+        "required": ["verification_level"]
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "canonicalDigest": {
+      "type": "string",
+      "description": "Single canonical digest encoding (lowercase hex) with exact per-algorithm byte length.",
+      "oneOf": [
+        { "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "pattern": "^sha384:[0-9a-f]{96}$" },
+        { "pattern": "^sha3-256:[0-9a-f]{64}$" }
+      ]
+    },
+    "likelihoodFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["band"],
+          "properties": {
+            "band": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "min_probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "max_probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["probability"],
+          "properties": {
+            "probability": { "type": "number", "minimum": 0, "maximum": 1 },
+            "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        }
+      ]
+    },
+    "severityFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scale_version"],
+      "minProperties": 2,
+      "properties": {
+        "scale_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cost_rating": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "schedule_rating": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "costFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["currency", "min", "max", "baseline_date"],
+          "properties": {
+            "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+            "min": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["currency", "value", "baseline_date"],
+          "properties": {
+            "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+            "value": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" }
+          }
+        }
+      ]
+    },
+    "scheduleFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "min", "max", "baseline_date"],
+          "properties": {
+            "unit": { "enum": ["hours", "days", "weeks", "months"] },
+            "min": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" },
+            "concurrency_note": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "value", "baseline_date"],
+          "properties": {
+            "unit": { "enum": ["hours", "days", "weeks", "months"] },
+            "value": { "type": "number", "minimum": 0 },
+            "baseline_date": { "type": "string", "format": "date" },
+            "concurrency_note": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        }
+      ]
+    },
+    "evidenceFinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "summary_ref", "digest"],
+          "properties": {
+            "level": { "const": "summary_ref" },
+            "summary_ref": { "$ref": "#/$defs/identifier" },
+            "digest": { "$ref": "#/$defs/canonicalDigest" },
+            "summary": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "digest", "content_type", "payload"],
+          "properties": {
+            "level": { "const": "full" },
+            "digest": { "$ref": "#/$defs/canonicalDigest" },
+            "content_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "payload": { "type": "string", "minLength": 1, "maxLength": 16384 },
+            "summary_ref": { "$ref": "#/$defs/identifier" }
+          }
+        }
+      ]
+    },
+    "exceptionFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applicable_revision", "changes_applicable_revision"],
+      "description": "Records an authorised exception under which a reviewer assessed the proposed revision yet retains a prior applicable_revision. Completing an impact assessment never changes applicable_revision.",
+      "properties": {
+        "applicable_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "exception_ref": { "$ref": "#/$defs/identifier" },
+        "review_date": { "type": "string", "format": "date" },
+        "changes_applicable_revision": { "const": false }
+      }
+    }
+  }
+}

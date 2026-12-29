@@ -1,0 +1,346 @@
+{
+  "case_id": "Case G",
+  "title": "Single-Mediator loop, Cross-Mediator HMAC cycle guard, and duplicate referral suppression",
+  "subcases": {
+    "G1_single_mediator_loop": {
+      "root_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g1_01JEX7G00014",
+        "root_request_id": "req_case_g1_01JEX7G00014",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g1_22ff33aa",
+        "required_coverage_ref": "cov_case_g1_44bb55cc",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 3,
+          "cycle_trail": []
+        }
+      },
+      "hop1_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g1_hop1_0001",
+        "root_request_id": "req_case_g1_01JEX7G00014",
+        "parent_request_id": "req_case_g1_01JEX7G00014",
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g1_22ff33aa",
+        "required_coverage_ref": "cov_case_g1_44bb55cc",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 2,
+          "cycle_trail": [
+            "hmac_m1_6779e2970611f269820b204a636cdabd"
+          ]
+        }
+      },
+      "hop2_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g1_hop2_0002",
+        "root_request_id": "req_case_g1_01JEX7G00014",
+        "parent_request_id": "req_case_g1_hop1_0001",
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g1_22ff33aa",
+        "required_coverage_ref": "cov_case_g1_44bb55cc",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 1,
+          "cycle_trail": [
+            "hmac_m1_6779e2970611f269820b204a636cdabd",
+            "hmac_m1_6343233b302fbb0900a059d0f584d3f7"
+          ]
+        }
+      },
+      "cycle_detection_result": {
+        "action": "cycle_detected",
+        "error_code": "impact.cycle_detected",
+        "requester_error": {
+          "code": "impact.cycle_detected",
+          "description": "Circular impact referral detected; branch kept unconfirmed.",
+          "metadata": {
+            "request_id": "req_case_g1_01JEX7G00014",
+            "opaque_scope_ref": "scope_case_g1_22ff33aa"
+          }
+        }
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g1_01JEX7G00014",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g1_22ff33aa",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": true,
+        "escalation_ref": null
+      }
+    },
+    "G2_cross_mediator_loop": {
+      "root_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g2_01JEX7G00015",
+        "root_request_id": "req_case_g2_01JEX7G00015",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g2_33aa44bb",
+        "required_coverage_ref": "cov_case_g2_55cc66dd",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 4,
+          "cycle_trail": []
+        }
+      },
+      "m1_to_m2_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g2_m1_a_0001",
+        "root_request_id": "req_case_g2_01JEX7G00015",
+        "parent_request_id": "req_case_g2_01JEX7G00015",
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g2_33aa44bb",
+        "required_coverage_ref": "cov_case_g2_55cc66dd",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 3,
+          "cycle_trail": [
+            "hmac_m1_76371c3d1ec85316641ca1b990d8b4c1"
+          ]
+        }
+      },
+      "m2_to_m1_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g2_m2_b_0002",
+        "root_request_id": "req_case_g2_01JEX7G00015",
+        "parent_request_id": "req_case_g2_m1_a_0001",
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g2_33aa44bb",
+        "required_coverage_ref": "cov_case_g2_55cc66dd",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 2,
+          "cycle_trail": [
+            "hmac_m1_76371c3d1ec85316641ca1b990d8b4c1",
+            "hmac_m2_fca75d4a8d1852bde4ee181e8120d955"
+          ]
+        }
+      },
+      "cycle_detection_result": {
+        "action": "cycle_detected",
+        "error_code": "impact.cycle_detected",
+        "requester_error": {
+          "code": "impact.cycle_detected",
+          "description": "Circular impact referral detected; branch kept unconfirmed.",
+          "metadata": {
+            "request_id": "req_case_g2_01JEX7G00015",
+            "opaque_scope_ref": "scope_case_g2_33aa44bb"
+          }
+        }
+      },
+      "expected_aggregate": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g2_01JEX7G00015",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g2_33aa44bb",
+        "impact_status": "unconfirmed",
+        "coverage_status": "unconfirmed",
+        "verification_level": "cryptographic",
+        "authorises_execution": false,
+        "evaluated_at": "2026-12-14T02:20:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "permitted_findings": [],
+        "escalation_required": true,
+        "escalation_ref": null
+      }
+    },
+    "G3_duplicate_suppression": {
+      "root_request": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g3_01JEX7G00016",
+        "root_request_id": "req_case_g3_01JEX7G00016",
+        "parent_request_id": null,
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g3_44bb55cc",
+        "required_coverage_ref": "cov_case_g3_66dd77ee",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 2,
+          "cycle_trail": []
+        }
+      },
+      "first_forward": {
+        "profile": "pact.mediated.impact-assessment/v0.1",
+        "request_id": "req_case_g3_sub_0001",
+        "root_request_id": "req_case_g3_01JEX7G00016",
+        "parent_request_id": "req_case_g3_01JEX7G00016",
+        "subject": {
+          "resource_type": "document",
+          "resource_ref": "policy:synthetic-standards-001",
+          "change_summary": "Update Section 4.2 inspection cadence from quarterly to monthly (Rev 2 -> Rev 3)"
+        },
+        "base_revision": "rev-2",
+        "proposed_revision": "rev-3",
+        "proposed_revision_digest": "sha256:865e5a9a0ff3b208cd57e06f0c74bcb9f83d99c862a25ce341ebbadd221a3562",
+        "opaque_scope_ref": "scope_case_g3_44bb55cc",
+        "required_coverage_ref": "cov_case_g3_66dd77ee",
+        "issued_at": "2026-12-14T02:00:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_quantum": {
+          "verdict": "verdict_only",
+          "likelihood": "band",
+          "severity": "rating",
+          "cost": "band",
+          "schedule": "band",
+          "evidence": "withheld",
+          "exception": "withheld"
+        },
+        "sub_delegation": {
+          "permitted": true,
+          "remaining_hops": 1,
+          "cycle_trail": [
+            "hmac_m1_b9ebc25eb702dc5923111e67c3d1083a"
+          ]
+        }
+      },
+      "duplicate_result": {
+        "action": "deduplicated",
+        "coalesced_request_id": "req_case_g3_sub_0001",
+        "error_code": null
+      }
+    }
+  },
+  "forbidden_leak_tokens": [
+    "hmac_m1_",
+    "hmac_m2_",
+    "reviewer-alpha",
+    "reviewer-beta",
+    "reviewer-gamma"
+  ]
+}

@@ -1,0 +1,106 @@
+{
+  "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION. Deterministic synthetic Ed25519 keypairs for RFC #133 conformance fixtures only.",
+  "profile": "pact.mediated.impact-assessment/v0.1",
+  "keys": {
+    "reviewer-alpha": {
+      "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION",
+      "test_only": true,
+      "principal_did": "did:web:reviewer-alpha.example",
+      "signing_key_id": "did:web:reviewer-alpha.example#test-key-2026-01",
+      "status": "enrolled",
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "public_jwk": {
+        "crv": "Ed25519",
+        "x": "jHA1DfFv0nlA1RctNh0bmpHTwLdiu0RY8Wnr4teIV3Y",
+        "kty": "OKP"
+      },
+      "private_jwk": {
+        "crv": "Ed25519",
+        "d": "O5zbNKEGa3601KbyrFgegskFIYtOcrMjkdbhTTT_dTU",
+        "x": "jHA1DfFv0nlA1RctNh0bmpHTwLdiu0RY8Wnr4teIV3Y",
+        "kty": "OKP"
+      }
+    },
+    "reviewer-beta": {
+      "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION",
+      "test_only": true,
+      "principal_did": "did:web:reviewer-beta.example",
+      "signing_key_id": "did:web:reviewer-beta.example#test-key-2026-01",
+      "status": "enrolled",
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "public_jwk": {
+        "crv": "Ed25519",
+        "x": "6jW48_3xEsvtMMK8C8e6Hd3WBCXkO77VahA86xu410U",
+        "kty": "OKP"
+      },
+      "private_jwk": {
+        "crv": "Ed25519",
+        "d": "qyVlwa1dF5XOhJXv3D1S4-D_2p2_juEX4DcZS8778nk",
+        "x": "6jW48_3xEsvtMMK8C8e6Hd3WBCXkO77VahA86xu410U",
+        "kty": "OKP"
+      }
+    },
+    "reviewer-gamma": {
+      "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION",
+      "test_only": true,
+      "principal_did": "did:web:reviewer-gamma.example",
+      "signing_key_id": "did:web:reviewer-gamma.example#test-key-2026-01",
+      "status": "enrolled",
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "public_jwk": {
+        "crv": "Ed25519",
+        "x": "mL_1sbelY4tz512mDWFdHaD0upl7geNMeLzmENRHXPI",
+        "kty": "OKP"
+      },
+      "private_jwk": {
+        "crv": "Ed25519",
+        "d": "NfPB4byqOYUbFjxI1-dmTl2oGPyoD_cwvqp0oZnAVaM",
+        "x": "mL_1sbelY4tz512mDWFdHaD0upl7geNMeLzmENRHXPI",
+        "kty": "OKP"
+      }
+    },
+    "reviewer-unenrolled": {
+      "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION",
+      "test_only": true,
+      "principal_did": "did:web:reviewer-unenrolled.example",
+      "signing_key_id": "did:web:reviewer-unenrolled.example#test-key-unenrolled",
+      "status": "unenrolled",
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "public_jwk": {
+        "crv": "Ed25519",
+        "x": "-yxQix8YhPf6rwnlSe8oDTvNq7B0O7fco0_gBD7Pslc",
+        "kty": "OKP"
+      },
+      "private_jwk": {
+        "crv": "Ed25519",
+        "d": "Huq556VapRnesKb_NtgoJPPLfYku_pzVgw1ZSrPMZEg",
+        "x": "-yxQix8YhPf6rwnlSe8oDTvNq7B0O7fco0_gBD7Pslc",
+        "kty": "OKP"
+      }
+    },
+    "reviewer-revoked": {
+      "warning": "TEST-ONLY — DO NOT USE IN PRODUCTION",
+      "test_only": true,
+      "principal_did": "did:web:reviewer-revoked.example",
+      "signing_key_id": "did:web:reviewer-revoked.example#test-key-revoked",
+      "status": "revoked",
+      "alg": "EdDSA",
+      "alg_version": "ed25519-jcs-v1",
+      "public_jwk": {
+        "crv": "Ed25519",
+        "x": "0FuZ93KGUjdZhBZylzOpyHCYJntn_jjurLQJtWFUTfY",
+        "kty": "OKP"
+      },
+      "private_jwk": {
+        "crv": "Ed25519",
+        "d": "PJbA2Hc_uH_La_nJYK9In0v79nmGsBV00XfcUTFPnto",
+        "x": "0FuZ93KGUjdZhBZylzOpyHCYJntn_jjurLQJtWFUTfY",
+        "kty": "OKP"
+      }
+    }
+  }
+}

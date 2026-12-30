@@ -1,0 +1,76 @@
+{
+  "_notice": "TEST-ONLY — NEVER USE IN PRODUCTION. Deterministic synthetic P-256 keys for PACT-OOB-1 conformance vectors.",
+  "profile": "PACT-OOB-1",
+  "spec_version": "2.3-draft",
+  "keys": [
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "node-alpha-sig-1",
+      "x": "HYt6a7Z4mTkv-I-fVf6MRR5SlLFjW6k4n0RNRExKDzo",
+      "y": "hku69YcStSa9sfnH9uRs4UuMG6s1zrbbcmQXcnWwDN4",
+      "use": "sig",
+      "alg": "ES256",
+      "pact_role": "decision_node",
+      "status": "active"
+    },
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "operator-human-1",
+      "x": "GBd44BlalY4KODJA_Y8ctKQIqOxP8Y3o5-W3N3Nm8y4",
+      "y": "xvgTZdkZj1DDXNeRsj6sXl0tti8QyVw_95wTS9bRthE",
+      "use": "sig",
+      "alg": "ES256",
+      "pact_role": "human_principal",
+      "status": "active"
+    },
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "node-beta-enc-1",
+      "x": "7_ceg4XPJc8wZk-4Ii5kfzTJkx1X0TlW83mLr__i4DI",
+      "y": "dUh7TjpuFLo0IRAEor_JjOO2p5rWqIvFTqzSmDt3dLY",
+      "use": "enc",
+      "alg": "ECDH-ES+A256GCM",
+      "pact_role": "decision_node",
+      "status": "active"
+    },
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "node-revoked-1",
+      "x": "DodzM4k0qrReTqxCX_JgjAxAW3fer1iFVAU9Rgbl9bU",
+      "y": "BaFvKzfOk9IVynElxofhFUg060GnDncOtvn1F3sOD1M",
+      "use": "sig",
+      "alg": "ES256",
+      "pact_role": "decision_node",
+      "status": "revoked",
+      "revoked_at": 1797206400
+    },
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "node-offcurve-1",
+      "x": "41x5zL3lESZ0ppZYdQSWGfCWnMwQujt4mAxDoN4CNyA",
+      "y": "BB5beBQjfN6TF4hR5gkuaRuy_JzHST2HDz_pASxLvVg",
+      "use": "sig",
+      "alg": "ES256",
+      "pact_role": "decision_node",
+      "status": "active",
+      "_test_note": "Deliberately off-curve P-256 point (y^2 != x^3 - 3x + b mod p) for negative vector 12."
+    },
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "kid": "node-wrongalg-1",
+      "x": "oZ-VXcG9FfPkL4HP4kiEYx47aivWI0TCbSWbVnT1F1g",
+      "y": "WOSv0YUa2s9ahq50GjKHYUB3CqnFwCOEVzFuphTEaTE",
+      "use": "sig",
+      "alg": "RS256",
+      "pact_role": "decision_node",
+      "status": "active",
+      "_test_note": "Deliberately mismatched alg=RS256 on EC P-256 key for negative vector 12."
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "id": "04-escalate-req-and-ack",
+  "description": "Valid signed escalate.req (type 4) and paired human-principal escalate.ack (type 5) with §20.6 challenge binding",
+  "expect": "accept",
+  "now": 1797292830,
+  "clock_skew_seconds": 300,
+  "escalate_req": {
+    "envelope_fields": {
+      "v": 1,
+      "mode": 1,
+      "alg": "ES256",
+      "kid": "node-alpha-sig-1",
+      "type": 4,
+      "type_name": "escalate.req",
+      "seq": 4,
+      "nonce_hex": "fe060f261da5f6b04e02df1e",
+      "iat": 1797292810,
+      "exp": 1797293410,
+      "body": {
+        "escalation_id": "esc-0042",
+        "challenge_nonce_hex": "0598e1c62cf2e2cc1f560cd628cf5be2",
+        "action_digest_hex": "801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db",
+        "summary": "Isolate feeder breaker 04 during comms outage"
+      }
+    },
+    "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706e6f64652d616c7068612d7369672d3104044cfe060f261da5f6b04e02df1e1a6b20830a1a6b208562a401686573632d3030343202500598e1c62cf2e2cc1f560cd628cf5be2035820801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db04782d49736f6c6174652066656564657220627265616b657220303420647572696e6720636f6d6d73206f7574616765",
+    "sig_p1363_hex": "2858d15f751a4f6e3ef16097bc39f9b0eeefd2cf2b18322fd62b5b682487ed4a9694643f39ed56f9d3512b93376f240a0133782118708e6c0d497ffbca5ef6a6",
+    "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105040604074cfe060f261da5f6b04e02df1e081a6b20830a091a6b2085620aa401686573632d3030343202500598e1c62cf2e2cc1f560cd628cf5be2035820801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db04782d49736f6c6174652066656564657220627265616b657220303420647572696e6720636f6d6d73206f75746167650b58402858d15f751a4f6e3ef16097bc39f9b0eeefd2cf2b18322fd62b5b682487ed4a9694643f39ed56f9d3512b93376f240a0133782118708e6c0d497ffbca5ef6a6",
+    "cbor_bytes": 240,
+    "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBub2RlLWFscGhhLXNpZy0xBQQGBAdM_gYPJh2l9rBOAt8eCBprIIMKCRprIIViCqQBaGVzYy0wMDQyAlAFmOHGLPLizB9WDNYoz1viA1gggBF1scevgJXqcEJ9zQMxFVfUWKSwM-LSV9_enErQ6dsEeC1Jc29sYXRlIGZlZWRlciBicmVha2VyIDA0IGR1cmluZyBjb21tcyBvdXRhZ2ULWEAoWNFfdRpPbj7xYJe8Ofmw7u_SzysYMi_WK1toJIftSpaUZD857Vb501ErkzdvJAoBM3ghGHCObA1Jf_vKXvam",
+    "ascii_p1_chars": 323
+  },
+  "escalate_ack": {
+    "envelope_fields": {
+      "v": 1,
+      "mode": 1,
+      "alg": "ES256",
+      "kid": "operator-human-1",
+      "type": 5,
+      "type_name": "escalate.ack",
+      "seq": 2,
+      "nonce_hex": "3ab68b72928072f8b5f5b329",
+      "iat": 1797292825,
+      "exp": 1797293425,
+      "body": {
+        "escalation_id": "esc-0042",
+        "challenge_nonce_hex": "0598e1c62cf2e2cc1f560cd628cf5be2",
+        "action_digest_hex": "801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db",
+        "decision": "approve",
+        "principal_kid": "operator-human-1"
+      }
+    },
+    "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706f70657261746f722d68756d616e2d3105024c3ab68b72928072f8b5f5b3291a6b2083191a6b208571a501686573632d3030343202500598e1c62cf2e2cc1f560cd628cf5be2035820801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db0467617070726f766505706f70657261746f722d68756d616e2d31",
+    "sig_p1363_hex": "f69924edf0031ea4733f0cc63c1d2d3e1b9a47eeb8401a33878a656eb8ac2730899999a8b1129d4d4ec3998b3335100a0ab1b9f1b2aac0cd6bc7866fb7ee3673",
+    "cbor_hex": "ab010102010365455332353604706f70657261746f722d68756d616e2d3105050602074c3ab68b72928072f8b5f5b329081a6b208319091a6b2085710aa501686573632d3030343202500598e1c62cf2e2cc1f560cd628cf5be2035820801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db0467617070726f766505706f70657261746f722d68756d616e2d310b5840f69924edf0031ea4733f0cc63c1d2d3e1b9a47eeb8401a33878a656eb8ac2730899999a8b1129d4d4ec3998b3335100a0ab1b9f1b2aac0cd6bc7866fb7ee3673",
+    "cbor_bytes": 219,
+    "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBvcGVyYXRvci1odW1hbi0xBQUGAgdMOraLcpKAcvi19bMpCBprIIMZCRprIIVxCqUBaGVzYy0wMDQyAlAFmOHGLPLizB9WDNYoz1viA1gggBF1scevgJXqcEJ9zQMxFVfUWKSwM-LSV9_enErQ6dsEZ2FwcHJvdmUFcG9wZXJhdG9yLWh1bWFuLTELWED2mSTt8AMepHM_DMY8HS0-G5pH7rhAGjOHimVuuKwnMImZmaixEp1NTsOZizM1EAoKsbnxsqrAzWvHhm-37jZz",
+    "ascii_p1_chars": 295
+  },
+  "negative_non_human_ack_subcase": {
+    "description": "escalate.ack signed by a decision_node key instead of a human_principal key MUST fail closed",
+    "expect": "reject",
+    "expected_error_code": "oob.escalation_binding_mismatch",
+    "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105050605074c5d2af5686d7c054dd5b91bcf081a6b20831a091a6b2085720aa501686573632d3030343202500598e1c62cf2e2cc1f560cd628cf5be2035820801175b1c7af8095ea70427dcd03311557d458a4b033e2d257dfde9c4ad0e9db0467617070726f766505706e6f64652d616c7068612d7369672d310b5840092f53fee7ee0f1c9057db600e5172244d5551d026c6136b54ad3d51735c307d3668b4853c1dbe5b5ebe11098fc21ac6f838a9fa4b7b657570efc50dc3f5f0fa"
+  }
+}

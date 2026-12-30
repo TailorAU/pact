@@ -1,0 +1,34 @@
+{
+  "id": "01-decide-req-signed",
+  "description": "Valid signed mode=1 decide.req (type 1) from enrolled decision node",
+  "expect": "accept",
+  "now": 1797292800,
+  "clock_skew_seconds": 300,
+  "envelope_fields": {
+    "v": 1,
+    "mode": 1,
+    "alg": "ES256",
+    "kid": "node-alpha-sig-1",
+    "type": 1,
+    "type_name": "decide.req",
+    "seq": 1,
+    "nonce_hex": "1492e494956047e7d2408ed3",
+    "iat": 1797292800,
+    "exp": 1797293100,
+    "body": {
+      "req_id": "req-10001",
+      "subject_ref": "site-grid-west-01/feeder-a",
+      "policy_digest_hex": "f9823941117f7fdbfa1744fc18fd2363773e3089cd2a554ea8e29979197b80ba",
+      "params": {
+        "kv": 11,
+        "mode": "island"
+      }
+    }
+  },
+  "sig_structure_hex": "8a6e504143542d4f4f422d312d53494701654553323536706e6f64652d616c7068612d7369672d3101014c1492e494956047e7d2408ed31a6b2083001a6b20842ca401697265712d313030303102781a736974652d677269642d776573742d30312f6665656465722d61035820f9823941117f7fdbfa1744fc18fd2363773e3089cd2a554ea8e29979197b80ba04a2626b760b646d6f64656669736c616e64",
+  "sig_p1363_hex": "7a8f101fb0da9b721c295983acc5e093a9e69b53f81e5c500066235882f29fb6bff6d378132f74b7f71ac2fe08f8080467da203e5c741e16e9d9f3ea854069a6",
+  "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105010601074c1492e494956047e7d2408ed3081a6b208300091a6b20842c0aa401697265712d313030303102781a736974652d677269642d776573742d30312f6665656465722d61035820f9823941117f7fdbfa1744fc18fd2363773e3089cd2a554ea8e29979197b80ba04a2626b760b646d6f64656669736c616e640b58407a8f101fb0da9b721c295983acc5e093a9e69b53f81e5c500066235882f29fb6bff6d378132f74b7f71ac2fe08f8080467da203e5c741e16e9d9f3ea854069a6",
+  "cbor_bytes": 222,
+  "ascii_p1": "P1.qwEBAgEDZUVTMjU2BHBub2RlLWFscGhhLXNpZy0xBQEGAQdMFJLklJVgR-fSQI7TCBprIIMACRprIIQsCqQBaXJlcS0xMDAwMQJ4GnNpdGUtZ3JpZC13ZXN0LTAxL2ZlZWRlci1hA1gg-YI5QRF_f9v6F0T8GP0jY3c-MInNKlVOqOKZeRl7gLoEomJrdgtkbW9kZWZpc2xhbmQLWEB6jxAfsNqbchwpWYOsxeCTqeabU_geXFAAZiNYgvKftr_203gTL3S39xrC_gj4CARn2iA-XHQeFunZ8-qFQGmm",
+  "ascii_p1_chars": 299
+}

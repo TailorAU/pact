@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Pact.Oob1/Pact.Oob1.csproj" />
+  <Project Path="Pact.Oob1.Tests/Pact.Oob1.Tests.csproj" />
+</Solution>

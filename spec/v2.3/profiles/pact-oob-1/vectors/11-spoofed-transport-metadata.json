@@ -1,0 +1,38 @@
+{
+  "id": "11-spoofed-transport-metadata",
+  "description": "Carrier/transport metadata (SMS MSISDN, LoRa DevEUI, satellite IMEI) MUST NEVER authenticate or authorize an envelope",
+  "expect": "reject",
+  "now": 1797292805,
+  "clock_skew_seconds": 300,
+  "cases": [
+    {
+      "name": "trusted_sms_msisdn_with_forged_sig",
+      "untrusted_transport_metadata": {
+        "channel": "sms",
+        "sender_msisdn": "+15550199999",
+        "carrier_verified_flag": true
+      },
+      "expected_error_code": "oob.invalid_signature",
+      "cbor_hex": "ab010102010365455332353604706e6f64652d616c7068612d7369672d3105020602074c006967a2eeac72f6b19fa68a081a6b208301091a6b2084690aa501697265712d31303030310265616c6c6f77031825045820da81b927382c012786d031f7d69208ec73a14bc0a6fd4a034884d18ad4cbfd6605f40b584088522ed18b1a626b313ae42af43891eb3d32e0b9715c5c9f5c14e4219b3e999d5a89811292b27a59c1995ebf59743551034628357f403c3a75de84e5f4236442"
+    },
+    {
+      "name": "trusted_lora_deveui_with_unenrolled_kid",
+      "untrusted_transport_metadata": {
+        "channel": "lora_au915",
+        "dev_eui": "0000000000000001",
+        "rssi_dbm": -72
+      },
+      "expected_error_code": "oob.kid_unknown",
+      "cbor_hex": "ab0101020103654553323536046d6e6f64652d726f6775652d393905030601074c795dd399fc3a7d0e261106f9081a6b208300091a6b20842c0aa4016a6e6f64655f6573746f70026d6e6f64652d616c7068612d303103776f70657261746f725f656d657267656e63795f68616c74041a6b2083050b584089e715a6b1502f67540d1a101ce3377cbe50793ab1d919d528094ad2fd72b7f0cbcbeaabd6d65d7a469df14e3f2735d40b16999be7fdbe7505ab9b59eab3ff57"
+    },
+    {
+      "name": "trusted_satcom_imei_with_revoked_kid",
+      "untrusted_transport_metadata": {
+        "channel": "satcom_sbd",
+        "imei": "000000000000000"
+      },
+      "expected_error_code": "oob.kid_revoked",
+      "cbor_hex": "ab0101020103654553323536046e6e6f64652d7265766f6b65642d3105030601074c75157e82681778a2c2a41891081a6b208300091a6b20842c0aa4016a6e6f64655f6573746f70026d6e6f64652d616c7068612d303103776f70657261746f725f656d657267656e63795f68616c74041a6b2083050b5840eaaec96a6f9b91e2d5076c51900ac357f2dc95fcb03866a6173307bef9cec118b7f0e799e728fdc96c62eee3b3ddb42c1c82eedf00144b9e5e3a760e9a194342"
+    }
+  ]
+}

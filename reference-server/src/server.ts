@@ -40,6 +40,7 @@ import {
 } from './store.js';
 import { isCrossOrg, reducePeerForManifest } from './disclosure.js';
 import { routeMatters } from './matters.js';
+import { waitUntilWallClockExpiry } from './ttl-wait.js';
 
 const store = new Store();
 store.reset(); // seed deterministic fixtures
@@ -112,10 +113,6 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function isDid(v: unknown): v is string {
   return typeof v === 'string' && /^did:[a-z0-9]+:.+/.test(v);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function isGuardedEffect(fabric: Fabric, proposal: Proposal): boolean {
@@ -805,10 +802,13 @@ async function handleGetProposal(
     proposal.ttl_expires_at_ms !== undefined &&
     (proposal.status === 'open' || proposal.status === 'AwaitingAttestation')
   ) {
-    const remainingMs = proposal.ttl_expires_at_ms - Date.now();
-    if (remainingMs > 0) {
-      await sleep(remainingMs);
-    }
+    const targetExpiryMs = proposal.ttl_expires_at_ms;
+    await waitUntilWallClockExpiry(targetExpiryMs, {
+      shouldContinue: () =>
+        proposal.ttl_expires_at_ms === targetExpiryMs &&
+        (proposal.status === 'open' || proposal.status === 'AwaitingAttestation'),
+      maxWallWaitMs: proposal.ttl_seconds * 1000 + 2000,
+    });
   }
 
   evaluateProposalTtl(f, proposal, Date.now());

@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/ttl-wait.test.mjs",
     "start": "node dist/server.js"
   },
   "files": ["dist/"],
